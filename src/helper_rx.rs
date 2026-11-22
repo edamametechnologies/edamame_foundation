@@ -84,6 +84,30 @@ impl EdamameHelper for Helper {
     }
 }
 
+/// The name an order goes by in the watchdog's table and lines: a utility
+/// order's own name, else the order type and its subtype. Never an argument:
+/// a metric order's `arg1` is the threat, a utility order's arguments carry
+/// paths, pids and homes.
+fn order_display_name(ordertype: &str, subordertype: &str) -> String {
+    if ordertype == "utilityorder" {
+        subordertype.to_string()
+    } else {
+        format!("{}/{}", ordertype, subordertype)
+    }
+}
+
+/// Past this an order is slow. A metric order runs a threat-model script
+/// bounded by [`DEFAULT_CLI_ORDER_TIMEOUT_SECS`], so it is slow only past
+/// that bound; every other order past
+/// [`crate::helper_watchdog::SLOW_UTILITY_ORDER`].
+fn order_slow_threshold(ordertype: &str) -> std::time::Duration {
+    if ordertype == "metricorder" {
+        std::time::Duration::from_secs(DEFAULT_CLI_ORDER_TIMEOUT_SECS)
+    } else {
+        crate::helper_watchdog::SLOW_UTILITY_ORDER
+    }
+}
+
 // Build the dedup key from the semantically-significant parts of an incoming order.
 // `signature` and `version` are intentionally excluded: they don't change what we are
 // being asked to do, only which model/protocol we should validate against.
@@ -217,7 +241,14 @@ pub async fn rpc_run_safe(
         }
     };
 
+    // In the in-flight table while it runs, for the watchdog; a slow order
+    // logs its name and duration when it ends (never its arguments).
+    let mut in_flight = crate::helper_watchdog::track_order(
+        &order_display_name(ordertype, subordertype),
+        order_slow_threshold(ordertype),
+    );
     let result = rpc_run(ordertype, subordertype, arg1, arg2, signature, version).await;
+    in_flight.mark_answered();
 
     // Hand the result (or its stringified error) off to any followers and clear the
     // dedup slot. The original `result` is then returned to the executor's own caller.
@@ -352,6 +383,11 @@ impl ServerControl {
                 return Err(anyhow!(e));
             }
         };
+
+        // The heartbeat task and the watchdog thread (once per process):
+        // they report the orders that run long and a runtime that stops
+        // running its tasks, which an order holding a worker cannot.
+        crate::helper_watchdog::start(&tokio::runtime::Handle::current());
 
         // Kept current for as long as the server serves: ended with it.
         let _model_upkeep = spawn_model_upkeep(branch.to_string());
@@ -2456,6 +2492,66 @@ mod tests {
             !pending_orders_contains(&key),
             "PENDING_ORDERS slot should be released after rpc_run_safe returns"
         );
+    }
+
+    /// The watchdog's name for an order is never one of its arguments, and a
+    /// metric order is slow only past its script's own bound.
+    #[test]
+    fn the_watchdog_names_an_order_by_its_type() {
+        assert_eq!(
+            order_display_name("utilityorder", "get_file_events"),
+            "get_file_events"
+        );
+        assert_eq!(
+            order_display_name("metricorder", "capture"),
+            "metricorder/capture"
+        );
+        assert_eq!(
+            order_slow_threshold("utilityorder"),
+            crate::helper_watchdog::SLOW_UTILITY_ORDER
+        );
+        assert_eq!(
+            order_slow_threshold("metricorder"),
+            Duration::from_secs(DEFAULT_CLI_ORDER_TIMEOUT_SECS)
+        );
+    }
+
+    /// An order is in the watchdog's in-flight table, by its name only, for
+    /// as long as it runs, and leaves it when it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_order_is_in_flight_while_it_runs() {
+        use crate::helper_rx_utility::blocking_probe;
+        let in_flight = |name: &str| {
+            crate::helper_watchdog::in_flight()
+                .snapshot()
+                .iter()
+                .any(|(_, order)| order.name == name)
+        };
+        blocking_probe::arm("get_logs", Duration::from_millis(500));
+        let order = tokio::spawn(async {
+            rpc_run_safe(
+                "utilityorder",
+                "get_logs",
+                "",
+                "",
+                "",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .await
+        });
+        let mut seen = false;
+        for _ in 0..80 {
+            if in_flight("get_logs") {
+                seen = true;
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let answered = order.await.expect("order task");
+        blocking_probe::disarm("get_logs");
+        assert!(answered.is_ok(), "{:?}", answered.err());
+        assert!(seen, "get_logs was never in the in-flight table");
+        assert!(!in_flight("get_logs"), "get_logs stayed in the table");
     }
 
     #[tokio::test]

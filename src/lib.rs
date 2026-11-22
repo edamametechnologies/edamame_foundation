@@ -52,6 +52,9 @@ pub mod helper_rx_utility;
 pub mod helper_state;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod helper_tx;
+/// The helper's in-flight order table and the watchdog thread that reports
+/// slow orders and a stalled async runtime. Platform-neutral.
+pub mod helper_watchdog;
 pub mod history;
 pub mod llm_client;
 pub mod logger;
