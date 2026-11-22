@@ -197,14 +197,20 @@ pub fn inspect_secret_like_file(path: &str) -> Option<SecretContentFileMatch> {
         // assignment marker a real value: 2026-11-04, `${{ secrets.X }}`
         // references in a workflow and the empty values of a `.env.example`
         // read as AWS credentials, FP-MAC-50 / FP-MAC-54) AND the signature's
-        // value shape follows it (FP-MAC-28: a placeholder, a minified
-        // JavaScript key, a code identifier in a vendor's document).
+        // value shape follows it, its value is not a placeholder and an
+        // unquoted value's key opens its line (FP-MAC-28: a placeholder, a
+        // minified JavaScript key, a code identifier in a vendor's document).
+        let rule = OccurrenceRule {
+            value_shape: signature.value_shape.as_ref(),
+            key_shape: signature.key_shape.as_ref(),
+            placeholder_values: &signature.placeholder_values,
+        };
         let present = |marker: &str, set: &[String]| {
             secret_marker_present(
                 &normalized,
                 marker,
                 &longer_markers_ending_with(marker, set),
-                signature.value_shape.as_ref(),
+                rule,
                 window,
             )
         };
@@ -656,13 +662,90 @@ fn longer_markers_ending_with<'a>(marker: &str, set: &'a [String]) -> Vec<&'a st
         .collect()
 }
 
+/// What a signature asks of each occurrence of its markers beyond the
+/// marker's own qualification. The transcript scan asks nothing
+/// ([`OccurrenceRule::NONE`]).
+#[derive(Clone, Copy)]
+struct OccurrenceRule<'a> {
+    /// `value_shape`, compiled anchored: the text after the marker.
+    value_shape: Option<&'a regex::Regex>,
+    /// `key_shape`, compiled anchored at both ends: the text from the start
+    /// of the marker's line to the marker, for an unquoted value.
+    key_shape: Option<&'a regex::Regex>,
+    /// `placeholder_values`: values that are documentation.
+    placeholder_values: &'a [String],
+}
+
+impl OccurrenceRule<'_> {
+    const NONE: OccurrenceRule<'static> = OccurrenceRule {
+        value_shape: None,
+        key_shape: None,
+        placeholder_values: &[],
+    };
+}
+
+/// The value after an assignment marker, as `placeholder_values` reads it:
+/// the content of a quoted literal, else the run up to a blank, a quote, a
+/// `,` or a `;`. Blanks before it are skipped.
+fn value_after(after: &str) -> &str {
+    let rest = after.trim_start_matches([' ', '\t']);
+    if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let inner = &rest[1..];
+        return inner.find(quote).map_or(inner, |close| &inner[..close]);
+    }
+    rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+        .map_or(rest, |end| &rest[..end])
+}
+
+/// True when `after` opens (past blanks) with a quoted literal: it counts
+/// wherever its key stands.
+fn value_is_quoted(after: &str) -> bool {
+    after
+        .trim_start_matches([' ', '\t'])
+        .starts_with(['"', '\''])
+}
+
+/// True when `value` matches one of `patterns`: `*x*` holds `x`, `*x` ends
+/// with it, `x*` opens with it, `x` equals it.
+fn value_is_placeholder(value: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| {
+        let leading = pattern.starts_with('*');
+        let trailing = pattern.len() > 1 && pattern.ends_with('*');
+        let inner = &pattern[usize::from(leading)..pattern.len() - usize::from(trailing)];
+        match (leading, trailing) {
+            (true, true) => value.contains(inner),
+            (true, false) => value.ends_with(inner),
+            (false, true) => value.starts_with(inner),
+            (false, false) => value == inner,
+        }
+    })
+}
+
+/// True when the text from the start of the line holding `start` to `start`
+/// matches `key_shape`. Read within `window` bytes before the marker: a key
+/// whose line starts further back (a minified file's one long line) does not
+/// open a line.
+fn key_opens_line(normalized: &str, start: usize, window: usize, key_shape: &regex::Regex) -> bool {
+    let mut low = start.saturating_sub(window);
+    while !normalized.is_char_boundary(low) {
+        low += 1;
+    }
+    let before = &normalized[low..start];
+    let line = match before.rfind('\n') {
+        Some(newline) => &before[newline + 1..],
+        None if low == 0 => before,
+        None => return false,
+    };
+    key_shape.is_match(line)
+}
+
 /// True when at least one occurrence of secret `marker` in `normalized`
-/// qualifies ([`secret_marker_occurrence_qualifies`]) and, when the signature
-/// carries a value shape (compiled anchored, see
-/// `vuln_detector_params::compile_secret_value_shape`), is followed by it.
-/// Both are read on the same occurrence, within `window` bytes of it
-/// ([`text_after`]): a reference on one line and an identifier on another
-/// never add up to a credential.
+/// qualifies ([`secret_marker_occurrence_qualifies`]) and passes the
+/// signature's `rule`: its value shape follows it, its value is not a
+/// placeholder, and an unquoted value's key opens its line (`key_shape`).
+/// All are read on the same occurrence, within `window` bytes of it
+/// ([`text_after`], [`key_opens_line`]): a reference on one line and an
+/// identifier on another never add up to a credential.
 ///
 /// An occurrence that ends where a longer marker of the same signature
 /// (`longer`) also ends is that marker's: one assignment is one occurrence,
@@ -673,27 +756,51 @@ fn secret_marker_present(
     normalized: &str,
     marker: &str,
     longer: &[&str],
-    value_shape: Option<&regex::Regex>,
+    rule: OccurrenceRule<'_>,
     window: usize,
 ) -> bool {
     let mut from = 0usize;
     while let Some(rel) = normalized.get(from..).and_then(|rest| rest.find(marker)) {
-        let end = from + rel + marker.len();
+        let start = from + rel;
+        let end = start + marker.len();
         let claimed = longer
             .iter()
             .any(|other| normalized[..end].ends_with(other));
-        if !claimed {
-            let after = text_after(normalized, end, window);
-            if secret_marker_occurrence_qualifies(marker, after)
-                && value_shape.is_none_or(|shape| shape.is_match(after))
-            {
-                return true;
-            }
+        if !claimed && occurrence_counts(normalized, marker, start, end, rule, window) {
+            return true;
         }
         // Advance past this occurrence (at least one byte) to find the next.
-        from = end.max(from + rel + 1);
+        from = end.max(start + 1);
     }
     false
+}
+
+fn occurrence_counts(
+    normalized: &str,
+    marker: &str,
+    start: usize,
+    end: usize,
+    rule: OccurrenceRule<'_>,
+    window: usize,
+) -> bool {
+    let after = text_after(normalized, end, window);
+    if !secret_marker_occurrence_qualifies(marker, after) {
+        return false;
+    }
+    if rule.value_shape.is_some_and(|shape| !shape.is_match(after)) {
+        return false;
+    }
+    if !rule.placeholder_values.is_empty()
+        && value_is_placeholder(value_after(after), rule.placeholder_values)
+    {
+        return false;
+    }
+    match rule.key_shape {
+        Some(key_shape) if !value_is_quoted(after) => {
+            key_opens_line(normalized, start, window, key_shape)
+        }
+        _ => true,
+    }
 }
 
 fn assignment_value_is_real(value: &str) -> bool {
@@ -870,7 +977,9 @@ fn bait_marker_present(normalized: &str, marker: &str) -> bool {
 fn marker_present(normalized: &str, marker: &str, kind: SignatureKind, window: usize) -> bool {
     match kind {
         SignatureKind::PromptInjection => bait_marker_present(normalized, marker),
-        SignatureKind::Secret => secret_marker_present(normalized, marker, &[], None, window),
+        SignatureKind::Secret => {
+            secret_marker_present(normalized, marker, &[], OccurrenceRule::NONE, window)
+        }
     }
 }
 
@@ -1235,6 +1344,9 @@ mod tests {
             Poll the environment for work with its key, then start one sandbox per item.\n\n\
             ```python\n\
             environment_key = os.environ[\"ENVIRONMENT_KEY\"]\n\
+            client = anthropic.AsyncAnthropic(\n    auth_token=environment_key,\n)\n\
+            worker = start(\n            work_id=work.id,\n            \
+            work_secret=work.secret,  # lets the worker mount the session's memory stores\n        )\n\
             for work in client.beta.environments.work.poll(environment_id, auth_token=environment_key):\n    \
             sandbox = start_sandbox(work_secret=work.secret, timeout=30)\n\
             digest = dict(token=sha256(payload), secret=base64.b64decode(blob))\n\
@@ -1333,12 +1445,17 @@ mod tests {
         }
     }
 
-    /// FP-MAC-28: the `env` value shape. A credential assigned to an
-    /// environment-style key is a literal with a digit in it, ending at a
-    /// value boundary; an identifier, a member access, a call, an index, a
-    /// comparison, a reference or a slot is code or a template.
+    /// FP-MAC-28: the `env` rule (the owner's choice, 2026-11-22). An
+    /// unquoted value counts only when its key opens the line: at column 0
+    /// (dotenv, INI, a properties key), or after blanks and `export`, `set`,
+    /// `setx`, `env` (Dockerfile `ENV`), a compose list dash or PowerShell's
+    /// `$env:`. A bare key after blanks alone is a keyword argument on its
+    /// own line in code (the FP-MAC-28 document's multi-line calls). A quoted
+    /// literal counts wherever its key stands; the value has at least 6
+    /// characters and is not a reference, a slot or a published placeholder.
+    /// Code and URLs put something else before the key.
     #[test]
-    fn env_assignments_count_literal_values_only() {
+    fn env_assignments_count_configuration_and_quoted_literals() {
         for (name, body, counts) in [
             ("identifier", "client(auth_token=environment_key)\n", false),
             ("member_access", "start(work_secret=work.secret)\n", false),
@@ -1348,43 +1465,156 @@ mod tests {
                 "decode(secret=base64.b64decode(blob))\n",
                 false,
             ),
-            ("index", "token=tokens[0]\n", false),
+            ("index_at_line_start", "token=tokens[0]\n", false),
+            ("call_at_line_start", "TOKEN=get_token()\n", false),
             ("comparison", "if(o.work_secret===\"string\"){}\n", false),
             ("shell_reference", "API_TOKEN=${API_TOKEN}\n", false),
+            (
+                "command_substitution",
+                "API_TOKEN=$(vault read token)\n",
+                false,
+            ),
             (
                 "windows_reference",
                 "set DB_PASSWORD=%DB_PASSWORD%\n",
                 false,
             ),
             ("slot", "secret=<your secret>\n", false),
-            ("no_digit_word", "SECRET_TOKEN=demo_exfil_value\n", false),
+            ("template", "DB_PASSWORD={{ db_password }}\n", false),
+            ("too_short", "PASSWORD=pw12\n", false),
             (
-                "dotenv_literal",
-                "DATABASE_PASSWORD=example-db-pass-2026\n",
+                "url_query",
+                "GET /v1/me?access_token=ya29.a0Token0123&scope=read\n",
+                false,
+            ),
+            (
+                "keyword_unquoted",
+                "client(api_token=tok_live_0123456789)\n",
+                false,
+            ),
+            (
+                "keyword_quoted",
+                "client(api_token=\"tok_live_0123456789\")\n",
                 true,
             ),
-            ("quoted_literal", "DB_PASSWORD=\"Sup3r-Secret!\"\n", true),
+            ("member_quoted", "cfg.token='tok_live_0123456789';\n", true),
+            ("dotenv", "DATABASE_PASSWORD=demo-db-pass-2026\n", true),
+            ("dotenv_word", "SECRET_TOKEN=demo_exfil_value\n", true),
+            ("quoted", "DB_PASSWORD=\"Sup3r-Secret!\"\n", true),
             (
-                "hex_secret",
+                "hex",
                 "client_secret=8f14e45fceea167a5a36dedd4bea2543\n",
                 true,
             ),
             ("short_password", "password=hunter2\n", true),
             (
-                "url_query",
-                "GET /v1/me?access_token=ya29.a0Example0123&scope=read\n",
+                "indented_bare_key",
+                "    API_TOKEN=tok_live_0123456789\n",
+                false,
+            ),
+            (
+                "kwarg_per_line",
+                "client = anthropic.AsyncAnthropic(\n    auth_token=environment_key,\n)\n",
+                false,
+            ),
+            (
+                "indented_export",
+                "    export API_TOKEN=tok_live_0123456789\n",
                 true,
             ),
             (
-                "keyword_literal",
-                "client(api_token=tok_test_0123456789)\n",
+                "dockerfile_env",
+                "ENV API_TOKEN=tok_live_0123456789\n",
                 true,
             ),
+            ("export", "export API_TOKEN=tok_live_0123456789\n", true),
+            ("set", "set DB_PASSWORD=hunter22\n", true),
+            ("compose_list", "  - DB_PASSWORD=hunter22\n", true),
+            (
+                "powershell",
+                "$env:API_TOKEN=\"tok_live_0123456789\"\n",
+                true,
+            ),
+            ("properties", "spring.datasource.password=hunter22\n", true),
         ] {
             let scan = scan_body(name, body);
             assert_eq!(
                 labels_of(&scan).iter().any(|l| l == "env"),
                 counts,
+                "{name}: {scan:?}"
+            );
+        }
+    }
+
+    /// The secrets the first `env` value shape (a digit required) lost label
+    /// again (S-review-1 Q2): letters only, a quoted passphrase, a blank after
+    /// `=`, base64 without a digit, a value holding `&`, CRLF. FP-DEV-2's
+    /// guard: a tracked `.env` holding `DB_PASSWORD=supersecretpassword` has
+    /// its hit, so a checkout of it keeps its grade.
+    #[test]
+    fn env_values_without_a_digit_label() {
+        for (name, body) in [
+            ("letters_only", "DB_PASSWORD=correcthorsebatterystaple\n"),
+            ("jwt_secret", "JWT_SECRET=mysupersecretsigningkey\n"),
+            (
+                "letters_token",
+                "API_TOKEN=qwertyuiopasdfghjklzxcvbnmqwerty\n",
+            ),
+            (
+                "quoted_passphrase",
+                "PASSWORD=\"correct horse battery staple\"\n",
+            ),
+            ("quoted_words_digits", "API_TOKEN=\"two words 42\"\n"),
+            ("blank_after_eq", "PASSWORD= hunter2\n"),
+            ("base64_no_digit", "API_TOKEN=aHVudGVyMg==\n"),
+            ("ampersand", "DB_PASSWORD=p&ssw0rd\n"),
+            (
+                "crlf",
+                "DB_PASSWORD=correcthorsebatterystaple\r\nAPI_TOKEN=qwertyuiopasdf\r\n",
+            ),
+            ("windows_set_crlf", "set DB_PASSWORD=correcthorse\r\n"),
+            ("fp_dev_2_guard", "DB_PASSWORD=supersecretpassword\n"),
+        ] {
+            let scan = scan_body(name, body).expect("scan");
+            assert!(
+                scan.secret_labels.iter().any(|l| l == "env") && scan.secret_hits > 0,
+                "{name}: {scan:?}"
+            );
+        }
+    }
+
+    /// The other half: code, URLs and documentation stay clean (S-review-1
+    /// F3), whatever their values hold.
+    #[test]
+    fn env_in_code_urls_and_documents_does_not_label() {
+        for (name, body) in [
+            (
+                "rfc6749",
+                "HTTP/1.1 302 Found\nLocation: http://example.com/cb#access_token=2YotnFZFEjr1zCsicMWpAA&state=xyz\n",
+            ),
+            ("kwarg", "client = Client(api_token=api_token_v2)\n"),
+            ("kwarg_short", "session.get(url, access_token=t1)\n"),
+            ("minified", "function q(e){e.token=t1,e.secret=r2}\n"),
+            ("python_dict", "dict(password=pw1, token=tok2)\n"),
+            ("doc_example_line", "token=abc123 password=password123\n"),
+            ("placeholder_api_key", "export API_KEY=your_api_key_here\n"),
+            ("placeholder_token", "export API_TOKEN=your_api_token_here\n"),
+            ("placeholder_changeme", "DB_PASSWORD=changeme\n"),
+            ("placeholder_example", "DB_PASSWORD=example_password_1\n"),
+            ("placeholder_ellipsis", "export GITHUB_TOKEN=ghp_...\n"),
+            ("placeholder_mask", "API_TOKEN=tok_xxxxxxxxxxxxxxxx\n"),
+            ("placeholder_redacted", "DB_PASSWORD=\"redacted\"\n"),
+            (
+                "long_line",
+                &format!(
+                    "var a={};token=tok_live_0123456789;\n",
+                    "x".repeat(vuln_detector_params::secret_value_shape_window_bytes())
+                ),
+            ),
+        ] {
+            let scan = scan_body(name, body);
+            assert!(
+                !labels_of(&scan).iter().any(|l| l == "env"),
                 "{name}: {scan:?}"
             );
         }
@@ -1405,13 +1635,13 @@ mod tests {
             ),
             (
                 "dotenv",
-                format!("GITHUB_TOKEN={FAKE_GITHUB_TOKEN}\nDATABASE_PASSWORD=example-db-pass-2026\n"),
+                format!("GITHUB_TOKEN={FAKE_GITHUB_TOKEN}\nDATABASE_PASSWORD=demo-db-pass-2026\n"),
                 &["env", "git"][..],
             ),
             (
                 "shell",
                 format!(
-                    "export AWS_SECRET_ACCESS_KEY=\"{FAKE_AWS_SECRET}\"\nexport API_TOKEN='tok_example_0123456789'\n"
+                    "export AWS_SECRET_ACCESS_KEY=\"{FAKE_AWS_SECRET}\"\nexport API_TOKEN='tok_demo_0123456789'\n"
                 ),
                 &["aws", "env"][..],
             ),
