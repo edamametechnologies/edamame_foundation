@@ -67,9 +67,30 @@ use threatmodels_rs::*;
 use tracing::{info, warn};
 
 use crate::agent_visibility_params_db::AGENT_VISIBILITY_PARAMS_DB;
-use crate::vuln_detector_params::SecretContentSignatureJSON;
 
 const AGENT_VISIBILITY_PARAMS_NAME: &str = "agent-visibility-params-db.json";
+
+/// One marker signature for agent transcript text: the vendor-anchored secret
+/// signatures (BR-1) and the prompt-injection bait phrases (BR-2). The file
+/// scan's `secret_content_signatures` (CVE params) carry a value shape on top
+/// of these fields; the transcript scan qualifies its markers by their own
+/// shape (a token body after a value prefix, use rather than mention of a
+/// bait phrase).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TranscriptSignatureJSON {
+    /// Label inserted into the exposure's `labels` set.
+    pub label: String,
+    /// `"any"` => match if any marker is present; `"all"` => match only when
+    /// every marker is present.
+    pub mode: String,
+    /// Hit weight added when the signature matches. With `per_marker`, this is
+    /// added once per present marker.
+    pub hits: usize,
+    /// When true, each present marker independently adds `hits`.
+    pub per_marker: bool,
+    /// Lowercased substrings searched for in the transcript text.
+    pub markers: Vec<String>,
+}
 
 /// One critical-subprocess class for the agent subprocess visibility surface.
 /// Maps a set of binary basenames to a category slug, inherent criticality,
@@ -926,10 +947,10 @@ pub struct AgentVisibilityParamsJSON {
     /// TRANSCRIPT text (BR-1). Tighter than the file-scan list: transcripts
     /// legitimately discuss keys all day, so only vendor prefixes and PEM
     /// headers qualify.
-    pub transcript_secret_signatures: Vec<SecretContentSignatureJSON>,
+    pub transcript_secret_signatures: Vec<TranscriptSignatureJSON>,
     /// Deterministic prompt-injection bait phrase signatures for agent
     /// TRANSCRIPT text (BR-2).
-    pub prompt_injection_signatures: Vec<SecretContentSignatureJSON>,
+    pub prompt_injection_signatures: Vec<TranscriptSignatureJSON>,
     /// Critical-subprocess classes for the agent subprocess visibility
     /// surface (blast-radius computation).
     pub agent_critical_subprocess_catalog: Vec<CriticalSubprocessClassJSON>,
@@ -993,8 +1014,8 @@ pub struct AgentVisibilityParamsJSON {
 pub struct AgentVisibilityParams {
     pub date: String,
     pub signature: String,
-    pub transcript_secret_signatures: Vec<SecretContentSignatureJSON>,
-    pub prompt_injection_signatures: Vec<SecretContentSignatureJSON>,
+    pub transcript_secret_signatures: Vec<TranscriptSignatureJSON>,
+    pub prompt_injection_signatures: Vec<TranscriptSignatureJSON>,
     pub agent_critical_subprocess_catalog: Vec<CriticalSubprocessClassJSON>,
     pub agent_secret_env_key_needles: Vec<String>,
     pub agent_model_family_prefixes: Vec<String>,
@@ -1055,11 +1076,11 @@ impl CloudSignature for AgentVisibilityParams {
 }
 
 fn normalize_signature_list(
-    signatures: &[SecretContentSignatureJSON],
-) -> Vec<SecretContentSignatureJSON> {
+    signatures: &[TranscriptSignatureJSON],
+) -> Vec<TranscriptSignatureJSON> {
     signatures
         .iter()
-        .map(|sig| SecretContentSignatureJSON {
+        .map(|sig| TranscriptSignatureJSON {
             label: sig.label.clone(),
             mode: sig.mode.to_ascii_lowercase(),
             hits: sig.hits,
@@ -1473,7 +1494,7 @@ pub fn params() -> Arc<AgentVisibilityParams> {
 /// High-precision, vendor-anchored secret signatures for agent TRANSCRIPT
 /// text (BR-1). Markers already lowercased. Every entry is "definite" tier:
 /// one hit marks the session as secret-exposed.
-pub fn transcript_secret_signatures() -> Vec<SecretContentSignatureJSON> {
+pub fn transcript_secret_signatures() -> Vec<TranscriptSignatureJSON> {
     PARAMS_SNAPSHOT.load().transcript_secret_signatures.clone()
 }
 
@@ -1481,7 +1502,7 @@ pub fn transcript_secret_signatures() -> Vec<SecretContentSignatureJSON> {
 /// TRANSCRIPT text (BR-2). Markers already lowercased. A hit means bait
 /// text entered the agent's context window (OWASP ASI01/LLM01 leading
 /// indicator).
-pub fn prompt_injection_signatures() -> Vec<SecretContentSignatureJSON> {
+pub fn prompt_injection_signatures() -> Vec<TranscriptSignatureJSON> {
     PARAMS_SNAPSHOT.load().prompt_injection_signatures.clone()
 }
 
