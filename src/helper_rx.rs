@@ -96,16 +96,38 @@ fn order_display_name(ordertype: &str, subordertype: &str) -> String {
     }
 }
 
-/// Past this an order is slow. A metric order runs a threat-model script
-/// bounded by [`DEFAULT_CLI_ORDER_TIMEOUT_SECS`], so it is slow only past
-/// that bound; every other order past
-/// [`crate::helper_watchdog::SLOW_UTILITY_ORDER`].
-fn order_slow_threshold(ordertype: &str) -> std::time::Duration {
-    if ordertype == "metricorder" {
-        std::time::Duration::from_secs(DEFAULT_CLI_ORDER_TIMEOUT_SECS)
-    } else {
-        crate::helper_watchdog::SLOW_UTILITY_ORDER
-    }
+/// Added to an order's own budget before it counts as slow: a budget is
+/// checked between items, so an order that used all of it ends a little
+/// after it.
+const ORDER_BUDGET_HEADROOM: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Past this an order is slow: its own budget plus
+/// [`ORDER_BUDGET_HEADROOM`] where the code states one, else
+/// [`crate::helper_watchdog::SLOW_UTILITY_ORDER`] (`get_sessions` included:
+/// a slow session fetch is worth a line).
+/// - a metric order runs a threat-model script bounded by
+///   [`DEFAULT_CLI_ORDER_TIMEOUT_SECS`];
+/// - `scan_secret_content` and `attest_dev_trees` stop at
+///   [`crate::secret_content_scan::SECRET_CONTENT_SCAN_BUDGET`] and
+///   [`crate::dev_tree_attestation::DEV_TREE_ATTESTATION_BUDGET`];
+/// - `run_agent_cli_insight` waits for the CLI up to
+///   [`crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS`].
+fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Duration {
+    use std::time::Duration;
+    let budget = match (ordertype, subordertype) {
+        ("metricorder", _) => Duration::from_secs(DEFAULT_CLI_ORDER_TIMEOUT_SECS),
+        ("utilityorder", "scan_secret_content") => {
+            crate::secret_content_scan::SECRET_CONTENT_SCAN_BUDGET
+        }
+        ("utilityorder", "attest_dev_trees") => {
+            crate::dev_tree_attestation::DEV_TREE_ATTESTATION_BUDGET
+        }
+        ("utilityorder", "run_agent_cli_insight") => {
+            Duration::from_secs(crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS)
+        }
+        _ => return crate::helper_watchdog::SLOW_UTILITY_ORDER,
+    };
+    budget + ORDER_BUDGET_HEADROOM
 }
 
 // Build the dedup key from the semantically-significant parts of an incoming order.
@@ -245,7 +267,7 @@ pub async fn rpc_run_safe(
     // logs its name and duration when it ends (never its arguments).
     let mut in_flight = crate::helper_watchdog::track_order(
         &order_display_name(ordertype, subordertype),
-        order_slow_threshold(ordertype),
+        order_slow_threshold(ordertype, subordertype),
     );
     let result = rpc_run(ordertype, subordertype, arg1, arg2, signature, version).await;
     in_flight.mark_answered();
@@ -2494,8 +2516,7 @@ mod tests {
         );
     }
 
-    /// The watchdog's name for an order is never one of its arguments, and a
-    /// metric order is slow only past its script's own bound.
+    /// The watchdog's name for an order is never one of its arguments.
     #[test]
     fn the_watchdog_names_an_order_by_its_type() {
         assert_eq!(
@@ -2506,14 +2527,38 @@ mod tests {
             order_display_name("metricorder", "capture"),
             "metricorder/capture"
         );
+    }
+
+    /// An order with a budget of its own is slow only past that budget plus
+    /// the headroom; every other order, `get_sessions` included, past the
+    /// default.
+    #[test]
+    fn an_order_is_slow_past_its_own_budget() {
+        let headroom = ORDER_BUDGET_HEADROOM;
         assert_eq!(
-            order_slow_threshold("utilityorder"),
-            crate::helper_watchdog::SLOW_UTILITY_ORDER
+            order_slow_threshold("metricorder", "capture"),
+            Duration::from_secs(DEFAULT_CLI_ORDER_TIMEOUT_SECS) + headroom
         );
         assert_eq!(
-            order_slow_threshold("metricorder"),
-            Duration::from_secs(DEFAULT_CLI_ORDER_TIMEOUT_SECS)
+            order_slow_threshold("utilityorder", "scan_secret_content"),
+            crate::secret_content_scan::SECRET_CONTENT_SCAN_BUDGET + headroom
         );
+        assert_eq!(
+            order_slow_threshold("utilityorder", "attest_dev_trees"),
+            crate::dev_tree_attestation::DEV_TREE_ATTESTATION_BUDGET + headroom
+        );
+        assert_eq!(
+            order_slow_threshold("utilityorder", "run_agent_cli_insight"),
+            Duration::from_secs(crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS) + headroom
+        );
+        for order in ["get_sessions", "get_file_events", "process_events_since"] {
+            assert_eq!(
+                order_slow_threshold("utilityorder", order),
+                crate::helper_watchdog::SLOW_UTILITY_ORDER,
+                "{}",
+                order
+            );
+        }
     }
 
     /// An order is in the watchdog's in-flight table, by its name only, for
@@ -2552,6 +2597,97 @@ mod tests {
         assert!(answered.is_ok(), "{:?}", answered.err());
         assert!(seen, "get_logs was never in the in-flight table");
         assert!(!in_flight("get_logs"), "get_logs stayed in the table");
+    }
+
+    /// An order whose caller goes away while it runs (its future dropped)
+    /// leaves the in-flight table at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_order_leaves_the_in_flight_table() {
+        use crate::helper_rx_utility::blocking_probe;
+        const ORDER: &str = "collect_workspace_inventory";
+        let count = || {
+            crate::helper_watchdog::in_flight()
+                .snapshot()
+                .iter()
+                .filter(|(_, o)| o.name == ORDER)
+                .count()
+        };
+        blocking_probe::arm(ORDER, Duration::from_millis(800));
+        let task = tokio::spawn(async {
+            rpc_run_safe(
+                "utilityorder",
+                ORDER,
+                "",
+                r#"{"source_paths":[]}"#,
+                "",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .await
+        });
+        let mut entered = false;
+        for _ in 0..100 {
+            if blocking_probe::entered(ORDER) == 1 {
+                entered = true;
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered, "the order never reached its blocking work");
+        assert_eq!(count(), 1);
+        task.abort();
+        let _ = task.await;
+        sleep(Duration::from_millis(50)).await;
+        let left = count();
+        // The blocking work runs to its end before the probe is disarmed.
+        sleep(Duration::from_millis(900)).await;
+        blocking_probe::disarm(ORDER);
+        assert_eq!(left, 0, "a cancelled order stayed in the in-flight table");
+    }
+
+    /// An order that only waits for an identical one in flight is not in
+    /// the in-flight table: the table holds the work, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_follower_is_not_in_the_in_flight_table() {
+        use crate::helper_rx_utility::blocking_probe;
+        const ORDER: &str = "detect_agent_clis";
+        let count = || {
+            crate::helper_watchdog::in_flight()
+                .snapshot()
+                .iter()
+                .filter(|(_, o)| o.name == ORDER)
+                .count()
+        };
+        let run = || {
+            tokio::spawn(async {
+                rpc_run_safe(
+                    "utilityorder",
+                    ORDER,
+                    "[]",
+                    r#"{"home":"/nonexistent-helper-test-home"}"#,
+                    "",
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .await
+            })
+        };
+        blocking_probe::arm(ORDER, Duration::from_millis(800));
+        let executor = run();
+        for _ in 0..100 {
+            if blocking_probe::entered(ORDER) == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let follower = run();
+        sleep(Duration::from_millis(100)).await;
+        let in_table = count();
+        let a = executor.await.expect("executor");
+        let b = follower.await.expect("follower");
+        let executed = blocking_probe::entered(ORDER);
+        blocking_probe::disarm(ORDER);
+        assert!(a.is_ok() && b.is_ok(), "{:?} {:?}", a.err(), b.err());
+        assert_eq!(executed, 1, "the follower executed the order");
+        assert_eq!(in_table, 1, "a follower was entered in the in-flight table");
     }
 
     #[tokio::test]

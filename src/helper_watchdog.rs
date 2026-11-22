@@ -13,15 +13,15 @@
 //!   its name and duration when it ends;
 //! - a watchdog on its own OS thread, which keeps running while every async
 //!   worker is held, reads that table and a heartbeat a tokio task updates
-//!   every second, and logs the orders running past their threshold and a
-//!   runtime whose heartbeat went stale, each at most once per report period
-//!   ([`start`]).
+//!   every second, and logs the orders running past their threshold (one
+//!   line naming all of them) and a runtime whose heartbeat went stale, each
+//!   at most once per report period ([`start`]). A check after a pause of
+//!   the watchdog itself (system sleep, a debugger stop) reports nothing.
 //!
 //! Neither ever logs an order's arguments: they carry paths, pids and the
 //! callers' homes. The decision is [`WatchdogMonitor::check`], a function of
 //! the time it is given, so it is tested on a fake clock.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -45,8 +45,9 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the watchdog thread looks.
 pub const WATCHDOG_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
-/// An order, and a stall, is reported at most once per this period: a stall
-/// of two minutes writes four or five lines.
+/// The slow-orders line, and the stall line, are written at most once per
+/// this period: a stall of two minutes writes four or five lines, sixteen
+/// minutes of slow orders about thirty.
 pub const WATCHDOG_REPORT_PERIOD: Duration = Duration::from_secs(30);
 
 /// The most orders one line names; the others are counted.
@@ -141,8 +142,8 @@ pub fn track_order(name: &str, threshold: Duration) -> OrderTicket<'static> {
 }
 
 /// An order's place in an in-flight table. Dropping it takes the order out
-/// (the order ended, or its caller went away and the order's future was
-/// dropped) and logs one line when the order ran past its threshold.
+/// (the order ended, or its future was dropped because its caller went away
+/// or it panicked) and logs one line when the order ran past its threshold.
 pub struct OrderTicket<'a> {
     table: &'a InFlightOrders,
     id: u64,
@@ -220,7 +221,7 @@ pub fn slow_order_line(
         )
     } else {
         format!(
-            "Helper order {} ended after {:.1} s without producing a result (its caller went away)",
+            "Helper order {} ended after {:.1} s without producing a result (its caller went away or it panicked)",
             name,
             elapsed.as_secs_f64()
         )
@@ -307,30 +308,42 @@ struct Stall {
 /// writes, with the rate limit.
 pub struct WatchdogMonitor {
     config: WatchdogConfig,
-    /// When each order still in flight was last reported.
-    reported: HashMap<u64, Instant>,
+    /// When the last line naming slow orders was written (a stall line
+    /// names the orders in flight, so it counts).
+    last_slow_report: Option<Instant>,
     stall: Option<Stall>,
+    /// When the previous check ran.
+    previous_check: Option<Instant>,
+    /// When the watchdog last resumed after not running: the heartbeat is
+    /// judged from there, not from before the pause.
+    resumed_at: Option<Instant>,
 }
 
 impl WatchdogMonitor {
     pub fn new(config: WatchdogConfig) -> Self {
         Self {
             config,
-            reported: HashMap::new(),
+            last_slow_report: None,
             stall: None,
+            previous_check: None,
+            resumed_at: None,
         }
     }
 
     /// One look at `now`, with the heartbeat's last beat and the orders in
     /// flight.
     ///
+    /// - A check that comes more than the stall threshold after the previous
+    ///   one says nothing: the watchdog itself was not running (system
+    ///   sleep, a debugger stop, a paused VM), so neither was the heartbeat
+    ///   task, and the runtime gets the threshold from now to beat again.
     /// - A stale heartbeat writes one `RuntimeUnresponsive` naming every
     ///   order in flight, then nothing for a report period; meanwhile no
     ///   `SlowOrders` line (the stall line names the orders).
     /// - The first fresh heartbeat after a reported stall writes one
     ///   `RuntimeResponsive`.
-    /// - Otherwise the orders past their threshold that were not reported
-    ///   within a report period go in one `SlowOrders` line.
+    /// - Otherwise, at most once per report period, one `SlowOrders` line
+    ///   names every order past its threshold.
     pub fn check(
         &mut self,
         now: Instant,
@@ -338,22 +351,23 @@ impl WatchdogMonitor {
         in_flight: &[(u64, InFlightOrder)],
     ) -> Vec<WatchdogReport> {
         let period = self.config.report_period;
-        // An order that ended is forgotten.
-        self.reported
-            .retain(|id, _| in_flight.iter().any(|(order_id, _)| order_id == id));
+        if let Some(previous) = self.previous_check.replace(now) {
+            if now.saturating_duration_since(previous) > self.config.stall_threshold {
+                self.resumed_at = Some(now);
+                return Vec::new();
+            }
+        }
+        let last_beat = self
+            .resumed_at
+            .map_or(last_beat, |resumed| last_beat.max(resumed));
         let age = |order: &InFlightOrder| now.saturating_duration_since(order.started);
-        let due = |reported: &HashMap<u64, Instant>, id: &u64| {
-            reported
-                .get(id)
-                .is_none_or(|at| now.saturating_duration_since(*at) >= period)
-        };
+        let period_over =
+            |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= period);
 
         let mut reports = Vec::new();
         let stale_for = now.saturating_duration_since(last_beat);
         if stale_for >= self.config.stall_threshold {
-            let report_now = self
-                .stall
-                .is_none_or(|stall| now.saturating_duration_since(stall.last_report) >= period);
+            let report_now = period_over(self.stall.map(|stall| stall.last_report));
             let longest_stale = self
                 .stall
                 .map_or(stale_for, |stall| stall.longest_stale.max(stale_for));
@@ -364,11 +378,7 @@ impl WatchdogMonitor {
                     .collect();
                 orders.sort_by(|a, b| b.1.cmp(&a.1));
                 reports.push(WatchdogReport::RuntimeUnresponsive { stale_for, orders });
-                for (id, order) in in_flight {
-                    if age(order) > order.threshold {
-                        self.reported.insert(*id, now);
-                    }
-                }
+                self.last_slow_report = Some(now);
             }
             self.stall = Some(Stall {
                 last_report: match (report_now, self.stall) {
@@ -386,19 +396,17 @@ impl WatchdogMonitor {
             });
         }
 
-        let mut slow: Vec<(u64, String, Duration)> = in_flight
-            .iter()
-            .filter(|(id, order)| age(order) > order.threshold && due(&self.reported, id))
-            .map(|(id, order)| (*id, order.name.clone(), age(order)))
-            .collect();
-        if !slow.is_empty() {
-            slow.sort_by(|a, b| b.2.cmp(&a.2));
-            for (id, _, _) in &slow {
-                self.reported.insert(*id, now);
+        if period_over(self.last_slow_report) {
+            let mut slow: Vec<(String, Duration)> = in_flight
+                .iter()
+                .filter(|(_, order)| age(order) > order.threshold)
+                .map(|(_, order)| (order.name.clone(), age(order)))
+                .collect();
+            if !slow.is_empty() {
+                slow.sort_by(|a, b| b.1.cmp(&a.1));
+                self.last_slow_report = Some(now);
+                reports.push(WatchdogReport::SlowOrders { orders: slow });
             }
-            reports.push(WatchdogReport::SlowOrders {
-                orders: slow.into_iter().map(|(_, name, age)| (name, age)).collect(),
-            });
         }
         reports
     }
@@ -596,10 +604,14 @@ mod tests {
         let mut metric = order("metricorder/capture", t0);
         metric.threshold = secs(60);
         let orders = vec![(1, metric)];
-        let now = t0 + secs(30);
-        assert!(monitor.check(now, now, &orders).is_empty());
-        let now = t0 + secs(61);
-        assert_eq!(monitor.check(now, now, &orders).len(), 1);
+        let mut reported_at = Vec::new();
+        for step in 1..=31u64 {
+            let now = t0 + secs(step * 2);
+            if !monitor.check(now, now, &orders).is_empty() {
+                reported_at.push(step * 2);
+            }
+        }
+        assert_eq!(reported_at, vec![62]);
     }
 
     /// A stale heartbeat: one stall line naming every order in flight, then
@@ -710,20 +722,108 @@ mod tests {
         );
     }
 
-    /// An order that ended is forgotten: a new order that reuses nothing of
-    /// it is reported on its own schedule.
+    /// One slow-orders line per report period, naming every order past its
+    /// threshold then: an order that becomes slow after a line waits for the
+    /// next one, and an order that ended is no longer named.
     #[test]
-    fn an_ended_order_is_forgotten() {
+    fn one_slow_line_per_period_names_every_slow_order() {
         let t0 = Instant::now();
         let mut monitor = monitor();
-        let first = vec![(1, order("get_sessions", t0))];
-        assert_eq!(monitor.check(t0 + secs(11), t0 + secs(11), &first).len(), 1);
-        assert!(monitor.check(t0 + secs(13), t0 + secs(13), &[]).is_empty());
-        assert!(monitor.reported.is_empty());
-        let second = vec![(2, order("get_sessions", t0 + secs(2)))];
+        let both = vec![
+            (1, order("get_sessions", t0)),
+            (2, order("get_file_events", t0 + secs(4))),
+        ];
+        let mut lines = Vec::new();
+        for step in 1..=50u64 {
+            let now = t0 + secs(step * 2);
+            // The second order ends at 60 s.
+            let live: Vec<(u64, InFlightOrder)> = both
+                .iter()
+                .filter(|(id, _)| *id == 1 || now < t0 + secs(60))
+                .cloned()
+                .collect();
+            for report in monitor.check(now, now, &live) {
+                lines.push((step * 2, report.line()));
+            }
+        }
         assert_eq!(
-            monitor.check(t0 + secs(13), t0 + secs(13), &second).len(),
-            1
+            lines,
+            vec![
+                (
+                    12,
+                    "Helper orders running past their threshold: get_sessions 12 s".to_string()
+                ),
+                (
+                    42,
+                    "Helper orders running past their threshold: get_sessions 42 s, get_file_events 38 s"
+                        .to_string()
+                ),
+                (
+                    72,
+                    "Helper orders running past their threshold: get_sessions 72 s".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// Twelve orders crossing their threshold at different checks while the
+    /// runtime answers (orders queued behind one that holds a lock): one line
+    /// per report period, not one per order.
+    #[test]
+    fn staggered_slow_orders_write_one_line_per_period() {
+        let t0 = Instant::now();
+        let mut monitor = monitor();
+        let orders: Vec<(u64, InFlightOrder)> = (0..12u64)
+            .map(|i| {
+                (
+                    i,
+                    order(
+                        &format!("order_{}", i),
+                        t0 + Duration::from_millis(2_500 * i),
+                    ),
+                )
+            })
+            .collect();
+        let mut lines = 0;
+        for step in 0..=150u64 {
+            let now = t0 + secs(step * 2);
+            let live: Vec<(u64, InFlightOrder)> = orders
+                .iter()
+                .filter(|(_, o)| o.started <= now)
+                .cloned()
+                .collect();
+            lines += monitor.check(now, now, &live).len();
+        }
+        assert!(lines <= 11, "{} slow-order lines in 300 s", lines);
+    }
+
+    /// A check long after the previous one means the watchdog itself did not
+    /// run (system sleep, a debugger stop): no stall is reported for the
+    /// pause, and the runtime gets the stall threshold from the resume to
+    /// beat again.
+    #[test]
+    fn a_watchdog_that_did_not_run_does_not_report_a_stall() {
+        let t0 = Instant::now();
+        let mut monitor = monitor();
+        assert!(monitor.check(t0 + secs(2), t0 + secs(2), &[]).is_empty());
+        // The host slept 8 h; the watchdog wakes before the heartbeat beats.
+        let resumed = t0 + secs(8 * 3600);
+        assert!(monitor.check(resumed, t0 + secs(2), &[]).is_empty());
+        assert!(monitor
+            .check(resumed + secs(2), t0 + secs(2), &[])
+            .is_empty());
+        // A heartbeat that still does not beat after the resume is a stall,
+        // measured from the resume.
+        let mut stall = Vec::new();
+        for step in 2..=6u64 {
+            stall.extend(monitor.check(resumed + secs(step * 2), t0 + secs(2), &[]));
+        }
+        assert_eq!(
+            stall,
+            vec![WatchdogReport::RuntimeUnresponsive {
+                stale_for: secs(10),
+                orders: vec![],
+            }]
         );
     }
 
@@ -773,7 +873,7 @@ mod tests {
         assert_eq!(
             slow_order_line("process_events_since", secs(46), SLOW_UTILITY_ORDER, false).as_deref(),
             Some(
-                "Helper order process_events_since ended after 46.0 s without producing a result (its caller went away)"
+                "Helper order process_events_since ended after 46.0 s without producing a result (its caller went away or it panicked)"
             )
         );
     }
