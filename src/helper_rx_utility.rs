@@ -76,6 +76,81 @@ lazy_static! {
 ))]
 const FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT: usize = 128;
 
+/// Run an order's blocking work (file system reads and walks, process table
+/// reads, handle probes, process spawns, large serializations) on the
+/// runtime's blocking pool and wait for it. Every order the app sends shares
+/// the helper's async workers, and blocking work on one of them holds it for
+/// as long as the work takes. The closure owns what it needs: no lock guard
+/// crosses into it. `order` names the order in the error of a task that
+/// panicked.
+async fn run_blocking<T, F>(order: &'static str, work: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        blocking_probe::enter(order);
+        work()
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{} task failed: {}", order, e))
+}
+
+/// Test hook in [`run_blocking`]: an armed order sleeps on entry (stands in
+/// for its blocking work, so a test can tell whether that work holds an
+/// async worker) and counts its entries.
+#[cfg(test)]
+pub(crate) mod blocking_probe {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, LazyLock};
+    use std::time::Duration;
+    use undeadlock::CustomDashMap;
+
+    static PROBES: LazyLock<CustomDashMap<&'static str, (Duration, Arc<AtomicU32>)>> =
+        LazyLock::new(|| CustomDashMap::new("helper_blocking_probes"));
+
+    pub(crate) fn arm(order: &'static str, delay: Duration) {
+        PROBES.insert(order, (delay, Arc::new(AtomicU32::new(0))));
+    }
+
+    pub(crate) fn disarm(order: &'static str) {
+        PROBES.remove(order);
+    }
+
+    pub(crate) fn entered(order: &'static str) -> u32 {
+        PROBES
+            .get(order)
+            .map(|probe| probe.value().1.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn enter(order: &'static str) {
+        let armed = PROBES
+            .get(order)
+            .map(|probe| (probe.value().0, probe.value().1.clone()));
+        if let Some((delay, entries)) = armed {
+            entries.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(delay);
+        }
+    }
+}
+
+/// bincode, then base64: the envelope the session and file-event orders
+/// carry over the string-only channel. Returns the encoded text and the
+/// bincode length.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    any(feature = "packetcapture", feature = "fim")
+))]
+fn encode_bincode_base64<T: serde::Serialize>(
+    value: &T,
+) -> std::result::Result<(String, usize), bincode::error::EncodeError> {
+    let bytes = bincode::serde::encode_to_vec(value, bincode::config::standard())?;
+    let bincode_len = bytes.len();
+    Ok((general_purpose::STANDARD.encode(&bytes), bincode_len))
+}
+
 // Detect and check interface changes
 pub async fn check_interfaces_changes() -> bool {
     let interfaces = get_valid_network_interfaces();
@@ -227,8 +302,8 @@ pub async fn utility_model_authenticity() -> Result<String> {
 }
 
 pub async fn utility_get_logs() -> Result<String> {
-    let logs = get_all_logs();
-    Ok(logs)
+    // Formats the whole log ring (up to 20,000 lines) into one text.
+    run_blocking("get_logs", get_all_logs).await
 }
 
 /// The user's crash-report setting, sent by the app's core: the helper runs
@@ -257,7 +332,12 @@ pub async fn utility_set_error_reporting(enabled: &str) -> Result<String> {
 /// cannot read it itself. Thin delegate to the shared reader, which a
 /// standalone core calls directly.
 pub async fn utility_get_managed_secrets() -> Result<String> {
-    let read = crate::managed_config::read_managed_secrets();
+    // A file read (an antivirus may scan it on open).
+    let read = run_blocking(
+        "get_managed_secrets",
+        crate::managed_config::read_managed_secrets,
+    )
+    .await?;
     serde_json::to_string(&read)
         .map_err(|e| anyhow::anyhow!("Failed to serialize managed secrets: {}", e))
 }
@@ -503,26 +583,37 @@ pub async fn utility_get_sessions(incremental: bool) -> Result<String> {
     info!("Starting get_sessions (incremental: {})", incremental);
     let sessions = CAPTURE.read().await.get_sessions(incremental).await;
     let fetch_elapsed_ms = start.elapsed().as_millis();
+    let session_count = sessions.len();
     // Use bincode for efficient binary serialization (5-10x smaller/faster than JSON)
-    // Then base64 encode for transport over the string-based protobuf channel
-    let bincode_sessions =
-        match bincode::serde::encode_to_vec(&sessions, bincode::config::standard()) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                error!("Error serializing sessions to bincode: {}", e);
-                return order_error(
-                    &format!("error serializing sessions to bincode: {}", e),
-                    false,
-                );
-            }
-        };
-    let bincode_len = bincode_sessions.len();
-    let bincode_elapsed_ms = start.elapsed().as_millis();
-    let encoded = general_purpose::STANDARD.encode(&bincode_sessions);
-    let base64_elapsed_ms = start.elapsed().as_millis();
+    // Then base64 encode for transport over the string-based protobuf channel.
+    // Both passes over every returned session run on the blocking pool.
+    let encoded = run_blocking("get_sessions", move || {
+        let bincode_sessions =
+            bincode::serde::encode_to_vec(&sessions, bincode::config::standard())?;
+        let bincode_len = bincode_sessions.len();
+        let bincode_elapsed_ms = start.elapsed().as_millis();
+        let encoded = general_purpose::STANDARD.encode(&bincode_sessions);
+        Ok::<_, bincode::error::EncodeError>((
+            encoded,
+            bincode_len,
+            bincode_elapsed_ms,
+            start.elapsed().as_millis(),
+        ))
+    })
+    .await?;
+    let (encoded, bincode_len, bincode_elapsed_ms, base64_elapsed_ms) = match encoded {
+        Ok(encoded) => encoded,
+        Err(e) => {
+            error!("Error serializing sessions to bincode: {}", e);
+            return order_error(
+                &format!("error serializing sessions to bincode: {}", e),
+                false,
+            );
+        }
+    };
     info!(
         "Returning {} sessions, incremental: {}, size: {} bytes (bincode: {} bytes, fetch: {}ms, bincode: {}ms, base64: {}ms)",
-        sessions.len(),
+        session_count,
         incremental,
         encoded.len(),
         bincode_len,
@@ -578,22 +669,25 @@ pub async fn utility_get_whitelist_exceptions(incremental: bool) -> Result<Strin
         .await
         .get_whitelist_exceptions(incremental)
         .await;
-    // Use bincode for efficient binary serialization
-    let bincode_exceptions =
-        match bincode::serde::encode_to_vec(&exceptions, bincode::config::standard()) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                error!("Error serializing whitelist exceptions to bincode: {}", e);
-                return order_error(
-                    &format!("error serializing whitelist exceptions to bincode: {}", e),
-                    false,
-                );
-            }
-        };
-    let encoded = general_purpose::STANDARD.encode(&bincode_exceptions);
+    let exception_count = exceptions.len();
+    // Use bincode for efficient binary serialization, on the blocking pool
+    let encoded = match run_blocking("get_whitelist_exceptions", move || {
+        encode_bincode_base64(&exceptions)
+    })
+    .await?
+    {
+        Ok((encoded, _)) => encoded,
+        Err(e) => {
+            error!("Error serializing whitelist exceptions to bincode: {}", e);
+            return order_error(
+                &format!("error serializing whitelist exceptions to bincode: {}", e),
+                false,
+            );
+        }
+    };
     info!(
         "Returning {} whitelist exceptions, incremental: {}, size: {} bytes (bincode+base64)",
-        exceptions.len(),
+        exception_count,
         incremental,
         encoded.len()
     );
@@ -862,8 +956,13 @@ pub async fn utility_collect_agent_transcripts(
 
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse collect_agent_transcripts args: {}", e))?;
-    let home_path = require_caller_home(&args.home, "collect_agent_transcripts")?;
-    crate::agent_transcripts::collect_to_json(agent_type, &home_path, &args.options)
+    let agent_type = agent_type.to_string();
+    // Transcript file reads under the user's home.
+    run_blocking("collect_agent_transcripts", move || {
+        let home_path = require_caller_home(&args.home, "collect_agent_transcripts")?;
+        crate::agent_transcripts::collect_to_json(&agent_type, &home_path, &args.options)
+    })
+    .await?
 }
 
 /// Which of the given agent types have a detected headless CLI on this host.
@@ -881,11 +980,14 @@ pub async fn utility_detect_agent_clis(agent_types_json: &str, args_json: &str) 
         .map_err(|e| anyhow::anyhow!("Failed to parse detect_agent_clis agent types: {}", e))?;
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse detect_agent_clis args: {}", e))?;
-    let home_path = require_caller_home(&args.home, "detect_agent_clis")?;
-
-    let detected = crate::agent_cli_insight::detect_agent_clis(&agent_types, Some(&home_path));
-    serde_json::to_string(&detected)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize detected agent CLIs: {}", e))
+    // A file probe per agent, search directory and binary name.
+    run_blocking("detect_agent_clis", move || {
+        let home_path = require_caller_home(&args.home, "detect_agent_clis")?;
+        let detected = crate::agent_cli_insight::detect_agent_clis(&agent_types, Some(&home_path));
+        serde_json::to_string(&detected)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize detected agent CLIs: {}", e))
+    })
+    .await?
 }
 
 /// Run a read-only, ephemeral Enlightenment Coach insight generation through
@@ -935,20 +1037,24 @@ pub async fn utility_run_agent_cli_fix_interactive(
     let args: Args = serde_json::from_str(args_json).map_err(|e| {
         anyhow::anyhow!("Failed to parse run_agent_cli_fix_interactive args: {}", e)
     })?;
-    let home_path = require_caller_home(&args.home, "run_agent_cli_fix_interactive")?;
-
-    let spawn = crate::agent_cli_insight::run_agent_cli_fix_interactive(
-        agent_type,
-        &args.workspace_path,
-        &args.prompt,
-        Some(&home_path),
-    )?;
-    serde_json::to_string(&spawn).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to serialize interactive fix launch confirmation: {}",
-            e
-        )
+    let agent_type = agent_type.to_string();
+    // File writes and a terminal process spawn in the user's session.
+    run_blocking("run_agent_cli_fix_interactive", move || {
+        let home_path = require_caller_home(&args.home, "run_agent_cli_fix_interactive")?;
+        let spawn = crate::agent_cli_insight::run_agent_cli_fix_interactive(
+            &agent_type,
+            &args.workspace_path,
+            &args.prompt,
+            Some(&home_path),
+        )?;
+        serde_json::to_string(&spawn).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to serialize interactive fix launch confirmation: {}",
+                e
+            )
+        })
     })
+    .await?
 }
 
 /// Build the structural agent-visibility bundle (MCP inventory + risk findings,
@@ -987,9 +1093,14 @@ pub async fn utility_process_events_since(since_ms: &str, listed_pids: &str) -> 
             serde_json::from_str(text).map_err(|e| anyhow::anyhow!("Invalid pid list: {}", e))?
         }
     };
-    let batch = crate::process_event_relay::process_events_since(since_ms, &listed_pids);
-    serde_json::to_string(&batch)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize process events: {}", e))
+    // A process table read for the listed pids, a copy of up to the whole
+    // ring, and its serialization.
+    run_blocking("process_events_since", move || {
+        let batch = crate::process_event_relay::process_events_since(since_ms, &listed_pids);
+        serde_json::to_string(&batch)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize process events: {}", e))
+    })
+    .await?
 }
 
 /// The processes recorded per file of the agent transcript stores, and the
@@ -1003,9 +1114,14 @@ pub async fn utility_store_writers_since(cursor_json: &str) -> Result<String> {
         text => serde_json::from_str(text)
             .map_err(|e| anyhow::anyhow!("Invalid store-writers cursor: {}", e))?,
     };
-    let batch = crate::store_writer_relay::store_writers_since(&cursor);
-    serde_json::to_string(&batch)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize store writers: {}", e))
+    // The record's table is a synchronous lock its reader retries for, and
+    // the read drains the events the sensors queued.
+    run_blocking("store_writers_since", move || {
+        let batch = crate::store_writer_relay::store_writers_since(&cursor);
+        serde_json::to_string(&batch)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize store writers: {}", e))
+    })
+    .await?
 }
 
 /// Platform signature verdicts for the binaries in `arg1` (a JSON array of
@@ -1032,11 +1148,14 @@ pub async fn utility_collect_agent_visibility(_domain: &str, args_json: &str) ->
 
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse collect_agent_visibility args: {}", e))?;
-    let home_path = require_caller_home(&args.home, "collect_agent_visibility")?;
-
-    let bundle = crate::agent_visibility::build_visibility_bundle(&home_path);
-    serde_json::to_string(&bundle)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize visibility bundle: {}", e))
+    // Configuration file reads and walks under the user's home.
+    run_blocking("collect_agent_visibility", move || {
+        let home_path = require_caller_home(&args.home, "collect_agent_visibility")?;
+        let bundle = crate::agent_visibility::build_visibility_bundle(&home_path);
+        serde_json::to_string(&bundle)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize visibility bundle: {}", e))
+    })
+    .await?
 }
 
 /// Read a single instruction artifact body (skill / command / rule) on demand,
@@ -1063,15 +1182,19 @@ pub async fn utility_read_instruction_content(tier: &str, args_json: &str) -> Re
         return Err(anyhow::anyhow!("read_instruction_content: empty path"));
     }
 
-    let home_path = require_caller_home(&args.home, "read_instruction_content")?;
-
-    let result = crate::agent_visibility::read_instruction_content(
-        std::path::Path::new(&args.path),
-        &home_path,
-        tier,
-    );
-    serde_json::to_string(&result)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize instruction content result: {}", e))
+    let tier = tier.to_string();
+    // A file read under the user's home.
+    run_blocking("read_instruction_content", move || {
+        let home_path = require_caller_home(&args.home, "read_instruction_content")?;
+        let result = crate::agent_visibility::read_instruction_content(
+            std::path::Path::new(&args.path),
+            &home_path,
+            &tier,
+        );
+        serde_json::to_string(&result)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize instruction content result: {}", e))
+    })
+    .await?
 }
 
 /// Reveal a path in the operator's file manager. Crosses the macOS sandbox
@@ -1092,7 +1215,11 @@ pub async fn utility_kill_process(arg1: &str) -> Result<String> {
     }
     let args: Args = serde_json::from_str(arg1)
         .map_err(|e| anyhow::anyhow!("kill_process: invalid arguments: {}", e))?;
-    let outcome = crate::process_control::kill_process(args.pid, &args.expected_path);
+    // Process table reads, and up to two seconds of waiting for the exit.
+    let outcome = run_blocking("kill_process", move || {
+        crate::process_control::kill_process(args.pid, &args.expected_path)
+    })
+    .await?;
     serde_json::to_string(&outcome)
         .map_err(|e| anyhow::anyhow!("Failed to serialize kill_process outcome: {}", e))
 }
@@ -1101,10 +1228,16 @@ pub async fn utility_reveal_path_in_file_manager(path: &str, user_home: &str) ->
     if path.trim().is_empty() {
         return Err(anyhow::anyhow!("reveal_path_in_file_manager: empty path"));
     }
-    let home_path = require_caller_home(user_home, "reveal_path_in_file_manager")?;
-    let result = crate::file_reveal::reveal_path_in_file_manager(path, &home_path);
-    serde_json::to_string(&result)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize reveal result: {}", e))
+    let path = path.to_string();
+    let user_home = user_home.to_string();
+    // Path resolution on disk and a file manager process spawn.
+    run_blocking("reveal_path_in_file_manager", move || {
+        let home_path = require_caller_home(&user_home, "reveal_path_in_file_manager")?;
+        let result = crate::file_reveal::reveal_path_in_file_manager(&path, &home_path);
+        serde_json::to_string(&result)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize reveal result: {}", e))
+    })
+    .await?
 }
 
 /// Resolve the distinct workspace roots referenced by a set of transcript
@@ -1130,9 +1263,14 @@ pub async fn utility_collect_workspace_inventory(
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse collect_workspace_inventory args: {}", e))?;
 
-    let inventories = crate::agent_visibility::collect_workspace_inventories(&args.source_paths);
-    serde_json::to_string(&inventories)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize workspace inventories: {}", e))
+    // Walks of each workspace root's instruction directories.
+    run_blocking("collect_workspace_inventory", move || {
+        let inventories =
+            crate::agent_visibility::collect_workspace_inventories(&args.source_paths);
+        serde_json::to_string(&inventories)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize workspace inventories: {}", e))
+    })
+    .await?
 }
 
 /// Confirm which observed instruction paths are absent on disk (a `NotFound`
@@ -1160,9 +1298,13 @@ pub async fn utility_confirm_absent_instruction_paths(
         )
     })?;
 
-    let absent = crate::agent_visibility::confirm_absent_instruction_paths(&args.paths);
-    serde_json::to_string(&absent)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize absent instruction paths: {}", e))
+    // A stat per candidate path (a drive or network folder can be slow).
+    run_blocking("confirm_absent_instruction_paths", move || {
+        let absent = crate::agent_visibility::confirm_absent_instruction_paths(&args.paths);
+        serde_json::to_string(&absent)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize absent instruction paths: {}", e))
+    })
+    .await?
 }
 
 #[cfg(all(
@@ -1185,29 +1327,40 @@ pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str)
         })
     };
     let user_home = start_args.user_home;
+    let raw_paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
 
-    {
-        let mut guard = FIM_WATCHER.write().await;
-        if let Some(watcher) = guard.take() {
+    // The running watcher is taken out under the lock; it is stopped, and
+    // the new one started, on the blocking pool without the lock: the start
+    // waits up to seconds for Endpoint Security and registers every root
+    // with the OS, and a stop joins the transcript reader.
+    let previous = FIM_WATCHER.write().await.take();
+    let started = run_blocking("start_file_monitor", move || {
+        if let Some(watcher) = previous {
             watcher.stop();
         }
-    }
-    crate::fim_support::stop_transcript_capture();
+        crate::fim_support::stop_transcript_capture();
 
-    let raw_paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
-    let user_home_path = (!user_home.is_empty()).then(|| std::path::Path::new(&user_home));
-    // Explicit paths keep every event; the default roots are split by the
-    // catalog (`watch_roots_early_drop`), as on the standalone path.
-    let watch_roots =
-        crate::fim_support::resolve_fim_watch_roots(&raw_paths, user_home_path, FimMode::Desktop);
+        let user_home_path = (!user_home.is_empty()).then(|| std::path::Path::new(&user_home));
+        // Explicit paths keep every event; the default roots are split by the
+        // catalog (`watch_roots_early_drop`), as on the standalone path.
+        let watch_roots = crate::fim_support::resolve_fim_watch_roots(
+            &raw_paths,
+            user_home_path,
+            FimMode::Desktop,
+        );
 
-    let config = crate::fim_support::current_fim_config();
-    match FimWatcher::start_with_roots(watch_roots, config) {
-        Ok(watcher) => {
-            let mut guard = FIM_WATCHER.write().await;
-            *guard = Some(watcher);
-            info!("File monitor started via helper");
+        let config = crate::fim_support::current_fim_config();
+        let started = FimWatcher::start_with_roots(watch_roots, config);
+        if started.is_ok() {
             crate::fim_support::start_transcript_capture(user_home_path);
+        }
+        started
+    })
+    .await?;
+    match started {
+        Ok(watcher) => {
+            *FIM_WATCHER.write().await = Some(watcher);
+            info!("File monitor started via helper");
             Ok("".to_string())
         }
         Err(e) => {
@@ -1222,12 +1375,16 @@ pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str)
     feature = "fim"
 ))]
 pub async fn utility_stop_file_monitor() -> Result<String> {
-    let mut guard = FIM_WATCHER.write().await;
-    if let Some(watcher) = guard.take() {
-        watcher.stop();
-        info!("File monitor stopped via helper");
-    }
-    crate::fim_support::stop_transcript_capture();
+    // Taken out under the lock, stopped on the blocking pool without it.
+    let previous = FIM_WATCHER.write().await.take();
+    run_blocking("stop_file_monitor", move || {
+        if let Some(watcher) = previous {
+            watcher.stop();
+            info!("File monitor stopped via helper");
+        }
+        crate::fim_support::stop_transcript_capture();
+    })
+    .await?;
     Ok("".to_string())
 }
 
@@ -1292,63 +1449,42 @@ pub async fn utility_get_file_events(incremental: bool) -> Result<String> {
         })
     };
 
-    let payload = match snapshot_inputs {
+    // Mirror `FlodbaddCapture::get_sessions(incremental: bool)`: read the
+    // previous cursor, fetch deltas, then advance the cursor. The cursor is
+    // an async lock: read before the blocking work and written after it,
+    // never held across it.
+    let (inputs, cursor) = match snapshot_inputs {
         Some((store, watch_paths, is_monitoring, cursor)) => {
-            // Backfill mutates the store and bumps `last_modified` on affected
-            // events so the next incremental tick picks them up automatically.
-            flodbadd::fim::backfill_missing_process_attribution(
-                &store,
-                FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT,
-            );
-
-            // Mirror `FlodbaddCapture::get_sessions(incremental: bool)`:
-            // read the previous cursor, fetch deltas, then advance the cursor.
-            let prev_cursor = {
-                let reader = cursor.read().await;
-                *reader
-            };
-            let events = if incremental {
-                store.get_events_modified_since(prev_cursor)
-            } else {
-                store.get_all_events()
-            };
-            {
-                let mut writer = cursor.write().await;
-                *writer = now;
-            }
-
-            let event_count = store.event_count() as u64;
-            let last_event_time = events.first().map(|e| e.last_modified.to_rfc3339());
-            let has_suspicious = store.has_suspicious_events();
-
-            FimEventsPayload {
-                events,
-                is_monitoring,
-                watch_paths,
-                event_count,
-                last_event_time,
-                has_suspicious_events: has_suspicious,
-                cursor_now: now,
-                incremental,
-            }
+            let prev_cursor = *cursor.read().await;
+            (
+                Some(FileEventsInputs {
+                    store,
+                    watch_paths,
+                    is_monitoring,
+                    prev_cursor,
+                }),
+                Some(cursor),
+            )
         }
-        None => FimEventsPayload {
-            events: vec![],
-            is_monitoring: false,
-            watch_paths: vec![],
-            event_count: 0,
-            last_event_time: None,
-            has_suspicious_events: false,
-            cursor_now: now,
-            incremental,
-        },
+        None => (None, None),
     };
 
-    // bincode + base64, same envelope as utility_get_sessions, so the gRPC
-    // string-only channel can carry binary payloads end-to-end.
-    let bincode_payload = match bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-    {
-        Ok(bytes) => bytes,
+    // The attribution backfill (its Tier 3 probes live open handles and
+    // process details per path), the copy of the events and their encoding:
+    // on the blocking pool.
+    let (returned_events, encoded) = run_blocking("get_file_events", move || {
+        let payload = file_events_payload(inputs, incremental, now);
+        // bincode + base64, same envelope as utility_get_sessions, so the gRPC
+        // string-only channel can carry binary payloads end-to-end.
+        (payload.events.len(), encode_bincode_base64(&payload))
+    })
+    .await?;
+    if let Some(cursor) = cursor {
+        *cursor.write().await = now;
+    }
+
+    let (encoded, bincode_len) = match encoded {
+        Ok(encoded) => encoded,
         Err(e) => {
             error!("Error serializing FIM events to bincode: {}", e);
             return order_error(
@@ -1357,12 +1493,10 @@ pub async fn utility_get_file_events(incremental: bool) -> Result<String> {
             );
         }
     };
-    let bincode_len = bincode_payload.len();
-    let encoded = general_purpose::STANDARD.encode(&bincode_payload);
     let elapsed_ms = start.elapsed().as_millis();
 
     // Polled at 1 Hz, so an empty result is just a heartbeat and stays at debug.
-    if payload.events.is_empty() {
+    if returned_events == 0 {
         tracing::debug!(
             "Returning no FIM events, incremental: {}, size: {} bytes (bincode: {} bytes, total: {}ms)",
             incremental,
@@ -1373,7 +1507,7 @@ pub async fn utility_get_file_events(incremental: bool) -> Result<String> {
     } else {
         info!(
             "Returning {} FIM events, incremental: {}, size: {} bytes (bincode: {} bytes, total: {}ms)",
-            payload.events.len(),
+            returned_events,
             incremental,
             encoded.len(),
             bincode_len,
@@ -1382,6 +1516,78 @@ pub async fn utility_get_file_events(incremental: bool) -> Result<String> {
     }
 
     Ok(encoded)
+}
+
+/// What `utility_get_file_events` read from the running watcher under its
+/// locks, for the part of the order that runs on the blocking pool.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+struct FileEventsInputs {
+    store: Arc<flodbadd::fim_events::FimEventStore>,
+    watch_paths: Vec<String>,
+    is_monitoring: bool,
+    prev_cursor: chrono::DateTime<chrono::Utc>,
+}
+
+/// The reply of `utility_get_file_events`: the store's events after the
+/// attribution backfill (all of them, or those modified after the cursor),
+/// or the empty reply of a helper that runs no watcher.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+fn file_events_payload(
+    inputs: Option<FileEventsInputs>,
+    incremental: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> FimEventsPayload {
+    let Some(FileEventsInputs {
+        store,
+        watch_paths,
+        is_monitoring,
+        prev_cursor,
+    }) = inputs
+    else {
+        return FimEventsPayload {
+            events: vec![],
+            is_monitoring: false,
+            watch_paths: vec![],
+            event_count: 0,
+            last_event_time: None,
+            has_suspicious_events: false,
+            cursor_now: now,
+            incremental,
+        };
+    };
+
+    // Backfill mutates the store and bumps `last_modified` on affected
+    // events so the next incremental tick picks them up automatically.
+    flodbadd::fim::backfill_missing_process_attribution(
+        &store,
+        FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT,
+    );
+
+    let events = if incremental {
+        store.get_events_modified_since(prev_cursor)
+    } else {
+        store.get_all_events()
+    };
+    let event_count = store.event_count() as u64;
+    let last_event_time = events.first().map(|e| e.last_modified.to_rfc3339());
+    let has_suspicious = store.has_suspicious_events();
+
+    FimEventsPayload {
+        events,
+        is_monitoring,
+        watch_paths,
+        event_count,
+        last_event_time,
+        has_suspicious_events: has_suspicious,
+        cursor_now: now,
+        incremental,
+    }
 }
 
 #[cfg(all(
@@ -1411,25 +1617,29 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
 
     // `delivery`: whether events still reach the watcher (its delivery
     // probe); the core reads a status without it as unmeasured delivery.
-    let status = match snapshot_inputs {
-        Some((store, is_running, watch_paths, delivery)) => serde_json::json!({
-            "is_monitoring": is_running,
-            "watch_paths": watch_paths,
-            "event_count": store.event_count() as u64,
-            "last_event_time": store.latest_timestamp().map(|ts| ts.to_rfc3339()),
-            "delivery": delivery,
-        }),
-        None => serde_json::json!({
-            "is_monitoring": false,
-            "watch_paths": [],
-            "event_count": 0,
-            "last_event_time": null,
-            "delivery": null,
-        }),
-    };
-
-    serde_json::to_string(&status)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize FIM status: {}", e))
+    // The newest timestamp is a pass over the whole store, whose shards the
+    // sensor threads write: on the blocking pool.
+    run_blocking("get_file_monitor_status", move || {
+        let status = match snapshot_inputs {
+            Some((store, is_running, watch_paths, delivery)) => serde_json::json!({
+                "is_monitoring": is_running,
+                "watch_paths": watch_paths,
+                "event_count": store.event_count() as u64,
+                "last_event_time": store.latest_timestamp().map(|ts| ts.to_rfc3339()),
+                "delivery": delivery,
+            }),
+            None => serde_json::json!({
+                "is_monitoring": false,
+                "watch_paths": [],
+                "event_count": 0,
+                "last_event_time": null,
+                "delivery": null,
+            }),
+        };
+        serde_json::to_string(&status)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize FIM status: {}", e))
+    })
+    .await?
 }
 
 #[cfg(all(
@@ -1726,6 +1936,205 @@ mod tests {
         assert_eq!(attestations.len(), 1, "{reply}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The longest time a 10 ms timer task went without running, on a fresh
+    /// runtime with one async worker, while `handler` ran as a task on that
+    /// worker; and the handler's output.
+    fn longest_timer_gap_while<Fut>(handler: Fut) -> (Duration, Fut::Output)
+    where
+        Fut: std::future::Future + Send + 'static,
+        Fut::Output: Send + 'static,
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let base = std::time::Instant::now();
+        let ms = move || u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_tick = Arc::new(AtomicU64::new(ms()));
+        let longest_gap = Arc::new(AtomicU64::new(0));
+        let ticks = Arc::new(AtomicU64::new(0));
+        {
+            let (last_tick, longest_gap, ticks) =
+                (last_tick.clone(), longest_gap.clone(), ticks.clone());
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let now = ms();
+                    let previous = last_tick.swap(now, Ordering::SeqCst);
+                    longest_gap.fetch_max(now.saturating_sub(previous), Ordering::SeqCst);
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        // The timer runs before the handler starts.
+        let warm_up = std::time::Instant::now();
+        while ticks.load(Ordering::SeqCst) < 3 {
+            assert!(
+                warm_up.elapsed() < Duration::from_secs(10),
+                "the timer task never ran"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        longest_gap.store(0, Ordering::SeqCst);
+        // Spawned, so it runs on the worker: `block_on` polls its own future
+        // on this thread.
+        let output = rt.block_on(async move { tokio::spawn(handler).await.expect("handler task") });
+        // A gap still open when the handler ended counts too.
+        let open = ms().saturating_sub(last_tick.load(Ordering::SeqCst));
+        let longest = longest_gap.load(Ordering::SeqCst).max(open);
+        rt.shutdown_timeout(Duration::from_secs(5));
+        (Duration::from_millis(longest), output)
+    }
+
+    type BoxedOrder = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>;
+
+    /// The file-event orders the app polls, where the helper is built with
+    /// the file monitor.
+    #[cfg(feature = "fim")]
+    fn fim_order_cases() -> Vec<(&'static str, BoxedOrder)> {
+        vec![
+            (
+                "get_file_events",
+                Box::pin(async { utility_get_file_events(true).await }),
+            ),
+            (
+                "get_file_monitor_status",
+                Box::pin(async { utility_get_file_monitor_status().await }),
+            ),
+        ]
+    }
+
+    #[cfg(not(feature = "fim"))]
+    fn fim_order_cases() -> Vec<(&'static str, BoxedOrder)> {
+        Vec::new()
+    }
+
+    /// The polled orders and the agent-surface reads do their blocking work
+    /// on the blocking pool. On a runtime with one async worker, each order
+    /// runs while a timer task ticks; the probe in `run_blocking` stands in
+    /// for the order's blocking work with a sleep. Work that held the worker
+    /// would hold the timer back by the whole sleep; the control shows the
+    /// measure sees that.
+    #[test]
+    fn orders_do_their_blocking_work_off_the_async_worker() {
+        const WORK: Duration = Duration::from_millis(600);
+        const BOUND: Duration = Duration::from_millis(300);
+
+        let (gap, ()) = longest_timer_gap_while(async { std::thread::sleep(WORK) });
+        assert!(
+            gap >= Duration::from_millis(500),
+            "the measure did not see a held worker: {:?}",
+            gap
+        );
+
+        let home =
+            std::env::temp_dir().join(format!("edamame_blocking_orders_{}", std::process::id()));
+        let skill = home.join(".claude/skills/probe/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: probe\n---\nA probe.\n").unwrap();
+        let home_text = home.to_string_lossy().to_string();
+        let absent_args = serde_json::json!({
+            "paths": [home.join(".claude/skills/gone/SKILL.md").to_string_lossy()]
+        })
+        .to_string();
+        let read_args = serde_json::json!({
+            "path": skill.to_string_lossy(),
+            "home": home_text,
+        })
+        .to_string();
+        let pids = serde_json::to_string(&[std::process::id()]).unwrap();
+
+        let mut cases: Vec<(&'static str, BoxedOrder)> = vec![
+            (
+                "process_events_since",
+                Box::pin(async move { utility_process_events_since("0", &pids).await }),
+            ),
+            (
+                "confirm_absent_instruction_paths",
+                Box::pin(async move {
+                    utility_confirm_absent_instruction_paths("", &absent_args).await
+                }),
+            ),
+            (
+                "read_instruction_content",
+                Box::pin(async move {
+                    utility_read_instruction_content("metadata_only", &read_args).await
+                }),
+            ),
+            (
+                "store_writers_since",
+                Box::pin(async { utility_store_writers_since("").await }),
+            ),
+        ];
+        cases.extend(fim_order_cases());
+
+        for (order, handler) in cases {
+            blocking_probe::arm(order, WORK);
+            let (gap, output) = longest_timer_gap_while(handler);
+            let entered = blocking_probe::entered(order);
+            blocking_probe::disarm(order);
+            assert!(output.is_ok(), "{}: {:?}", order, output.err());
+            assert_eq!(
+                entered, 1,
+                "{} did not run its work through run_blocking",
+                order
+            );
+            assert!(
+                gap < BOUND,
+                "{} held the async worker: the timer waited {:?}",
+                order,
+                gap
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Without a watcher the file-event order still answers its empty
+    /// payload, in the envelope the core decodes.
+    #[cfg(feature = "fim")]
+    #[tokio::test]
+    async fn the_file_event_orders_answer_without_a_watcher() {
+        if FIM_WATCHER.read().await.is_some() {
+            return;
+        }
+        let encoded = utility_get_file_events(true).await.unwrap();
+        let bytes = general_purpose::STANDARD.decode(encoded).unwrap();
+        let (payload, _): (FimEventsPayload, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert!(payload.events.is_empty());
+        assert!(!payload.is_monitoring);
+        assert!(payload.watch_paths.is_empty());
+        assert_eq!(payload.event_count, 0);
+        assert!(payload.incremental);
+
+        let status: serde_json::Value =
+            serde_json::from_str(&utility_get_file_monitor_status().await.unwrap()).unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({
+                "is_monitoring": false,
+                "watch_paths": [],
+                "event_count": 0,
+                "last_event_time": null,
+                "delivery": null,
+            })
+        );
+    }
+
+    /// A refused home is refused as before, from the blocking pool.
+    #[tokio::test]
+    async fn an_agent_surface_order_without_a_home_is_still_refused() {
+        let err = utility_collect_agent_visibility("all", r#"{"home": ""}"#)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("collect_agent_visibility"), "{}", err);
+        assert!(err.contains("no home directory"), "{}", err);
     }
 
     /// A caller that sends `BUDGETED_REPLY_ARG` gets the results with the
