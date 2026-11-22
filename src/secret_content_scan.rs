@@ -568,16 +568,40 @@ fn assigned_value_at(normalized: &str, value_start: usize) -> bool {
     assignment_value_is_real(value)
 }
 
+/// True when a YAML key ending at `value_start` holds its value as a block on
+/// the following lines: nothing after the key on its line, and the next
+/// non-blank line indented or a sequence item (`clusters:` then
+/// `- cluster:` in a kubeconfig). [`assigned_value_at`] reads the key's own
+/// line only, so since assignment markers needed a value (FP-MAC-54) the
+/// `kube` signature, whose markers are three YAML keys, no longer matched a
+/// kubeconfig in block style, the shape `kubectl config view` writes.
+fn yaml_block_follows(normalized: &str, value_start: usize) -> bool {
+    let rest = normalized[value_start..].trim_start_matches([' ', '\t']);
+    let Some(rest) = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+    else {
+        return false;
+    };
+    let next = rest
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    next.starts_with([' ', '\t']) || next.starts_with("- ")
+}
+
 /// Whether the occurrence of secret `marker` that ends at `end` qualifies by
 /// the marker's own form: a value prefix needs a real token body
 /// ([`real_secret_body_at`]), an assignment marker an assigned value
-/// ([`assigned_value_at`]); any other marker (a PEM header, a key name of a
-/// structured file) is evidence on its own.
+/// ([`assigned_value_at`]), on its line or, for a YAML key, as a block below
+/// it ([`yaml_block_follows`]); any other marker (a PEM header, a key name of
+/// a structured file) is evidence on its own.
 fn secret_marker_occurrence_qualifies(normalized: &str, marker: &str, end: usize) -> bool {
     if marker_is_value_prefix(marker) {
         real_secret_body_at(normalized, end)
     } else if marker_is_assignment(marker) {
         assigned_value_at(normalized, end)
+            || (marker.trim_end().ends_with(':') && yaml_block_follows(normalized, end))
     } else {
         true
     }
@@ -1442,6 +1466,60 @@ mod tests {
         assert!(labels_of(&scan_body("near_value", &near))
             .iter()
             .any(|l| l == "aws"));
+    }
+
+    /// A kubeconfig in block style (`kubectl config view`) labels `kube`:
+    /// `clusters:` holds its value as a list on the next lines. Since
+    /// assignment markers needed a value (FP-MAC-54) the key's empty line read
+    /// as "nothing assigned", and the signature, which needs all three keys,
+    /// matched no kubeconfig.
+    #[test]
+    fn kubeconfig_in_block_style_labels_kube() {
+        for (name, body) in [
+            (
+                "kubectl_view",
+                "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: REDACTED\n    \
+                 server: https://203.0.113.10:6443\n  name: demo\ncontexts:\n- context:\n    \
+                 cluster: demo\n    user: demo\n  name: demo\ncurrent-context: demo\nkind: Config\n",
+            ),
+            (
+                "indented_list",
+                "apiVersion: v1\nkind: Config\nclusters:\n  - name: demo\n    cluster:\n      \
+                 server: https://kube.example.com\n",
+            ),
+            (
+                "crlf",
+                "apiVersion: v1\r\nclusters:\r\n- cluster:\r\n    server: https://kube.example.com\r\n",
+            ),
+        ] {
+            let scan = scan_body(name, body);
+            assert!(labels_of(&scan).iter().any(|l| l == "kube"), "{name}: {scan:?}");
+        }
+    }
+
+    /// The other half: a YAML key with nothing below it, or with an
+    /// unindented key on the next line, still has no value; an AWS key holds
+    /// none either way (its value shape stays on the key's line).
+    #[test]
+    fn yaml_keys_without_a_block_have_no_value() {
+        for (name, body, label) in [
+            (
+                "kube_empty_clusters",
+                "apiVersion: v1\nclusters:\n\nserver: https://kube.example.com\n",
+                "kube",
+            ),
+            (
+                "aws_block",
+                "aws_access_key_id:\n  value: from-vault\naws_secret_access_key:\n  - x\n",
+                "aws",
+            ),
+        ] {
+            let scan = scan_body(name, body);
+            assert!(
+                !labels_of(&scan).iter().any(|l| l == label),
+                "{name}: {scan:?}"
+            );
+        }
     }
 
     /// FP-MAC-6 reproducer: a benign `.log` file containing a git error
