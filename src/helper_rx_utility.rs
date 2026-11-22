@@ -43,6 +43,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+use undeadlock::CustomMutex;
 use undeadlock::CustomRwLock;
 
 #[cfg(all(
@@ -68,6 +73,10 @@ lazy_static! {
 lazy_static! {
     pub static ref FIM_WATCHER: Arc<CustomRwLock<Option<FimWatcher>>> =
         Arc::new(CustomRwLock::new(None));
+    /// Held by start_file_monitor and stop_file_monitor from the take to
+    /// the store, so a stop and a start never overlap (as when the stop ran
+    /// under FIM_WATCHER's write guard). The readers never take it.
+    static ref FIM_LIFECYCLE: CustomMutex<()> = CustomMutex::new(());
 }
 
 #[cfg(all(
@@ -82,7 +91,11 @@ const FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT: usize = 128;
 /// the helper's async workers, and blocking work on one of them holds it for
 /// as long as the work takes. The closure owns what it needs: no lock guard
 /// crosses into it. `order` names the order in the error of a task that
-/// panicked.
+/// panicked ([`join_error`]).
+///
+/// The closure runs on a blocking-pool thread, not the order's: thread-local
+/// tables (flodbadd's per-thread test tables, the Windows long-path cache)
+/// are that thread's.
 async fn run_blocking<T, F>(order: &'static str, work: F) -> Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -94,7 +107,19 @@ where
         work()
     })
     .await
-    .map_err(|e| anyhow::anyhow!("{} task failed: {}", order, e))
+    .map_err(|e| join_error(order, e))
+}
+
+/// The error of a blocking task (or of an order's own task) that did not
+/// return: `"<label> task panicked"` for a panic, without the panic's
+/// message (it can quote a path under the user's home; the panic hook
+/// reports the panic itself), `"<label> task failed: ..."` otherwise.
+fn join_error(label: &str, error: tokio::task::JoinError) -> anyhow::Error {
+    if error.is_panic() {
+        anyhow::anyhow!("{} task panicked", label)
+    } else {
+        anyhow::anyhow!("{} task failed: {}", label, error)
+    }
 }
 
 /// Test hook in [`run_blocking`]: an armed order sleeps on entry (stands in
@@ -807,7 +832,7 @@ pub async fn utility_scan_secret_content(paths_json: &str, reply: &str) -> Resul
         crate::secret_content_scan::scan_secret_like_files(&paths)
     })
     .await
-    .map_err(|e| anyhow::anyhow!("Secret-content scan task failed: {}", e))?;
+    .map_err(|e| join_error("Secret-content scan", e))?;
     if reply == crate::helper_tx::BUDGETED_REPLY_ARG {
         serde_json::to_string(&scan)
     } else {
@@ -830,7 +855,7 @@ pub async fn utility_harness_print_mode(queries_json: &str) -> Result<String> {
     let answers =
         tokio::task::spawn_blocking(move || crate::harness_launch::measure_print_modes(&queries))
             .await
-            .map_err(|e| anyhow::anyhow!("Print-mode task failed: {}", e))?;
+            .map_err(|e| join_error("Print-mode", e))?;
     serde_json::to_string(&answers)
         .map_err(|e| anyhow::anyhow!("Failed to serialize print-mode answers: {}", e))
 }
@@ -849,7 +874,7 @@ pub async fn utility_process_credential_signals(queries_json: &str) -> Result<St
         crate::process_credential_signals::collect_process_credential_signals(&queries)
     })
     .await
-    .map_err(|e| anyhow::anyhow!("Credential signal task failed: {}", e))?;
+    .map_err(|e| join_error("Credential signal", e))?;
     serde_json::to_string(&batch)
         .map_err(|e| anyhow::anyhow!("Failed to serialize credential signals: {}", e))
 }
@@ -875,7 +900,7 @@ pub async fn utility_process_open_files(
         crate::process_open_files::collect_process_open_files(&pids, &lock_material)
     })
     .await
-    .map_err(|e| anyhow::anyhow!("Open-file task failed: {}", e))?;
+    .map_err(|e| join_error("Open-file", e))?;
     serde_json::to_string(&batch)
         .map_err(|e| anyhow::anyhow!("Failed to serialize open files: {}", e))
 }
@@ -891,7 +916,7 @@ pub async fn utility_attest_dev_trees(paths_json: &str, reply: &str) -> Result<S
     let batch =
         tokio::task::spawn_blocking(move || crate::dev_tree_attestation::attest_dev_trees(&paths))
             .await
-            .map_err(|e| anyhow::anyhow!("Dev-tree attestation task failed: {}", e))?;
+            .map_err(|e| join_error("Dev-tree attestation", e))?;
     if reply == crate::helper_tx::BUDGETED_REPLY_ARG {
         serde_json::to_string(&batch)
     } else {
@@ -1004,10 +1029,25 @@ pub async fn utility_run_agent_cli_insight(agent_type: &str, args_json: &str) ->
 
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse run_agent_cli_insight args: {}", e))?;
-    let home_path = require_caller_home(&args.home, "run_agent_cli_insight")?;
+    // The home check and the CLI's file probes (as `detect_agent_clis`) on
+    // the blocking pool; the CLI itself runs as an async child process.
+    let home = args.home;
+    let resolve_type = agent_type.to_string();
+    let (home_path, binary) = run_blocking("run_agent_cli_insight", move || {
+        let home_path = require_caller_home(&home, "run_agent_cli_insight")?;
+        let binary =
+            crate::agent_cli_insight::require_agent_cli_binary(&resolve_type, Some(&home_path))?;
+        Ok::<_, anyhow::Error>((home_path, binary))
+    })
+    .await??;
 
-    crate::agent_cli_insight::run_agent_cli_insight(agent_type, &args.prompt, Some(&home_path))
-        .await
+    crate::agent_cli_insight::run_agent_cli_insight_with_binary(
+        agent_type,
+        &binary,
+        &args.prompt,
+        Some(&home_path),
+    )
+    .await
 }
 
 /// Launch an **interactive** fix run in a real terminal window through a
@@ -1135,7 +1175,7 @@ pub async fn utility_attest_binaries(paths_json: &str) -> Result<String> {
     let batch =
         tokio::task::spawn_blocking(move || crate::publisher_attestation::attest_binaries(&paths))
             .await
-            .map_err(|e| anyhow::anyhow!("Binary attestation task failed: {}", e))?;
+            .map_err(|e| join_error("Binary attestation", e))?;
     serde_json::to_string(&batch)
         .map_err(|e| anyhow::anyhow!("Failed to serialize binary attestations: {}", e))
 }
@@ -1312,6 +1352,51 @@ pub async fn utility_confirm_absent_instruction_paths(
     feature = "fim"
 ))]
 pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str) -> Result<String> {
+    start_file_monitor_with(
+        paths_json,
+        start_args_json,
+        crate::fim_support::current_fim_config,
+    )
+    .await
+}
+
+/// `utility_start_file_monitor` with the watcher's configuration made by
+/// `make_config` (on the blocking pool, as the start): the seam a test uses
+/// to start a watcher without the process's delivery probe directory.
+///
+/// The start runs in a task of its own. A caller that goes away (its
+/// deadline, a closed connection) drops this order's future, never the
+/// lifecycle: the watcher a start made is always stored, and the next start
+/// or stop stops it. A watcher dropped without `stop()` keeps its Endpoint
+/// Security sink installed (macOS), and every later watcher of the process
+/// falls back to FSEvents with no writer on its events.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+async fn start_file_monitor_with(
+    paths_json: &str,
+    start_args_json: &str,
+    make_config: fn() -> flodbadd::fim::FimConfig,
+) -> Result<String> {
+    let paths_json = paths_json.to_string();
+    let start_args_json = start_args_json.to_string();
+    tokio::spawn(async move {
+        start_file_monitor_detached(&paths_json, &start_args_json, make_config).await
+    })
+    .await
+    .map_err(|e| join_error("start_file_monitor", e))?
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+async fn start_file_monitor_detached(
+    paths_json: &str,
+    start_args_json: &str,
+    make_config: fn() -> flodbadd::fim::FimConfig,
+) -> Result<String> {
     #[derive(Default, serde::Deserialize)]
     struct StartFileMonitorArgs {
         user_home: String,
@@ -1329,10 +1414,14 @@ pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str)
     let user_home = start_args.user_home;
     let raw_paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
 
-    // The running watcher is taken out under the lock; it is stopped, and
-    // the new one started, on the blocking pool without the lock: the start
-    // waits up to seconds for Endpoint Security and registers every root
-    // with the OS, and a stop joins the transcript reader.
+    // From the take to the store: a start never overlaps another start or a
+    // stop, so a second start (another home) takes and stops the first one's
+    // watcher instead of storing over it.
+    let _lifecycle = FIM_LIFECYCLE.lock().await;
+    // The running watcher is taken out under FIM_WATCHER's lock; it is
+    // stopped, and the new one started, on the blocking pool without that
+    // lock (the readers never wait on a start): the start waits up to
+    // seconds for Endpoint Security and registers every root with the OS.
     let previous = FIM_WATCHER.write().await.take();
     let started = run_blocking("start_file_monitor", move || {
         if let Some(watcher) = previous {
@@ -1349,8 +1438,7 @@ pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str)
             FimMode::Desktop,
         );
 
-        let config = crate::fim_support::current_fim_config();
-        let started = FimWatcher::start_with_roots(watch_roots, config);
+        let started = FimWatcher::start_with_roots(watch_roots, make_config());
         if started.is_ok() {
             crate::fim_support::start_transcript_capture(user_home_path);
         }
@@ -1375,7 +1463,21 @@ pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str)
     feature = "fim"
 ))]
 pub async fn utility_stop_file_monitor() -> Result<String> {
-    // Taken out under the lock, stopped on the blocking pool without it.
+    // A task of its own, as the start: a stop whose caller went away still
+    // stops the watcher it took out.
+    tokio::spawn(stop_file_monitor_detached())
+        .await
+        .map_err(|e| join_error("stop_file_monitor", e))?
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+async fn stop_file_monitor_detached() -> Result<String> {
+    let _lifecycle = FIM_LIFECYCLE.lock().await;
+    // Taken out under FIM_WATCHER's lock, stopped on the blocking pool
+    // without it.
     let previous = FIM_WATCHER.write().await.take();
     run_blocking("stop_file_monitor", move || {
         if let Some(watcher) = previous {
@@ -1531,6 +1633,24 @@ struct FileEventsInputs {
     prev_cursor: chrono::DateTime<chrono::Utc>,
 }
 
+/// The attribution backfill of `utility_get_file_events`: its Tier 3 probes
+/// live open handles and process details per path, so it runs inside the
+/// order's blocking work. Backfill mutates the store and bumps
+/// `last_modified` on affected events so the next incremental tick picks
+/// them up automatically.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+fn backfill_attribution(store: &flodbadd::fim_events::FimEventStore) {
+    #[cfg(test)]
+    blocking_probe::enter("get_file_events.backfill");
+    flodbadd::fim::backfill_missing_process_attribution(
+        store,
+        FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT,
+    );
+}
+
 /// The reply of `utility_get_file_events`: the store's events after the
 /// attribution backfill (all of them, or those modified after the cursor),
 /// or the empty reply of a helper that runs no watcher.
@@ -1562,12 +1682,7 @@ fn file_events_payload(
         };
     };
 
-    // Backfill mutates the store and bumps `last_modified` on affected
-    // events so the next incremental tick picks them up automatically.
-    flodbadd::fim::backfill_missing_process_attribution(
-        &store,
-        FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT,
-    );
+    backfill_attribution(&store);
 
     let events = if incremental {
         store.get_events_modified_since(prev_cursor)
@@ -2020,6 +2135,7 @@ mod tests {
     /// would hold the timer back by the whole sleep; the control shows the
     /// measure sees that.
     #[test]
+    #[serial_test::serial(fim_watcher)]
     fn orders_do_their_blocking_work_off_the_async_worker() {
         const WORK: Duration = Duration::from_millis(600);
         const BOUND: Duration = Duration::from_millis(300);
@@ -2098,6 +2214,7 @@ mod tests {
     /// payload, in the envelope the core decodes.
     #[cfg(feature = "fim")]
     #[tokio::test]
+    #[serial_test::serial(fim_watcher)]
     async fn the_file_event_orders_answer_without_a_watcher() {
         if FIM_WATCHER.read().await.is_some() {
             return;
@@ -2124,6 +2241,255 @@ mod tests {
                 "delivery": null,
             })
         );
+    }
+
+    /// A watcher configuration for tests: no delivery probe directory, so a
+    /// test never writes into the process's own one.
+    #[cfg(feature = "fim")]
+    fn test_fim_config() -> flodbadd::fim::FimConfig {
+        flodbadd::fim::FimConfig {
+            delivery_probe_dir: None,
+            ..Default::default()
+        }
+    }
+
+    /// A fresh temp directory for a test watcher.
+    #[cfg(feature = "fim")]
+    fn test_watch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("edamame_fim_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The roots of the stored watcher, when one is stored.
+    #[cfg(feature = "fim")]
+    async fn stored_watch_paths() -> Option<Vec<std::path::PathBuf>> {
+        FIM_WATCHER
+            .read()
+            .await
+            .as_ref()
+            .map(|watcher| watcher.watch_paths().to_vec())
+    }
+
+    /// Wait, up to 2 s, until the probe of `order` was entered `n` times.
+    #[cfg(feature = "fim")]
+    async fn wait_for_probe(order: &'static str, n: u32) -> bool {
+        for _ in 0..400 {
+            if blocking_probe::entered(order) >= n {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// A start whose caller goes away while the watcher is being made (its
+    /// deadline, a closed connection) still stores the watcher, so the next
+    /// start or stop stops it. A watcher dropped without `stop()` keeps its
+    /// Endpoint Security sink on macOS.
+    #[cfg(feature = "fim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(fim_watcher)]
+    async fn a_start_whose_caller_went_away_still_stores_its_watcher() {
+        const ORDER: &str = "start_file_monitor";
+        let dir = test_watch_dir("cancelled_start");
+        let paths = serde_json::to_string(&[dir.to_string_lossy()]).unwrap();
+        blocking_probe::arm(ORDER, Duration::from_millis(600));
+        let order =
+            tokio::spawn(async move { start_file_monitor_with(&paths, "", test_fim_config).await });
+        let entered = wait_for_probe(ORDER, 1).await;
+        order.abort();
+        let _ = order.await;
+        // The start runs on (the probe, then up to 3 s waiting for Endpoint
+        // Security on macOS).
+        let mut stored = None;
+        for _ in 0..150 {
+            stored = stored_watch_paths().await;
+            if stored.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        blocking_probe::disarm(ORDER);
+        let stopped = utility_stop_file_monitor().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(entered, "the start never reached its blocking work");
+        assert!(stopped.is_ok(), "{:?}", stopped.err());
+        let stored = stored.expect("the started watcher was never stored");
+        assert!(
+            stored
+                .iter()
+                .any(|root| root.ends_with(dir.file_name().unwrap())),
+            "{:?}",
+            stored
+        );
+    }
+
+    /// Starts and stops never overlap: a second start (another home) waits
+    /// for the first to store its watcher, then takes it out and stops it
+    /// before starting its own, instead of storing over a running watcher.
+    #[cfg(feature = "fim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(fim_watcher)]
+    async fn a_second_start_waits_for_the_first_and_replaces_it() {
+        const ORDER: &str = "start_file_monitor";
+        let first = test_watch_dir("first_start");
+        let second = test_watch_dir("second_start");
+        let start = |dir: &std::path::Path| {
+            let paths = serde_json::to_string(&[dir.to_string_lossy()]).unwrap();
+            tokio::spawn(async move { start_file_monitor_with(&paths, "", test_fim_config).await })
+        };
+        blocking_probe::arm(ORDER, Duration::from_millis(400));
+        let a = start(&first);
+        let first_entered = wait_for_probe(ORDER, 1).await;
+        let b = start(&second);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let entered_while_the_first_runs = blocking_probe::entered(ORDER);
+        let (ra, rb) = (a.await.expect("first"), b.await.expect("second"));
+        let entered = blocking_probe::entered(ORDER);
+        blocking_probe::disarm(ORDER);
+        let stored = stored_watch_paths().await;
+        let stopped = utility_stop_file_monitor().await;
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        assert!(first_entered);
+        assert!(ra.is_ok() && rb.is_ok(), "{:?} {:?}", ra.err(), rb.err());
+        assert!(stopped.is_ok());
+        assert_eq!(
+            entered_while_the_first_runs, 1,
+            "the second start ran while the first one did"
+        );
+        assert_eq!(entered, 2);
+        let stored = stored.expect("a watcher is stored");
+        assert!(
+            stored
+                .iter()
+                .any(|root| root.ends_with(second.file_name().unwrap())),
+            "{:?}",
+            stored
+        );
+        assert!(
+            !stored
+                .iter()
+                .any(|root| root.ends_with(first.file_name().unwrap())),
+            "{:?}",
+            stored
+        );
+    }
+
+    /// The attribution backfill, the call `get_file_events` spends its time
+    /// in, runs off the async worker: with a watcher stored, the order runs
+    /// while a timer task ticks, and the probe in the backfill seam stands
+    /// in for the backfill's probes.
+    #[cfg(feature = "fim")]
+    #[test]
+    #[serial_test::serial(fim_watcher)]
+    fn the_attribution_backfill_runs_off_the_async_worker() {
+        const SEAM: &str = "get_file_events.backfill";
+        let dir = test_watch_dir("backfill_seam");
+        let watcher = FimWatcher::start_with_roots(
+            flodbadd::fim::FimWatchRoots::operator(vec![dir.clone()]),
+            test_fim_config(),
+        )
+        .expect("watcher on a temp dir");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async { *FIM_WATCHER.write().await = Some(watcher) });
+        blocking_probe::arm(SEAM, Duration::from_millis(600));
+        let (gap, out) = longest_timer_gap_while(async { utility_get_file_events(true).await });
+        let entered = blocking_probe::entered(SEAM);
+        blocking_probe::disarm(SEAM);
+        if let Some(watcher) = rt.block_on(async { FIM_WATCHER.write().await.take() }) {
+            watcher.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.is_ok(), "{:?}", out.err());
+        assert_eq!(entered, 1, "the backfill did not run");
+        assert!(
+            gap < Duration::from_millis(300),
+            "the backfill held the async worker: {:?}",
+            gap
+        );
+    }
+
+    /// The status read holds no FIM_WATCHER guard while its work runs on the
+    /// blocking pool: a writer (start, stop) gets the lock meanwhile.
+    #[cfg(feature = "fim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(fim_watcher)]
+    async fn the_status_read_holds_no_guard_across_the_pool() {
+        const ORDER: &str = "get_file_monitor_status";
+        blocking_probe::arm(ORDER, Duration::from_millis(800));
+        let task = tokio::spawn(async { utility_get_file_monitor_status().await });
+        wait_for_probe(ORDER, 1).await;
+        let entered = blocking_probe::entered(ORDER);
+        // An Option with undeadlock's diagnostics, a Result without.
+        let free = FIM_WATCHER.try_write().into_iter().next().is_some();
+        let out = task.await.expect("status task");
+        blocking_probe::disarm(ORDER);
+        assert_eq!(entered, 1);
+        assert!(out.is_ok(), "{:?}", out.err());
+        assert!(
+            free,
+            "the status read held FIM_WATCHER across its blocking work"
+        );
+    }
+
+    /// A panic in an order's blocking work answers that the task panicked,
+    /// without the panic's message (it can quote a path under a home).
+    #[tokio::test]
+    async fn a_panic_in_the_blocking_work_does_not_reach_the_reply() {
+        let err = run_blocking("panicking_order", || -> () {
+            panic!("detail /Users/someone/.ssh/id_ed25519")
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "panicking_order task panicked");
+    }
+
+    /// The insight order checks the home and resolves the CLI off the async
+    /// worker, with the same errors in the same order.
+    #[test]
+    fn the_insight_order_resolves_its_cli_off_the_async_worker() {
+        const ORDER: &str = "run_agent_cli_insight";
+        let home =
+            std::env::temp_dir().join(format!("edamame_insight_home_{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let args =
+            serde_json::json!({"prompt": "unused", "home": home.to_string_lossy()}).to_string();
+        blocking_probe::arm(ORDER, Duration::from_millis(600));
+        // An agent type with no CLI: nothing is run.
+        let (gap, out) = longest_timer_gap_while(async move {
+            utility_run_agent_cli_insight("no_such_agent", &args).await
+        });
+        let entered = blocking_probe::entered(ORDER);
+        blocking_probe::disarm(ORDER);
+        let refused = block_on_fresh_runtime(utility_run_agent_cli_insight(
+            "no_such_agent",
+            r#"{"prompt": "unused", "home": ""}"#,
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(
+            out.unwrap_err().to_string(),
+            "No CLI detected for agent type 'no_such_agent'"
+        );
+        assert_eq!(entered, 1);
+        assert!(gap < Duration::from_millis(300), "{:?}", gap);
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.starts_with("run_agent_cli_insight: caller supplied no home directory"),
+            "{}",
+            refused
+        );
+    }
+
+    /// Run `future` to its end on a fresh current-thread runtime.
+    fn block_on_fresh_runtime<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 
     /// A refused home is refused as before, from the blocking pool.

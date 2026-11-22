@@ -27,7 +27,7 @@ use tokio::time::{timeout, Duration};
 use tracing::info;
 
 /// Wall-clock budget for a blocking insight generation.
-const INSIGHT_TIMEOUT_SECS: u64 = 180;
+pub const INSIGHT_TIMEOUT_SECS: u64 = 180;
 
 /// Agent types with a known headless CLI, in detection preference order.
 /// (agent_type, binary name). Cursor ranks last for the insight transport:
@@ -392,8 +392,7 @@ pub fn run_agent_cli_fix_interactive(
     prompt: &str,
     home: Option<&Path>,
 ) -> Result<AgentCliFixSpawn> {
-    let binary = resolve_agent_cli_binary(agent_type, home)
-        .ok_or_else(|| anyhow!("No CLI detected for agent type '{}'", agent_type))?;
+    let binary = require_agent_cli_binary(agent_type, home)?;
     let workspace = Path::new(workspace_path);
     if !workspace.is_dir() {
         return Err(anyhow!(
@@ -835,8 +834,27 @@ pub async fn run_agent_cli_insight(
     prompt: &str,
     home: Option<&Path>,
 ) -> Result<String> {
-    let binary = resolve_agent_cli_binary(agent_type, home)
-        .ok_or_else(|| anyhow!("No CLI detected for agent type '{}'", agent_type))?;
+    let binary = require_agent_cli_binary(agent_type, home)?;
+    run_agent_cli_insight_with_binary(agent_type, &binary, prompt, home).await
+}
+
+/// [`resolve_agent_cli_binary`], or the error an insight or fix run gives
+/// when no CLI is installed. A file probe per search directory and binary
+/// name: the helper calls it on its blocking pool.
+pub fn require_agent_cli_binary(agent_type: &str, home: Option<&Path>) -> Result<PathBuf> {
+    resolve_agent_cli_binary(agent_type, home)
+        .ok_or_else(|| anyhow!("No CLI detected for agent type '{}'", agent_type))
+}
+
+/// [`run_agent_cli_insight`] through a `binary` the caller already resolved
+/// ([`require_agent_cli_binary`]).
+pub async fn run_agent_cli_insight_with_binary(
+    agent_type: &str,
+    binary: &Path,
+    prompt: &str,
+    home: Option<&Path>,
+) -> Result<String> {
+    let binary = binary.to_path_buf();
     let args = insight_args(agent_type);
     if args.is_empty() {
         return Err(anyhow!(
