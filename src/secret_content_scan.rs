@@ -186,6 +186,8 @@ pub fn inspect_secret_like_file(path: &str) -> Option<SecretContentFileMatch> {
     // present marker (the legacy `env`-block shape). Markers and mode are
     // already lowercased by `CveDetectionParams::new_from_json`.
     let params = vuln_detector_params::params();
+    let window = params.secret_value_shape_window_bytes;
+    let min_hits = params.secret_content_min_hits;
     for signature in &params.secret_content_signatures {
         if signature.markers.is_empty() {
             continue;
@@ -197,30 +199,54 @@ pub fn inspect_secret_like_file(path: &str) -> Option<SecretContentFileMatch> {
         // read as AWS credentials, FP-MAC-50 / FP-MAC-54) AND the signature's
         // value shape follows it (FP-MAC-28: a placeholder, a minified
         // JavaScript key, a code identifier in a vendor's document).
-        let present: Vec<bool> = signature
-            .markers
-            .iter()
-            .map(|marker| {
-                secret_marker_present(&normalized, marker, signature.value_shape.as_ref())
-            })
-            .collect();
-        let matched = if signature.mode == "all" {
-            present.iter().all(|present| *present)
-        } else {
-            present.iter().any(|present| *present)
+        let present = |marker: &str, set: &[String]| {
+            secret_marker_present(
+                &normalized,
+                marker,
+                &longer_markers_ending_with(marker, set),
+                signature.value_shape.as_ref(),
+                window,
+            )
         };
+        let markers = &signature.markers;
+        let (matched, signature_hits) = if signature.mode == "all" {
+            let all = markers.iter().all(|marker| present(marker, markers));
+            let hits = if signature.per_marker {
+                signature.hits * markers.len()
+            } else {
+                signature.hits
+            };
+            (all, hits)
+        } else if signature.per_marker {
+            let mut found = false;
+            let mut hits = 0usize;
+            for marker in markers {
+                if present(marker, markers) {
+                    found = true;
+                    hits += signature.hits;
+                    // At the threshold the signature holds all it can add to
+                    // a decision (every consumer compares the hits with 0 and
+                    // with the threshold): its other markers are not read.
+                    if hits >= min_hits {
+                        break;
+                    }
+                }
+            }
+            (found, hits)
+        } else {
+            (
+                markers.iter().any(|marker| present(marker, markers)),
+                signature.hits,
+            )
+        };
+        let required = &signature.requires_any_of;
+        let matched = matched
+            && (required.is_empty() || required.iter().any(|marker| present(marker, required)));
         if !matched {
             continue;
         }
-        if signature.per_marker {
-            for _ in present.iter().filter(|present| **present) {
-                labels.insert(signature.label.clone());
-                secret_hits += signature.hits;
-            }
-        } else {
-            labels.insert(signature.label.clone());
-            secret_hits += signature.hits;
-        }
+        labels.insert(signature.label.clone());
+        secret_hits += signature_hits;
     }
 
     let basename = path
@@ -513,8 +539,9 @@ fn is_secret_body_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
 }
 
-/// True when the text at `body_start`, right after a value-prefix marker,
-/// is a plausible real token body: a run of [`is_secret_body_char`] at least
+/// True when `after`, the text right after a value-prefix marker (cut at the
+/// window, see [`secret_marker_present`]), opens with a plausible real token
+/// body: a run of [`is_secret_body_char`] at least
 /// [`MIN_SECRET_VALUE_BODY_LEN`] long that contains BOTH a letter and a
 /// digit. This rejects the two canonical false positives the transcript
 /// scanner was tripping on:
@@ -527,11 +554,10 @@ fn is_secret_body_char(c: char) -> bool {
 ///
 /// Real base62 credentials always carry both letters and digits, so the check
 /// keeps every genuine exposure while dropping masks and mentions.
-fn real_secret_body_at(normalized: &str, body_start: usize) -> bool {
-    let body: String = normalized[body_start..]
-        .chars()
-        .take_while(|c| is_secret_body_char(*c))
-        .collect();
+fn real_secret_body_at(after: &str) -> bool {
+    let body = after
+        .find(|c: char| !is_secret_body_char(c))
+        .map_or(after, |end| &after[..end]);
     let has_alpha = body.chars().any(|c| c.is_ascii_alphabetic());
     let has_digit = body.chars().any(|c| c.is_ascii_digit());
     body.len() >= MIN_SECRET_VALUE_BODY_LEN && has_alpha && has_digit
@@ -546,8 +572,8 @@ fn marker_is_assignment(marker: &str) -> bool {
     matches!(marker.trim_end().chars().last(), Some('=') | Some(':'))
 }
 
-/// True when the text at `value_start`, right after an assignment marker, is
-/// a value: after optional blanks and an opening quote, a run that is not
+/// True when `after`, the text right after an assignment marker (cut at the
+/// window), opens with a value: after optional blanks and an opening quote, a run that is not
 /// empty, not a reference to a value held elsewhere
 /// (`${{ secrets.AWS_SECRET_ACCESS_KEY }}`, `${VAR}`, `$VAR`, `%VAR%`,
 /// `{{ var }}`, `<your key>`), not a masked display (`****`, `xxxx`) and not
@@ -558,8 +584,8 @@ fn marker_is_assignment(marker: &str) -> bool {
 /// 2026-10-29 and 2026-11-03: FP-MAC-50's workflow files, FP-MAC-54's
 /// example files). What the value is (a real key or `your_key_here`) is the
 /// signature's value shape to decide (`value_shape`, FP-MAC-28).
-fn assigned_value_at(normalized: &str, value_start: usize) -> bool {
-    let rest = normalized[value_start..].trim_start_matches([' ', '\t']);
+fn assigned_value_at(after: &str) -> bool {
+    let rest = after.trim_start_matches([' ', '\t']);
     let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
     let value: &str = rest
         .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
@@ -568,15 +594,15 @@ fn assigned_value_at(normalized: &str, value_start: usize) -> bool {
     assignment_value_is_real(value)
 }
 
-/// True when a YAML key ending at `value_start` holds its value as a block on
-/// the following lines: nothing after the key on its line, and the next
+/// True when a YAML key followed by `after` (cut at the window) holds its
+/// value as a block on the following lines: nothing after the key on its line, and the next
 /// non-blank line indented or a sequence item (`clusters:` then
 /// `- cluster:` in a kubeconfig). [`assigned_value_at`] reads the key's own
 /// line only, so since assignment markers needed a value (FP-MAC-54) the
 /// `kube` signature, whose markers are three YAML keys, no longer matched a
 /// kubeconfig in block style, the shape `kubectl config view` writes.
-fn yaml_block_follows(normalized: &str, value_start: usize) -> bool {
-    let rest = normalized[value_start..].trim_start_matches([' ', '\t']);
+fn yaml_block_follows(after: &str) -> bool {
+    let rest = after.trim_start_matches([' ', '\t']);
     let Some(rest) = rest
         .strip_prefix("\r\n")
         .or_else(|| rest.strip_prefix('\n'))
@@ -590,54 +616,79 @@ fn yaml_block_follows(normalized: &str, value_start: usize) -> bool {
     next.starts_with([' ', '\t']) || next.starts_with("- ")
 }
 
-/// Whether the occurrence of secret `marker` that ends at `end` qualifies by
+/// Whether an occurrence of secret `marker`, followed by `after`, qualifies by
 /// the marker's own form: a value prefix needs a real token body
 /// ([`real_secret_body_at`]), an assignment marker an assigned value
 /// ([`assigned_value_at`]), on its line or, for a YAML key, as a block below
 /// it ([`yaml_block_follows`]); any other marker (a PEM header, a key name of
 /// a structured file) is evidence on its own.
-fn secret_marker_occurrence_qualifies(normalized: &str, marker: &str, end: usize) -> bool {
+fn secret_marker_occurrence_qualifies(marker: &str, after: &str) -> bool {
     if marker_is_value_prefix(marker) {
-        real_secret_body_at(normalized, end)
+        real_secret_body_at(after)
     } else if marker_is_assignment(marker) {
-        assigned_value_at(normalized, end)
-            || (marker.trim_end().ends_with(':') && yaml_block_follows(normalized, end))
+        assigned_value_at(after) || (marker.trim_end().ends_with(':') && yaml_block_follows(after))
     } else {
         true
     }
 }
 
-/// Whether the signature's `value_shape` (compiled anchored, see
-/// `vuln_detector_params::compile_secret_value_shape`) matches the text right
-/// after a marker occurrence ending at `end`, read over at most
-/// [`vuln_detector_params::SECRET_VALUE_SHAPE_WINDOW_BYTES`].
-fn value_shape_follows(normalized: &str, end: usize, shape: &regex::Regex) -> bool {
-    let mut cut = end
-        .saturating_add(vuln_detector_params::SECRET_VALUE_SHAPE_WINDOW_BYTES)
-        .min(normalized.len());
+/// The text right after a marker occurrence ending at `end`, cut at `window`
+/// bytes (on a character boundary). Every per-occurrence read (the token
+/// body, the assigned value, a YAML block's next line, the value shape)
+/// reads this and nothing past it, so one occurrence costs at most `window`
+/// and a file at most its occurrences times `window`. Before the cut a file
+/// of a marker repeated with no delimiter was read to its end once per
+/// occurrence.
+fn text_after(normalized: &str, end: usize, window: usize) -> &str {
+    let mut cut = end.saturating_add(window).min(normalized.len());
     while !normalized.is_char_boundary(cut) {
         cut -= 1;
     }
-    shape.is_match(&normalized[end..cut])
+    &normalized[end..cut]
+}
+
+/// The markers of `set` longer than `marker` that end with it: at a position
+/// where one of them matches, the occurrence is theirs.
+fn longer_markers_ending_with<'a>(marker: &str, set: &'a [String]) -> Vec<&'a str> {
+    set.iter()
+        .map(String::as_str)
+        .filter(|other| other.len() > marker.len() && other.ends_with(marker))
+        .collect()
 }
 
 /// True when at least one occurrence of secret `marker` in `normalized`
 /// qualifies ([`secret_marker_occurrence_qualifies`]) and, when the signature
-/// carries a value shape, is followed by it. Both are read on the same
-/// occurrence: a reference on one line and an identifier on another never
-/// add up to a credential.
+/// carries a value shape (compiled anchored, see
+/// `vuln_detector_params::compile_secret_value_shape`), is followed by it.
+/// Both are read on the same occurrence, within `window` bytes of it
+/// ([`text_after`]): a reference on one line and an identifier on another
+/// never add up to a credential.
+///
+/// An occurrence that ends where a longer marker of the same signature
+/// (`longer`) also ends is that marker's: one assignment is one occurrence,
+/// so `ACCESS_TOKEN=` counts for `access_token=` and not again for
+/// `token=`, and a single example line in a vendor document does not reach
+/// the hit threshold on its own.
 fn secret_marker_present(
     normalized: &str,
     marker: &str,
+    longer: &[&str],
     value_shape: Option<&regex::Regex>,
+    window: usize,
 ) -> bool {
     let mut from = 0usize;
     while let Some(rel) = normalized.get(from..).and_then(|rest| rest.find(marker)) {
         let end = from + rel + marker.len();
-        if secret_marker_occurrence_qualifies(normalized, marker, end)
-            && value_shape.is_none_or(|shape| value_shape_follows(normalized, end, shape))
-        {
-            return true;
+        let claimed = longer
+            .iter()
+            .any(|other| normalized[..end].ends_with(other));
+        if !claimed {
+            let after = text_after(normalized, end, window);
+            if secret_marker_occurrence_qualifies(marker, after)
+                && value_shape.is_none_or(|shape| shape.is_match(after))
+            {
+                return true;
+            }
         }
         // Advance past this occurrence (at least one byte) to find the next.
         from = end.max(from + rel + 1);
@@ -813,12 +864,13 @@ fn bait_marker_present(normalized: &str, marker: &str) -> bool {
 /// Secret markers are qualified per occurrence by their own form
 /// ([`secret_marker_occurrence_qualifies`]: masked displays and bare-prefix
 /// mentions are rejected, an assignment needs an assigned value); transcript
-/// signatures carry no value shape. Bait markers are qualified per occurrence
-/// by [`bait_marker_present`].
-fn marker_present(normalized: &str, marker: &str, kind: SignatureKind) -> bool {
+/// signatures carry no value shape; the read after each occurrence is cut at
+/// the same window as the file scan's. Bait markers are qualified per
+/// occurrence by [`bait_marker_present`].
+fn marker_present(normalized: &str, marker: &str, kind: SignatureKind, window: usize) -> bool {
     match kind {
         SignatureKind::PromptInjection => bait_marker_present(normalized, marker),
-        SignatureKind::Secret => secret_marker_present(normalized, marker, None),
+        SignatureKind::Secret => secret_marker_present(normalized, marker, &[], None, window),
     }
 }
 
@@ -843,6 +895,7 @@ fn match_signatures_in_text(
     // markers are public tunable strings and are safe to name.
     let capture_markers = kind == SignatureKind::PromptInjection;
     let normalized = text.to_ascii_lowercase();
+    let window = vuln_detector_params::secret_value_shape_window_bytes();
     let mut labels = BTreeSet::new();
     let mut matched_markers = BTreeSet::new();
     let mut hits: u64 = 0;
@@ -854,19 +907,19 @@ fn match_signatures_in_text(
             signature
                 .markers
                 .iter()
-                .all(|marker| marker_present(&normalized, marker.as_str(), kind))
+                .all(|marker| marker_present(&normalized, marker.as_str(), kind, window))
         } else {
             signature
                 .markers
                 .iter()
-                .any(|marker| marker_present(&normalized, marker.as_str(), kind))
+                .any(|marker| marker_present(&normalized, marker.as_str(), kind, window))
         };
         if !matched {
             continue;
         }
         if signature.per_marker {
             for marker in &signature.markers {
-                if marker_present(&normalized, marker.as_str(), kind) {
+                if marker_present(&normalized, marker.as_str(), kind, window) {
                     labels.insert(signature.label.clone());
                     hits += signature.hits as u64;
                     if capture_markers {
@@ -879,7 +932,7 @@ fn match_signatures_in_text(
             hits += signature.hits as u64;
             if capture_markers {
                 for marker in &signature.markers {
-                    if marker_present(&normalized, marker.as_str(), kind) {
+                    if marker_present(&normalized, marker.as_str(), kind, window) {
                         matched_markers.insert(marker.clone());
                     }
                 }
@@ -1457,7 +1510,7 @@ mod tests {
     /// does not count.
     #[test]
     fn value_shape_is_read_within_its_window() {
-        let padding = " ".repeat(vuln_detector_params::SECRET_VALUE_SHAPE_WINDOW_BYTES);
+        let padding = " ".repeat(vuln_detector_params::secret_value_shape_window_bytes());
         let far = format!("aws_secret_access_key ={padding}{FAKE_AWS_SECRET}\n");
         assert!(!labels_of(&scan_body("far_value", &far))
             .iter()
@@ -1468,32 +1521,250 @@ mod tests {
             .any(|l| l == "aws"));
     }
 
-    /// A kubeconfig in block style (`kubectl config view`) labels `kube`:
-    /// `clusters:` holds its value as a list on the next lines. Since
-    /// assignment markers needed a value (FP-MAC-54) the key's empty line read
-    /// as "nothing assigned", and the signature, which needs all three keys,
-    /// matched no kubeconfig.
+    /// A kubeconfig that carries a credential labels `kube`, in block style
+    /// (`kubectl config view`), with an indented list, in flow style and with
+    /// CRLF line ends. In block style `clusters:` holds its value as a list on
+    /// the next lines; since assignment markers needed a value (FP-MAC-54) the
+    /// key's empty line read as "nothing assigned", and the signature, which
+    /// needs all its keys, matched no kubeconfig.
     #[test]
-    fn kubeconfig_in_block_style_labels_kube() {
+    fn kubeconfig_with_a_credential_labels_kube() {
         for (name, body) in [
             (
                 "kubectl_view",
                 "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: REDACTED\n    \
                  server: https://203.0.113.10:6443\n  name: demo\ncontexts:\n- context:\n    \
-                 cluster: demo\n    user: demo\n  name: demo\ncurrent-context: demo\nkind: Config\n",
+                 cluster: demo\n    user: demo\n  name: demo\ncurrent-context: demo\nkind: Config\n\
+                 users:\n- name: demo\n  user:\n    client-certificate-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t\n    \
+                 client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ==\n",
             ),
             (
-                "indented_list",
+                "indented_list_token",
                 "apiVersion: v1\nkind: Config\nclusters:\n  - name: demo\n    cluster:\n      \
-                 server: https://kube.example.com\n",
+                 server: https://kube.example.com\nusers:\n  - name: demo\n    user:\n      \
+                 token: example-0123456789abcdef\n",
+            ),
+            (
+                "exec_plugin",
+                "apiVersion: v1\nclusters:\n- cluster:\n    server: https://kube.example.com\n  name: eks\n\
+                 users:\n- name: eks\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      \
+                 command: aws\n",
+            ),
+            (
+                "flow",
+                "apiVersion: v1\nclusters: [{cluster: {server: 'https://kube.example.com'}, name: demo}]\n\
+                 users: [{name: demo, user: {token: example0123456789}}]\n",
             ),
             (
                 "crlf",
-                "apiVersion: v1\r\nclusters:\r\n- cluster:\r\n    server: https://kube.example.com\r\n",
+                "apiVersion: v1\r\nclusters:\r\n- cluster:\r\n    server: https://kube.example.com\r\n\
+                 users:\r\n- name: demo\r\n  user:\r\n    password: example-0123456789\r\n",
             ),
         ] {
             let scan = scan_body(name, body);
             assert!(labels_of(&scan).iter().any(|l| l == "kube"), "{name}: {scan:?}");
+        }
+    }
+
+    /// FP-MAC-28's class with another document: a kubeconfig sample in a
+    /// Markdown page and an Argo CD ApplicationSet carry the kubeconfig's keys
+    /// and no credential. `kube` requires a `users:` entry with a token, a key,
+    /// a password or a credential plugin (`requires_any_of`, params).
+    #[test]
+    fn kubeconfig_samples_and_manifests_without_a_credential_do_not_label() {
+        for (name, body) in [
+            (
+                "markdown_sample",
+                "# Connect to the cluster\n\nSave this as `~/.kube/config`:\n\n```yaml\napiVersion: v1\n\
+                 kind: Config\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: local\n\
+                 contexts:\n- context:\n    cluster: local\n    user: dev\n  name: local\n\
+                 current-context: local\nusers:\n- name: dev\n  user: {}\n```\n",
+            ),
+            (
+                "argocd_applicationset",
+                "apiVersion: argoproj.io/v1alpha1\nkind: ApplicationSet\nmetadata:\n  name: guestbook\n\
+                 spec:\n  generators:\n  - clusters:\n      selector:\n        matchLabels:\n          \
+                 env: staging\n  template:\n    metadata:\n      name: '{{name}}-guestbook'\n    spec:\n      \
+                 project: default\n      source:\n        repoURL: https://github.com/argoproj/argocd-example-apps/\n        \
+                 path: guestbook\n      destination:\n        server: https://kubernetes.default.svc\n        \
+                 namespace: guestbook\n",
+            ),
+        ] {
+            let scan = scan_body(name, body);
+            assert!(!labels_of(&scan).iter().any(|l| l == "kube"), "{name}: {scan:?}");
+        }
+    }
+
+    /// A templated value on the key's line is not a block below it.
+    #[test]
+    fn a_templated_server_with_indented_keys_below_is_not_a_kubeconfig() {
+        let body =
+            "apiVersion: v1\nclusters:\n- cluster:\n    server: \"{{ .Values.server }}\"\n    \
+                    insecure-skip-tls-verify: true\nusers:\n- name: demo\n  user:\n    \
+                    token: example0123456789\n";
+        assert!(!labels_of(&scan_body("kube_template", body))
+            .iter()
+            .any(|l| l == "kube"));
+    }
+
+    /// An empty `=` assignment followed by an indented line has no value: the
+    /// block rule is a YAML key's.
+    #[test]
+    fn an_empty_runner_token_assignment_has_no_value() {
+        let body =
+            "ACTIONS_RUNTIME_TOKEN=\n  echo next\nACTIONS_ID_TOKEN_REQUEST_TOKEN=\n  echo next\n";
+        assert!(!labels_of(&scan_body("oidc_empty", body))
+            .iter()
+            .any(|l| l == "oidc"));
+    }
+
+    /// An AWS key id is exactly AKIA / ASIA and 16 characters.
+    #[test]
+    fn a_longer_akia_word_is_not_a_key_id() {
+        let body = "aws_access_key_id = AKIAIOSFODNN7EXAMPLEPLACEHOLDER\n";
+        assert!(!labels_of(&scan_body("akia_long", body))
+            .iter()
+            .any(|l| l == "aws"));
+    }
+
+    /// Two AWS credential shapes the first value shape lost: a Kubernetes
+    /// Secret holds the key id and the secret in base64 (`QUtJQ` is how
+    /// `AKIA` opens in base64), and a URL carries the secret URL-encoded
+    /// (`%2F`, `%2B`). The placeholders of FP-MAC-28 stay clean
+    /// (`aws_placeholders_are_not_aws_credentials`).
+    #[test]
+    fn aws_credentials_in_base64_and_url_encoded_label_aws() {
+        for (name, body) in [
+            (
+                "kubernetes_secret",
+                "apiVersion: v1\nkind: Secret\nmetadata:\n  name: aws-credentials\ntype: Opaque\ndata:\n  \
+                 aws_access_key_id: QUtJQUlPU0ZPRE5ON0VYQU1QTEU=\n  \
+                 aws_secret_access_key: d0phbHJYVXRuRkVNSS9LN01ERU5HL2JQeFJmaUNZRVhBTVBMRUtFWQ==\n",
+            ),
+            (
+                "kubernetes_secret_key_id_only",
+                "data:\n  aws_access_key_id: QUtJQUlPU0ZPRE5ON0VYQU1QTEU=\n",
+            ),
+            (
+                "kubernetes_secret_secret_only_with_newline",
+                "data:\n  aws_secret_access_key: d0phbHJYVXRuRkVNSS9LN01ERU5HL2JQeFJmaUNZRVhBTVBMRUtFWQo=\n",
+            ),
+            (
+                "url_encoded_secret",
+                "GET /upload?aws_secret_access_key=wJalrXUtnFEMI%2FK7MDENG%2FbPxRfiCYEXAMPLEKEY&x=1\n",
+            ),
+            (
+                "url_encoded_plus",
+                "aws_secret_access_key=wJalrXUtnFEMI%2BK7MDENG%2BbPxRfiCYEXAMPLEKEY\n",
+            ),
+        ] {
+            let scan = scan_body(name, body);
+            assert!(labels_of(&scan).iter().any(|l| l == "aws"), "{name}: {scan:?}");
+        }
+    }
+
+    /// The other GitHub token prefixes (server-to-server `ghs_`, OAuth
+    /// `gho_`, user-to-server `ghu_`, refresh `ghr_`) label `git` with the
+    /// same 36-character body; a placeholder after them does not.
+    #[test]
+    fn every_github_token_prefix_labels_git() {
+        for prefix in ["ghs_", "gho_", "ghu_", "ghr_"] {
+            let body = format!("token={prefix}0123456789abcdefghijklmnopqrstuvwxyz\n");
+            let scan = scan_body(prefix, &body);
+            assert!(
+                labels_of(&scan).iter().any(|l| l == "git"),
+                "{prefix}: {scan:?}"
+            );
+            let placeholder = format!("token: {prefix}...\nGH_TOKEN={prefix}your_token_1234\n");
+            let scan = scan_body(prefix, &placeholder);
+            assert!(
+                !labels_of(&scan).iter().any(|l| l == "git"),
+                "{prefix}: {scan:?}"
+            );
+        }
+    }
+
+    /// One assignment is one hit: an example line in a vendor document (RFC
+    /// 6749's token) does not reach the threshold on its own. At a position
+    /// where `access_token=` matches, `token=` does not count again.
+    #[test]
+    fn one_env_assignment_counts_once() {
+        let body = "HTTP/1.1 302 Found\nLocation: http://example.com/cb#access_token=2YotnFZFEjr1zCsicMWpAA&state=xyz\n";
+        let hits = scan_body("rfc6749", body).map_or(0, |s| s.secret_hits);
+        assert!(
+            hits < vuln_detector_params::secret_content_min_hits(),
+            "{hits}"
+        );
+    }
+
+    /// A per-marker signature stops at the hit threshold: three `env`
+    /// assignments read as the threshold, not as three hits.
+    #[test]
+    fn a_signature_stops_at_the_hit_threshold() {
+        let body =
+            "API_TOKEN=tok_0123456789\nDB_PASSWORD=pw_0123456789\nPRIVATE_KEY=k_0123456789\n";
+        let scan = scan_body("env_three", body).expect("scan");
+        assert_eq!(scan.secret_labels, vec!["env"], "{scan:?}");
+        assert_eq!(
+            scan.secret_hits,
+            vuln_detector_params::secret_content_min_hits(),
+            "{scan:?}"
+        );
+    }
+
+    /// The work per marker occurrence is bounded: a file of repeated markers
+    /// whose values never take their shape is read in linear time. Before
+    /// the bounded read these took 1.7 s to 20 s in a debug build; the
+    /// marker-only scanner took 3 to 6 ms on the first three.
+    #[test]
+    fn repeated_markers_that_miss_their_shape_scan_in_linear_time() {
+        let len = vuln_detector_params::secret_content_scan_max_bytes() as usize - 16;
+        for unit in [
+            "token=",
+            "ghp_1",
+            "ghp_",
+            "password=x",
+            "aws_secret_access_key=a",
+        ] {
+            let body = unit.repeat(len / unit.len());
+            let started = std::time::Instant::now();
+            let _ = scan_body("linear_time", &body);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "{unit}: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// Every shape form the threatmodels validator accepts
+    /// (`test_validate_value_shapes.py`, `ACCEPTED`) compiles in Rust, and the
+    /// forms it refuses because Rust cannot parse them do not.
+    #[test]
+    fn value_shapes_the_validator_accepts_compile_in_rust() {
+        for shape in [
+            "",
+            r"[a-z0-9_\-]{16,}",
+            r"(?:[a-z0-9]{36}|[a-z0-9_]{82})(?:[^a-z0-9_]|$)",
+            r#"[ \t]*=?[ \t]*["']?[^\s"'`$%{<=]"#,
+            r"(?:[a-z0-9/+]|%2[bf]){40}(?:[^a-z0-9/+=%]|$)",
+            r"\s*\S\d\D\w\W\t\r\n",
+            r"\.\{\}\[\]\(\)\|\*\+\?\^\$\-\&\~\#",
+            r"a{2,5}b{3}c{4,}d?e*f+",
+            r"[a-]x[-a]y[a^]z",
+            r"[\[\]\-]",
+            r"(?:a|b|(?:c|d))",
+        ] {
+            assert!(
+                vuln_detector_params::compile_secret_value_shape(shape).is_ok(),
+                "{shape}"
+            );
+        }
+        for shape in ["(?#c)abc", "a{,3}"] {
+            assert!(
+                vuln_detector_params::compile_secret_value_shape(shape).is_err(),
+                "{shape}"
+            );
         }
     }
 
