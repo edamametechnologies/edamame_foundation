@@ -721,22 +721,45 @@ fn value_is_placeholder(value: &str, patterns: &[String]) -> bool {
     })
 }
 
-/// True when the text from the start of the line holding `start` to `start`
-/// matches `key_shape`. Read within `window` bytes before the marker: a key
-/// whose line starts further back (a minified file's one long line) does not
-/// open a line.
-fn key_opens_line(normalized: &str, start: usize, window: usize, key_shape: &regex::Regex) -> bool {
+/// The text before the marker starting at `start`, read within `window`
+/// bytes, and the part of it on the marker's line: `None` when that line
+/// starts further back than the window (a minified file's one long line).
+fn text_before(normalized: &str, start: usize, window: usize) -> (&str, Option<&str>) {
     let mut low = start.saturating_sub(window);
     while !normalized.is_char_boundary(low) {
         low += 1;
     }
     let before = &normalized[low..start];
     let line = match before.rfind('\n') {
-        Some(newline) => &before[newline + 1..],
-        None if low == 0 => before,
-        None => return false,
+        Some(newline) => Some(&before[newline + 1..]),
+        None if low == 0 => Some(before),
+        None => None,
     };
-    key_shape.is_match(line)
+    (before, line)
+}
+
+/// True when the text from the start of the marker's line to the marker
+/// matches `key_shape`. A key whose line starts further back than the window
+/// does not open a line.
+fn key_opens_line(line: Option<&str>, key_shape: &regex::Regex) -> bool {
+    line.is_some_and(|line| key_shape.is_match(line))
+}
+
+/// True when `value` repeats its own key: the word the marker ends (the
+/// letters, digits and `_` just before it, then the marker without its
+/// assignment punctuation) equals the value. `auth_token=auth_token or ...`
+/// passes a variable along; `oauth_token=OAUTH_TOKEN` in a docstring names
+/// the slot. Neither is a secret.
+fn value_echoes_its_key(before: &str, marker: &str, value: &str) -> bool {
+    let word_start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    let key_tail = marker.trim_end_matches(['=', ':', '"', '\'', ' ', '\t']);
+    let key_head = &before[word_start..];
+    !value.is_empty()
+        && value.len() == key_head.len() + key_tail.len()
+        && value.starts_with(key_head)
+        && value.ends_with(key_tail)
 }
 
 /// True when at least one occurrence of secret `marker` in `normalized`
@@ -795,9 +818,13 @@ fn occurrence_counts(
     {
         return false;
     }
+    // Where an unquoted value counts (`key_shape`), and the key echo that
+    // belongs to it: a quoted literal is a value wherever its key stands.
     match rule.key_shape {
         Some(key_shape) if !value_is_quoted(after) => {
-            key_opens_line(normalized, start, window, key_shape)
+            let (before, line) = text_before(normalized, start, window);
+            key_opens_line(line, key_shape)
+                && !value_echoes_its_key(before, marker, value_after(after))
         }
         _ => true,
     }
@@ -1446,14 +1473,14 @@ mod tests {
     }
 
     /// FP-MAC-28: the `env` rule (the owner's choice, 2026-11-22). An
-    /// unquoted value counts only when its key opens the line: at column 0
-    /// (dotenv, INI, a properties key), or after blanks and `export`, `set`,
-    /// `setx`, `env` (Dockerfile `ENV`), a compose list dash or PowerShell's
-    /// `$env:`. A bare key after blanks alone is a keyword argument on its
-    /// own line in code (the FP-MAC-28 document's multi-line calls). A quoted
-    /// literal counts wherever its key stands; the value has at least 6
-    /// characters and is not a reference, a slot or a published placeholder.
-    /// Code and URLs put something else before the key.
+    /// unquoted value counts only when its key opens the line, after blanks
+    /// and a line opener (`export`, `set`, `setx`, `env`, `local`,
+    /// `readonly`, `declare`, `typeset`, `arg`, `run`, a list dash, systemd's
+    /// `Environment=`), ends at the end of a word but not at a `,` (a keyword
+    /// argument on its own line in a call), and does not repeat its own key.
+    /// A quoted literal counts wherever its key stands; the value has at
+    /// least 6 characters and is not a reference, a slot or a published
+    /// placeholder. Code and URLs put something else before the key.
     #[test]
     fn env_assignments_count_configuration_and_quoted_literals() {
         for (name, body, counts) in [
@@ -1510,7 +1537,7 @@ mod tests {
             (
                 "indented_bare_key",
                 "    API_TOKEN=tok_live_0123456789\n",
-                false,
+                true,
             ),
             (
                 "kwarg_per_line",
@@ -1544,6 +1571,53 @@ mod tests {
                 "{name}: {scan:?}"
             );
         }
+    }
+
+    /// Secrets written as indented configuration still count (the owner's rule
+    /// allows blanks before a key); keyword arguments and variables do not.
+    #[test]
+    fn indented_configuration_assignments_label_env() {
+        for (name, body) in [
+            ("shell_if_block", "if [ -z \"$CI\" ]; then\n    API_TOKEN=tok4f9a8b7c6d5e\n    DB_PASSWORD=correcthorsebattery\nfi\n"),
+            ("yaml_block_scalar", "stringData:\n  .env: |\n    API_TOKEN=tok4f9a8b7c6d5e\n    DB_PASSWORD=correcthorsebattery\n"),
+            ("makefile_recipe", "deploy:\n\tAPI_TOKEN=tok4f9a8b7c6d5e ./deploy.sh\n\tDB_PASSWORD=correcthorsebattery ./migrate.sh\n"),
+            ("ini_indented", "[database]\n    password=correcthorsebattery\n    api_token=tok4f9a8b7c6d5e\n"),
+            ("systemd_environment", "[Service]\nEnvironment=API_TOKEN=tok4f9a8b7c6d5e\nEnvironment=\"DB_PASSWORD=correcthorsebattery\"\n"),
+            ("shell_local", "deploy() {\n  local API_TOKEN=tok4f9a8b7c6d5e\n  local DB_PASSWORD=correcthorsebattery\n}\n"),
+            ("dockerfile_continuation", "ENV ACCESS_TOKEN=tok4f9a8b7c6d5e \\\n    API_TOKEN=tok9z8y7x6w5v4u\n"),
+        ] {
+            let scan = scan_body(name, body).expect("scan");
+            assert!(
+                scan.secret_labels.iter().any(|l| l == "env")
+                    && scan.secret_hits >= vuln_detector_params::secret_content_min_hits(),
+                "{name}: {scan:?}"
+            );
+        }
+    }
+
+    /// The other half: a keyword argument on its own line ends at a `,`, and a
+    /// variable passed along or a docstring slot repeats its own key.
+    #[test]
+    fn indented_keyword_arguments_and_variables_stay_below_the_threshold() {
+        for body in [
+            "client = Client(\n    auth_token=environment_key,\n    work_secret=work.secret,  # note\n)\n",
+            "        return cls(\n            auth_token=auth_token or self.auth_token,\n            webhook_secret=webhook_secret or self.webhook_secret,\n",
+            "    Example:\n        oauth_token=OAUTH_TOKEN\n        oauth_token_secret=OAUTH_TOKEN_SECRET\n",
+        ] {
+            let hits = scan_body("kwargs", body).map_or(0, |s| s.secret_hits);
+            assert!(hits < vuln_detector_params::secret_content_min_hits(), "{body:?}: {hits}");
+        }
+    }
+
+    /// A single-quoted literal counts wherever its key stands, like a
+    /// double-quoted one.
+    #[test]
+    fn a_single_quoted_literal_in_code_labels_env() {
+        let scan = scan_body(
+            "single_quoted_kwarg",
+            "client(api_token='tok_live_0123456789')\n",
+        );
+        assert!(labels_of(&scan).iter().any(|l| l == "env"), "{scan:?}");
     }
 
     /// The secrets the first `env` value shape (a digit required) lost label
@@ -1775,10 +1849,10 @@ mod tests {
                  token: example-0123456789abcdef\n",
             ),
             (
-                "exec_plugin",
-                "apiVersion: v1\nclusters:\n- cluster:\n    server: https://kube.example.com\n  name: eks\n\
-                 users:\n- name: eks\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      \
-                 command: aws\n",
+                "auth_provider_id_token",
+                "apiVersion: v1\nclusters:\n- cluster:\n    server: https://kube.example.com\n  name: oidc\n\
+                 users:\n- name: oidc\n  user:\n    auth-provider:\n      name: oidc\n      config:\n        \
+                 client-id: kubernetes\n        id-token: eyJhbGciOiJSUzI1NiJ9.example0123\n",
             ),
             (
                 "flow",
@@ -1797,9 +1871,12 @@ mod tests {
     }
 
     /// FP-MAC-28's class with another document: a kubeconfig sample in a
-    /// Markdown page and an Argo CD ApplicationSet carry the kubeconfig's keys
-    /// and no credential. `kube` requires a `users:` entry with a token, a key,
-    /// a password or a credential plugin (`requires_any_of`, params).
+    /// Markdown page (with no user, or with an exec plugin user, the EKS and
+    /// GKE documentation pattern) and an Argo CD ApplicationSet carry the
+    /// kubeconfig's keys and no credential. `kube` requires a `users:` entry
+    /// and a token, a key or a password (`requires_any_of`, params): an exec
+    /// plugin or an auth provider names a command, it stores no secret. An
+    /// ApplicationSet with an unrelated `token:` key has no `users:`.
     #[test]
     fn kubeconfig_samples_and_manifests_without_a_credential_do_not_label() {
         for (name, body) in [
@@ -1809,6 +1886,20 @@ mod tests {
                  kind: Config\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: local\n\
                  contexts:\n- context:\n    cluster: local\n    user: dev\n  name: local\n\
                  current-context: local\nusers:\n- name: dev\n  user: {}\n```\n",
+            ),
+            (
+                "markdown_sample_exec_user",
+                "# Connect to EKS\n\n```yaml\napiVersion: v1\nclusters:\n- cluster:\n    \
+                 server: https://demo.eks.example.com\n  name: demo\nusers:\n- name: demo\n  user:\n    \
+                 exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: aws\n      \
+                 args: [eks, get-token, --cluster-name, demo]\n```\n",
+            ),
+            (
+                "argocd_applicationset_with_a_token_key",
+                "apiVersion: argoproj.io/v1alpha1\nkind: ApplicationSet\nspec:\n  generators:\n  - clusters:\n      \
+                 selector: {}\n  template:\n    spec:\n      destination:\n        \
+                 server: https://kubernetes.default.svc\n      source:\n        plugin:\n          env:\n          \
+                 - name: token\n            token: tok4f9a8b7c6d5e\n",
             ),
             (
                 "argocd_applicationset",
