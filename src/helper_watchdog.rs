@@ -15,15 +15,17 @@
 //!   worker is held, reads that table and a heartbeat a tokio task updates
 //!   every second, and logs the orders running past their threshold (one
 //!   line naming all of them) and a runtime whose heartbeat went stale, each
-//!   at most once per report period ([`start`]). A check after a pause of
-//!   the watchdog itself (system sleep, a debugger stop) reports nothing.
+//!   at most once per report period ([`start`]). The first check after a
+//!   pause of the watchdog itself (system sleep, a debugger stop) reports
+//!   nothing, a pause never ends a reported stall, and an age or stale time
+//!   that includes a pause says so.
 //!
 //! Neither ever logs an order's arguments: they carry paths, pids and the
 //! callers' homes. The decision is [`WatchdogMonitor::check`], a function of
 //! the time it is given, so it is tested on a fake clock.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use undeadlock::CustomDashMap;
@@ -119,14 +121,14 @@ pub fn in_flight() -> &'static InFlightOrders {
 }
 
 /// An order's name as the table and the lines carry it: at most
-/// [`MAX_ORDER_NAME_CHARS`] characters, anything but ASCII letters, digits
-/// and `_-/.` replaced with `?`. The name comes from the caller; this keeps
-/// a line one line.
+/// [`MAX_ORDER_NAME_CHARS`] characters, anything but ASCII letters, digits,
+/// spaces and `_-/.()` replaced with `?`. The name comes from the caller;
+/// this keeps a line one line.
 pub fn sanitize_order_name(name: &str) -> String {
     name.chars()
         .take(MAX_ORDER_NAME_CHARS)
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.') {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.' | ' ' | '(' | ')') {
                 c
             } else {
                 '?'
@@ -195,6 +197,7 @@ impl Drop for OrderTicket<'_> {
             self.started.elapsed(),
             self.threshold,
             self.answered,
+            published_pause_since(self.started),
         ) {
             warn!("{}", line);
         }
@@ -202,45 +205,63 @@ impl Drop for OrderTicket<'_> {
 }
 
 /// The line an order that ended after `elapsed` logs, when that is past its
-/// `threshold`.
+/// `threshold`. `pause`: the watchdog saw a pause of this length while the
+/// order ran (its elapsed time includes it; see [`Pause`]).
 pub fn slow_order_line(
     name: &str,
     elapsed: Duration,
     threshold: Duration,
     answered: bool,
+    pause: Option<Duration>,
 ) -> Option<String> {
     if elapsed <= threshold {
         return None;
     }
+    let pause = pause
+        .map(|pause| format!("; including a {} s pause of the watchdog", pause.as_secs()))
+        .unwrap_or_default();
     Some(if answered {
         format!(
-            "Helper order {} took {:.1} s (slow past {} s)",
+            "Helper order {} took {:.1} s (slow past {} s{})",
             name,
             elapsed.as_secs_f64(),
-            threshold.as_secs()
+            threshold.as_secs(),
+            pause
         )
     } else {
         format!(
-            "Helper order {} ended after {:.1} s without producing a result (its caller went away or it panicked)",
+            "Helper order {} ended after {:.1} s without producing a result (its caller went away or it panicked{})",
             name,
-            elapsed.as_secs_f64()
+            elapsed.as_secs_f64(),
+            pause
         )
     })
+}
+
+/// An order a watchdog line names: its name, how long it has run, and the
+/// pause of the watchdog its age includes, if any (see [`Pause`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedOrder {
+    pub name: String,
+    pub age: Duration,
+    pub across_pause: Option<Duration>,
 }
 
 /// What the watchdog logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchdogReport {
-    /// Orders running past their threshold while the runtime answers, with
-    /// how long each has run, longest first.
-    SlowOrders { orders: Vec<(String, Duration)> },
-    /// No async worker ran the heartbeat task for `stale_for`; every order
-    /// in flight, longest first.
+    /// Orders running past their threshold while the runtime answers,
+    /// longest first.
+    SlowOrders { orders: Vec<ReportedOrder> },
+    /// No async worker ran the heartbeat task for `stale_for` (by the clock,
+    /// so including `across_pause`, a pause of the watchdog in that time);
+    /// every order in flight, longest first.
     RuntimeUnresponsive {
         stale_for: Duration,
-        orders: Vec<(String, Duration)>,
+        across_pause: Option<Duration>,
+        orders: Vec<ReportedOrder>,
     },
-    /// The heartbeat beats again after a reported stall; the longest stale
+    /// The heartbeat beat again after a reported stall; the longest stale
     /// heartbeat the watchdog saw during it.
     RuntimeResponsive { stalled_for: Duration },
 }
@@ -252,9 +273,14 @@ impl WatchdogReport {
                 "Helper orders running past their threshold: {}",
                 describe_orders(orders)
             ),
-            WatchdogReport::RuntimeUnresponsive { stale_for, orders } => format!(
-                "Helper async runtime unresponsive for {} s; orders in flight: {}",
+            WatchdogReport::RuntimeUnresponsive {
+                stale_for,
+                across_pause,
+                orders,
+            } => format!(
+                "Helper async runtime unresponsive for {} s{}; orders in flight: {}",
                 stale_for.as_secs(),
+                describe_pause(*across_pause),
                 describe_orders(orders)
             ),
             WatchdogReport::RuntimeResponsive { stalled_for } => format!(
@@ -265,14 +291,27 @@ impl WatchdogReport {
     }
 }
 
-fn describe_orders(orders: &[(String, Duration)]) -> String {
+fn describe_pause(pause: Option<Duration>) -> String {
+    pause
+        .map(|pause| format!(" (including a {} s pause of the watchdog)", pause.as_secs()))
+        .unwrap_or_default()
+}
+
+fn describe_orders(orders: &[ReportedOrder]) -> String {
     if orders.is_empty() {
         return "none".to_string();
     }
     let mut text = orders
         .iter()
         .take(MAX_ORDERS_PER_LINE)
-        .map(|(name, age)| format!("{} {} s", name, age.as_secs()))
+        .map(|order| {
+            format!(
+                "{} {} s{}",
+                order.name,
+                order.age.as_secs(),
+                describe_pause(order.across_pause)
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     if orders.len() > MAX_ORDERS_PER_LINE {
@@ -297,11 +336,25 @@ impl Default for WatchdogConfig {
     }
 }
 
+/// A time the watchdog itself did not run: a check that came more than the
+/// stall threshold after the previous one (system sleep, a debugger stop, a
+/// paused VM, a starved thread). `length` is the gap between the two checks
+/// on the monotonic clock; a clock that does not count a system sleep shows
+/// none of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pause {
+    pub resumed_at: Instant,
+    pub length: Duration,
+}
+
 /// A stall the watchdog reported and has not seen end.
 #[derive(Debug, Clone, Copy)]
 struct Stall {
     last_report: Instant,
     longest_stale: Duration,
+    /// The heartbeat's last beat when the stall was reported: the stall ends
+    /// only when the heartbeat beats after it.
+    beat_at_report: Instant,
 }
 
 /// The watchdog's decision, from the time it is given: which lines a check
@@ -312,11 +365,12 @@ pub struct WatchdogMonitor {
     /// names the orders in flight, so it counts).
     last_slow_report: Option<Instant>,
     stall: Option<Stall>,
-    /// When the previous check ran.
+    /// When the previous check ran, and whether it came late.
     previous_check: Option<Instant>,
-    /// When the watchdog last resumed after not running: the heartbeat is
-    /// judged from there, not from before the pause.
-    resumed_at: Option<Instant>,
+    previous_was_late: bool,
+    /// The last pause of the watchdog: the heartbeat is judged from its end,
+    /// and the ages and stale times that include it say so.
+    last_pause: Option<Pause>,
 }
 
 impl WatchdogMonitor {
@@ -326,24 +380,36 @@ impl WatchdogMonitor {
             last_slow_report: None,
             stall: None,
             previous_check: None,
-            resumed_at: None,
+            previous_was_late: false,
+            last_pause: None,
         }
+    }
+
+    /// The last pause of the watchdog this monitor saw.
+    pub fn last_pause(&self) -> Option<Pause> {
+        self.last_pause
     }
 
     /// One look at `now`, with the heartbeat's last beat and the orders in
     /// flight.
     ///
-    /// - A check that comes more than the stall threshold after the previous
-    ///   one says nothing: the watchdog itself was not running (system
-    ///   sleep, a debugger stop, a paused VM), so neither was the heartbeat
-    ///   task, and the runtime gets the threshold from now to beat again.
-    /// - A stale heartbeat writes one `RuntimeUnresponsive` naming every
-    ///   order in flight, then nothing for a report period; meanwhile no
-    ///   `SlowOrders` line (the stall line names the orders).
-    /// - The first fresh heartbeat after a reported stall writes one
-    ///   `RuntimeResponsive`.
+    /// - The first check of a run of late ones (more than the stall
+    ///   threshold after the previous check) says nothing: the watchdog
+    ///   itself did not run, so neither did the heartbeat task, and the
+    ///   runtime gets the threshold from now to beat again. A late check
+    ///   after that one judges normally, from that resume: a thread late at
+    ///   every check still reports a stall.
+    /// - A heartbeat stale for the threshold (judged from the last resume at
+    ///   the earliest) writes one `RuntimeUnresponsive` naming every order in
+    ///   flight, then nothing for a report period; meanwhile no `SlowOrders`
+    ///   line (the stall line names the orders).
+    /// - A reported stall ends only when the heartbeat beats after it: a
+    ///   pause does not end it. Its end writes one `RuntimeResponsive`.
     /// - Otherwise, at most once per report period, one `SlowOrders` line
     ///   names every order past its threshold.
+    ///
+    /// Stale times and ages are by the clock; one that includes the last
+    /// pause says how long that pause was.
     pub fn check(
         &mut self,
         now: Instant,
@@ -351,33 +417,57 @@ impl WatchdogMonitor {
         in_flight: &[(u64, InFlightOrder)],
     ) -> Vec<WatchdogReport> {
         let period = self.config.report_period;
-        if let Some(previous) = self.previous_check.replace(now) {
-            if now.saturating_duration_since(previous) > self.config.stall_threshold {
-                self.resumed_at = Some(now);
-                return Vec::new();
-            }
+        let gap = self
+            .previous_check
+            .map(|previous| now.saturating_duration_since(previous));
+        let late = gap.is_some_and(|gap| gap > self.config.stall_threshold);
+        let resume = late && !self.previous_was_late;
+        self.previous_check = Some(now);
+        self.previous_was_late = late;
+        if resume {
+            self.last_pause = Some(Pause {
+                resumed_at: now,
+                length: gap.unwrap_or_default(),
+            });
+            return Vec::new();
         }
-        let last_beat = self
-            .resumed_at
-            .map_or(last_beat, |resumed| last_beat.max(resumed));
+
+        let pause = self.last_pause;
+        let pause_since = |since: Instant| {
+            pause
+                .filter(|pause| since < pause.resumed_at)
+                .map(|pause| pause.length)
+        };
+        let judged_beat = pause.map_or(last_beat, |pause| last_beat.max(pause.resumed_at));
         let age = |order: &InFlightOrder| now.saturating_duration_since(order.started);
+        let reported = |order: &InFlightOrder| ReportedOrder {
+            name: order.name.clone(),
+            age: age(order),
+            across_pause: pause_since(order.started),
+        };
         let period_over =
             |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= period);
 
         let mut reports = Vec::new();
         let stale_for = now.saturating_duration_since(last_beat);
-        if stale_for >= self.config.stall_threshold {
+        let stalled = now.saturating_duration_since(judged_beat) >= self.config.stall_threshold;
+        let stall_goes_on = self
+            .stall
+            .is_some_and(|stall| last_beat <= stall.beat_at_report);
+        if stalled || stall_goes_on {
             let report_now = period_over(self.stall.map(|stall| stall.last_report));
             let longest_stale = self
                 .stall
                 .map_or(stale_for, |stall| stall.longest_stale.max(stale_for));
             if report_now {
-                let mut orders: Vec<(String, Duration)> = in_flight
-                    .iter()
-                    .map(|(_, order)| (order.name.clone(), age(order)))
-                    .collect();
-                orders.sort_by(|a, b| b.1.cmp(&a.1));
-                reports.push(WatchdogReport::RuntimeUnresponsive { stale_for, orders });
+                let mut orders: Vec<ReportedOrder> =
+                    in_flight.iter().map(|(_, order)| reported(order)).collect();
+                orders.sort_by(|a, b| b.age.cmp(&a.age));
+                reports.push(WatchdogReport::RuntimeUnresponsive {
+                    stale_for,
+                    across_pause: pause_since(last_beat),
+                    orders,
+                });
                 self.last_slow_report = Some(now);
             }
             self.stall = Some(Stall {
@@ -386,6 +476,7 @@ impl WatchdogMonitor {
                     _ => now,
                 },
                 longest_stale,
+                beat_at_report: self.stall.map_or(last_beat, |stall| stall.beat_at_report),
             });
             return reports;
         }
@@ -397,19 +488,59 @@ impl WatchdogMonitor {
         }
 
         if period_over(self.last_slow_report) {
-            let mut slow: Vec<(String, Duration)> = in_flight
+            let mut slow: Vec<ReportedOrder> = in_flight
                 .iter()
                 .filter(|(_, order)| age(order) > order.threshold)
-                .map(|(_, order)| (order.name.clone(), age(order)))
+                .map(|(_, order)| reported(order))
                 .collect();
             if !slow.is_empty() {
-                slow.sort_by(|a, b| b.1.cmp(&a.1));
+                slow.sort_by(|a, b| b.age.cmp(&a.age));
                 self.last_slow_report = Some(now);
                 reports.push(WatchdogReport::SlowOrders { orders: slow });
             }
         }
         reports
     }
+}
+
+/// The last pause the process's watchdog saw, for the tickets' own lines:
+/// milliseconds since `base` of its end (0 for none) and its length.
+struct PublishedPause {
+    base: Instant,
+    resumed_ms: AtomicU64,
+    length_ms: AtomicU64,
+}
+
+static PUBLISHED_PAUSE: LazyLock<PublishedPause> = LazyLock::new(|| PublishedPause {
+    base: Instant::now(),
+    resumed_ms: AtomicU64::new(0),
+    length_ms: AtomicU64::new(0),
+});
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn publish_pause(pause: Pause) {
+    let published = &*PUBLISHED_PAUSE;
+    let resumed = millis(pause.resumed_at.saturating_duration_since(published.base));
+    published
+        .length_ms
+        .store(millis(pause.length), Ordering::Release);
+    published
+        .resumed_ms
+        .store(resumed.saturating_add(1), Ordering::Release);
+}
+
+/// The length of the last published pause when it ended after `since`.
+fn published_pause_since(since: Instant) -> Option<Duration> {
+    let published = &*PUBLISHED_PAUSE;
+    let resumed = published.resumed_ms.load(Ordering::Acquire);
+    if resumed == 0 {
+        return None;
+    }
+    let resumed_at = published.base + Duration::from_millis(resumed - 1);
+    (since < resumed_at).then(|| Duration::from_millis(published.length_ms.load(Ordering::Acquire)))
 }
 
 /// The heartbeat a tokio task updates and the watchdog thread reads: the
@@ -423,10 +554,19 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            beat_ms: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
     fn beat(&self, now: Instant) {
-        let ms = now.saturating_duration_since(self.base).as_millis();
-        self.beat_ms
-            .store(u64::try_from(ms).unwrap_or(u64::MAX), Ordering::Release);
+        self.beat_ms.store(
+            millis(now.saturating_duration_since(self.base)),
+            Ordering::Release,
+        );
     }
 
     fn last(&self) -> Instant {
@@ -434,51 +574,98 @@ impl Heartbeat {
     }
 }
 
-static HEARTBEAT: LazyLock<Heartbeat> = LazyLock::new(|| Heartbeat {
-    base: Instant::now(),
-    beat_ms: AtomicU64::new(0),
-    stopped: AtomicBool::new(false),
-});
-
-static STARTED: AtomicBool = AtomicBool::new(false);
-
-/// Marks the heartbeat stopped when the heartbeat task is dropped.
-struct StopOnDrop;
+/// Marks its heartbeat stopped when the heartbeat task is dropped.
+struct StopOnDrop(Arc<Heartbeat>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        HEARTBEAT.stopped.store(true, Ordering::Release);
+        self.0.stopped.store(true, Ordering::Release);
     }
 }
 
+/// The intervals of a watchdog; the shipped ones are the defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WatchdogTiming {
+    pub(crate) heartbeat_interval: Duration,
+    pub(crate) check_interval: Duration,
+    pub(crate) config: WatchdogConfig,
+}
+
+impl Default for WatchdogTiming {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: HEARTBEAT_INTERVAL,
+            check_interval: WATCHDOG_CHECK_INTERVAL,
+            config: WatchdogConfig::default(),
+        }
+    }
+}
+
+/// Where a watchdog writes its lines: the level and the line.
+pub(crate) type WatchdogSink = Box<dyn Fn(tracing::Level, &str) + Send + 'static>;
+
+fn log_line(level: tracing::Level, line: &str) {
+    if level == tracing::Level::WARN {
+        warn!("{}", line);
+    } else {
+        info!("{}", line);
+    }
+}
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 /// Start the heartbeat task on `runtime` and the watchdog thread, once per
 /// process; later calls do nothing. Returns whether this call started them.
+/// The watchdog reads the process's in-flight table and writes through
+/// `tracing`, with the shipped intervals.
 pub fn start(runtime: &tokio::runtime::Handle) -> bool {
     if STARTED.swap(true, Ordering::AcqRel) {
         return false;
     }
-    HEARTBEAT.beat(Instant::now());
-    runtime.spawn(async {
-        let _stop = StopOnDrop;
-        let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            HEARTBEAT.beat(Instant::now());
-        }
-    });
-    match std::thread::Builder::new()
-        .name("edamame-helper-watchdog".to_string())
-        .spawn(run_watchdog)
+    start_with(
+        runtime,
+        WatchdogTiming::default(),
+        in_flight(),
+        Box::new(log_line),
+    )
+}
+
+/// A watchdog with the given intervals, reading `table` and writing to
+/// `sink`: [`start`] with what a test chooses. Returns whether the thread
+/// started.
+pub(crate) fn start_with(
+    runtime: &tokio::runtime::Handle,
+    timing: WatchdogTiming,
+    table: &'static InFlightOrders,
+    sink: WatchdogSink,
+) -> bool {
+    let heartbeat = Arc::new(Heartbeat::new());
+    heartbeat.beat(Instant::now());
     {
-        Ok(_) => {
-            info!(
-                "Helper watchdog started (slow order past {} s, stall past {} s)",
-                SLOW_UTILITY_ORDER.as_secs(),
-                RUNTIME_STALL_THRESHOLD.as_secs()
-            );
-            true
-        }
+        let heartbeat = heartbeat.clone();
+        runtime.spawn(async move {
+            let _stop = StopOnDrop(heartbeat.clone());
+            let mut ticker = tokio::time::interval(timing.heartbeat_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                heartbeat.beat(Instant::now());
+            }
+        });
+    }
+    sink(
+        tracing::Level::INFO,
+        &format!(
+            "Helper watchdog started (slow order past {} s, stall past {} s)",
+            SLOW_UTILITY_ORDER.as_secs(),
+            timing.config.stall_threshold.as_secs()
+        ),
+    );
+    let spawned = std::thread::Builder::new()
+        .name("edamame-helper-watchdog".to_string())
+        .spawn(move || run_watchdog(timing, heartbeat, table, sink));
+    match spawned {
+        Ok(_) => true,
         Err(e) => {
             warn!("Helper watchdog thread not started: {}", e);
             false
@@ -486,20 +673,32 @@ pub fn start(runtime: &tokio::runtime::Handle) -> bool {
     }
 }
 
-fn run_watchdog() {
-    let mut monitor = WatchdogMonitor::new(WatchdogConfig::default());
+fn run_watchdog(
+    timing: WatchdogTiming,
+    heartbeat: Arc<Heartbeat>,
+    table: &'static InFlightOrders,
+    sink: WatchdogSink,
+) {
+    let mut monitor = WatchdogMonitor::new(timing.config);
     loop {
-        std::thread::sleep(WATCHDOG_CHECK_INTERVAL);
-        if HEARTBEAT.stopped.load(Ordering::Acquire) {
-            info!("Helper watchdog stopped: the heartbeat task ended with its runtime");
+        std::thread::sleep(timing.check_interval);
+        if heartbeat.stopped.load(Ordering::Acquire) {
+            sink(
+                tracing::Level::INFO,
+                "Helper watchdog stopped: the heartbeat task ended with its runtime",
+            );
             return;
         }
-        let reports = monitor.check(Instant::now(), HEARTBEAT.last(), &in_flight().snapshot());
+        let reports = monitor.check(Instant::now(), heartbeat.last(), &table.snapshot());
+        if let Some(pause) = monitor.last_pause() {
+            publish_pause(pause);
+        }
         for report in reports {
-            match report {
-                WatchdogReport::RuntimeResponsive { .. } => info!("{}", report.line()),
-                _ => warn!("{}", report.line()),
-            }
+            let level = match report {
+                WatchdogReport::RuntimeResponsive { .. } => tracing::Level::INFO,
+                _ => tracing::Level::WARN,
+            };
+            sink(level, &report.line());
         }
     }
 }
@@ -522,6 +721,14 @@ mod tests {
 
     fn monitor() -> WatchdogMonitor {
         WatchdogMonitor::new(WatchdogConfig::default())
+    }
+
+    fn named(name: &str, age: Duration) -> ReportedOrder {
+        ReportedOrder {
+            name: name.to_string(),
+            age,
+            across_pause: None,
+        }
     }
 
     /// A fresh heartbeat and no slow order: nothing to say, however many
@@ -556,7 +763,7 @@ mod tests {
                 match report {
                     WatchdogReport::SlowOrders { orders } => {
                         assert_eq!(orders.len(), 1);
-                        assert_eq!(orders[0].0, "process_events_since");
+                        assert_eq!(orders[0].name, "process_events_since");
                         reported_at.push(step * 2);
                     }
                     other => panic!("unexpected {:?}", other),
@@ -584,8 +791,8 @@ mod tests {
             reports,
             vec![WatchdogReport::SlowOrders {
                 orders: vec![
-                    ("get_sessions".to_string(), secs(15)),
-                    ("get_file_events".to_string(), secs(12)),
+                    named("get_sessions", secs(15)),
+                    named("get_file_events", secs(12)),
                 ],
             }]
         );
@@ -665,12 +872,15 @@ mod tests {
         assert!(lines.len() <= 8, "{} lines: {:?}", lines.len(), lines);
 
         let first = &lines[0].1;
-        let WatchdogReport::RuntimeUnresponsive { stale_for, orders } = first else {
+        let WatchdogReport::RuntimeUnresponsive {
+            stale_for, orders, ..
+        } = first
+        else {
             panic!("{:?}", first)
         };
         assert_eq!(*stale_for, secs(11));
         assert_eq!(orders.len(), 20);
-        assert_eq!(orders[0], ("order_0".to_string(), secs(12)));
+        assert_eq!(orders[0], named("order_0", secs(12)));
         let line = first.line();
         assert!(
             line.starts_with("Helper async runtime unresponsive for 11 s; orders in flight: order_0 12 s, order_1 11 s"),
@@ -813,7 +1023,8 @@ mod tests {
             .check(resumed + secs(2), t0 + secs(2), &[])
             .is_empty());
         // A heartbeat that still does not beat after the resume is a stall,
-        // measured from the resume.
+        // found 10 s after the resume; its stale time is the clock's and says
+        // it includes the pause.
         let mut stall = Vec::new();
         for step in 2..=6u64 {
             stall.extend(monitor.check(resumed + secs(step * 2), t0 + secs(2), &[]));
@@ -821,9 +1032,149 @@ mod tests {
         assert_eq!(
             stall,
             vec![WatchdogReport::RuntimeUnresponsive {
-                stale_for: secs(10),
+                stale_for: secs(8 * 3600 + 8),
+                across_pause: Some(secs(8 * 3600 - 2)),
                 orders: vec![],
             }]
+        );
+        assert_eq!(
+            stall[0].line(),
+            "Helper async runtime unresponsive for 28808 s (including a 28798 s pause of the watchdog); orders in flight: none"
+        );
+    }
+
+    /// A stall reported before a pause of the watchdog (sleep, debugger) is
+    /// still going on while the heartbeat has not beaten since: the resume
+    /// does not report the runtime responsive again.
+    #[test]
+    fn a_stall_in_progress_does_not_end_with_a_pause() {
+        let t0 = Instant::now();
+        let mut monitor = monitor();
+        let mut before = Vec::new();
+        for step in 1..=6u64 {
+            before.extend(monitor.check(t0 + secs(step * 2), t0, &[]));
+        }
+        assert!(
+            matches!(before[..], [WatchdogReport::RuntimeUnresponsive { .. }]),
+            "{:?}",
+            before
+        );
+        let resumed = t0 + secs(3600);
+        let mut after = Vec::new();
+        for step in 0..=8u64 {
+            after.extend(monitor.check(resumed + secs(step * 2), t0, &[]));
+        }
+        assert!(
+            !after
+                .iter()
+                .any(|r| matches!(r, WatchdogReport::RuntimeResponsive { .. })),
+            "a stall still in progress was reported over by the pause: {:?}",
+            after
+        );
+        // It ends when the heartbeat beats.
+        let beat = resumed + secs(18);
+        assert_eq!(
+            monitor.check(beat, beat, &[]),
+            vec![WatchdogReport::RuntimeResponsive {
+                stalled_for: secs(3600 + 16)
+            }]
+        );
+    }
+
+    /// A watchdog that was on time while the heartbeat beat, then late at
+    /// every check once the heartbeat stopped, still reports the stall: only
+    /// the first late check of a run is taken for a pause.
+    #[test]
+    fn a_stall_with_late_checks_is_still_reported() {
+        let t0 = Instant::now();
+        let mut monitor = monitor();
+        for step in 1..=10u64 {
+            let now = t0 + secs(step * 2);
+            assert!(monitor.check(now, now, &[]).is_empty());
+        }
+        let beat = t0 + secs(20);
+        let mut lines = Vec::new();
+        for step in 1..=27u64 {
+            lines.extend(monitor.check(beat + secs(step * 11), beat, &[]));
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|r| matches!(r, WatchdogReport::RuntimeUnresponsive { .. })),
+            "no stall line in 297 s of a dead heartbeat: {:?}",
+            lines
+        );
+    }
+
+    /// One late check at the start of a stall, then on-time checks: the
+    /// stall is reported within one stall threshold of that check.
+    #[test]
+    fn one_late_check_at_the_start_of_a_stall_delays_it_one_threshold_at_most() {
+        let t0 = Instant::now();
+        let mut monitor = monitor();
+        for step in 1..=10u64 {
+            let now = t0 + secs(step * 2);
+            assert!(monitor.check(now, now, &[]).is_empty());
+        }
+        let beat = t0 + secs(20);
+        let resumed = beat + secs(12);
+        assert!(monitor.check(resumed, beat, &[]).is_empty());
+        let mut first_stall = None;
+        let mut now = resumed;
+        for _ in 0..10 {
+            now += secs(2);
+            if monitor
+                .check(now, beat, &[])
+                .iter()
+                .any(|r| matches!(r, WatchdogReport::RuntimeUnresponsive { .. }))
+            {
+                first_stall = Some(now);
+                break;
+            }
+        }
+        let first_stall = first_stall.expect("the stall is reported");
+        assert!(
+            first_stall <= resumed + RUNTIME_STALL_THRESHOLD,
+            "reported {:?} after the late check",
+            first_stall - resumed
+        );
+    }
+
+    /// An order in flight across a pause is named with its age by the clock
+    /// and the pause that age includes, so a sleep does not read as a slow
+    /// order and a debugger stop's real duration is kept.
+    #[test]
+    fn an_order_in_flight_across_a_pause_says_so() {
+        let t0 = Instant::now();
+        let mut monitor = monitor();
+        let orders = vec![
+            (1, order("get_file_events", t0 + secs(1))),
+            (2, order("get_sessions", t0 + secs(8 * 3600 + 1))),
+        ];
+        assert!(monitor
+            .check(t0 + secs(2), t0 + secs(2), &orders[..1])
+            .is_empty());
+        let resumed = t0 + secs(8 * 3600);
+        assert!(monitor.check(resumed, resumed, &orders[..1]).is_empty());
+        let mut lines = Vec::new();
+        for step in 1..=16u64 {
+            let now = resumed + secs(step * 2);
+            lines.extend(
+                monitor
+                    .check(now, now, &orders)
+                    .into_iter()
+                    .map(|r| r.line()),
+            );
+        }
+        // The order started after the pause carries no mark.
+        assert_eq!(
+            lines,
+            vec![
+                "Helper orders running past their threshold: get_file_events 28801 s (including a 28798 s pause of the watchdog)"
+                    .to_string(),
+                "Helper orders running past their threshold: get_file_events 28831 s (including a 28798 s pause of the watchdog), get_sessions 31 s"
+                    .to_string(),
+            ]
         );
     }
 
@@ -857,7 +1208,7 @@ mod tests {
     #[test]
     fn the_slow_line_names_the_order_and_its_duration_only() {
         assert_eq!(
-            slow_order_line("get_file_events", secs(9), SLOW_UTILITY_ORDER, true),
+            slow_order_line("get_file_events", secs(9), SLOW_UTILITY_ORDER, true, None),
             None
         );
         assert_eq!(
@@ -865,15 +1216,30 @@ mod tests {
                 "get_file_events",
                 Duration::from_millis(12_340),
                 SLOW_UTILITY_ORDER,
-                true
+                true,
+                None
             )
             .as_deref(),
             Some("Helper order get_file_events took 12.3 s (slow past 10 s)")
         );
         assert_eq!(
-            slow_order_line("process_events_since", secs(46), SLOW_UTILITY_ORDER, false).as_deref(),
+            slow_order_line("process_events_since", secs(46), SLOW_UTILITY_ORDER, false, None)
+                .as_deref(),
             Some(
                 "Helper order process_events_since ended after 46.0 s without producing a result (its caller went away or it panicked)"
+            )
+        );
+        assert_eq!(
+            slow_order_line(
+                "get_file_events",
+                secs(28_801),
+                SLOW_UTILITY_ORDER,
+                true,
+                Some(secs(28_798))
+            )
+            .as_deref(),
+            Some(
+                "Helper order get_file_events took 28801.0 s (slow past 10 s; including a 28798 s pause of the watchdog)"
             )
         );
     }
@@ -885,8 +1251,101 @@ mod tests {
             sanitize_order_name("metricorder/capture"),
             "metricorder/capture"
         );
-        assert_eq!(sanitize_order_name("a b\nc\"d"), "a?b?c?d");
+        assert_eq!(sanitize_order_name("a b\nc\"d"), "a b?c?d");
+        assert_eq!(
+            sanitize_order_name("start_file_monitor (detached)"),
+            "start_file_monitor (detached)"
+        );
         assert_eq!(sanitize_order_name(&"x".repeat(200)).len(), 64);
+    }
+
+    /// The watchdog thread and the heartbeat task together, on a real clock
+    /// with short intervals: nothing while the runtime is healthy, a stall
+    /// line naming the order in flight while every async worker is held,
+    /// the recovery, and the thread's stop with its runtime. (The shipped
+    /// intervals: `tests/helper_watchdog_live.rs`, on demand.)
+    #[test]
+    fn the_watchdog_thread_reports_a_held_runtime_and_stops_with_it() {
+        use std::sync::mpsc::channel;
+        let ms = Duration::from_millis;
+        let timing = WatchdogTiming {
+            heartbeat_interval: ms(50),
+            check_interval: ms(100),
+            config: WatchdogConfig {
+                stall_threshold: ms(1_000),
+                report_period: ms(2_000),
+            },
+        };
+        let table: &'static InFlightOrders =
+            Box::leak(Box::new(InFlightOrders::new("test_live_watchdog_orders")));
+        let (tx, rx) = channel::<(Instant, String)>();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let t0 = Instant::now();
+        let sink: WatchdogSink = Box::new(move |_, line: &str| {
+            let _ = tx.send((Instant::now(), line.to_string()));
+        });
+        assert!(start_with(rt.handle(), timing, table, sink));
+        // 1.5 s of a healthy runtime first.
+        std::thread::sleep(ms(1_500));
+        let ticket = OrderTicket::begin(table, "watchdog_probe_order", ms(200), Instant::now());
+        let held_from = Instant::now();
+        let release = held_from + ms(2_500);
+        // More tasks than workers, each holding its worker until `release`.
+        for _ in 0..4 {
+            rt.spawn(async move {
+                let now = Instant::now();
+                if now < release {
+                    std::thread::sleep(release - now);
+                }
+            });
+        }
+        std::thread::sleep(ms(3_500));
+        drop(ticket);
+        rt.shutdown_timeout(ms(1_000));
+        std::thread::sleep(ms(500));
+        let lines: Vec<(Duration, String)> = rx
+            .try_iter()
+            .map(|(at, line)| (at.saturating_duration_since(t0), line))
+            .collect();
+        let held_at = held_from.saturating_duration_since(t0);
+        let stall: Vec<&(Duration, String)> = lines
+            .iter()
+            .filter(|(_, l)| l.starts_with("Helper async runtime unresponsive"))
+            .collect();
+        assert!(
+            stall.iter().all(|(at, _)| *at >= held_at),
+            "a stall line while the runtime was healthy: {:?}",
+            lines
+        );
+        assert!(
+            !stall.is_empty(),
+            "no stall line while every worker was held: {:?}",
+            lines
+        );
+        assert!(
+            stall[0].1.contains("watchdog_probe_order"),
+            "{}",
+            stall[0].1
+        );
+        assert!(stall.len() <= 2, "{} stall lines: {:?}", stall.len(), lines);
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.starts_with("Helper async runtime responsive again")),
+            "no recovery line: {:?}",
+            lines
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.starts_with("Helper watchdog stopped")),
+            "the watchdog did not stop with its runtime: {:?}",
+            lines
+        );
     }
 
     #[test]
