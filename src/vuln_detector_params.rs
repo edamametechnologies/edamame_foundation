@@ -694,6 +694,151 @@ pub struct SecretContentSignatureJSON {
     pub per_marker: bool,
     /// Lowercased substrings searched for in the file body.
     pub markers: Vec<String>,
+    /// Markers only a scanner that reads `value_shape` uses (2.3.4 on); it
+    /// treats them like `markers`. A released scanner ignores this field and
+    /// reads `markers` with its marker-only rule, so a marker that rule
+    /// misreads goes here: the GitHub prefixes `ghs_`, `gho_`, `ghu_`,
+    /// `ghr_` occur inside the base64 hashes of Python packages' `RECORD`
+    /// files, which a released scanner read as GitHub tokens.
+    pub shaped_markers: Vec<String>,
+    /// The shape of the value that must follow a marker for that occurrence
+    /// to count: a regular expression matched against the lowercased text
+    /// right after the marker, anchored there and read over at most
+    /// `secret_value_shape_window_bytes`. It applies on top of the
+    /// scanner's own qualification of the marker (a value prefix needs a
+    /// token body, an assignment an assigned value). Empty: the marker is the
+    /// evidence (a PEM header, the key names of a structured file).
+    ///
+    /// A marker alone matched what a value would follow: a placeholder
+    /// (`ghp_...`), a minified JavaScript key (`AWS_ACCESS_KEY_ID:()=>`), a
+    /// code identifier in a vendor's document (`auth_token=environment_key`).
+    /// The syntax is the subset Rust's `regex` and Python's `re` read the
+    /// same way; the threatmodels validator accepts nothing else.
+    pub value_shape: String,
+    /// Markers of which at least one must also be present, qualified like
+    /// the signature's own markers and followed by its value shape, for the
+    /// signature to match. Empty: no further condition. A signature whose
+    /// markers name a structure uses it to require the credential the
+    /// structure holds: the three keys of a kubeconfig are in every sample
+    /// and manifest, a `users:` entry with a token or a key is not.
+    pub requires_any_of: Vec<String>,
+    /// Where an unquoted value counts: a regular expression matched, anchored
+    /// at both ends, against the lowercased text from the start of the
+    /// marker's line to the marker. A quoted literal (`'...'`, `"..."`)
+    /// counts wherever its key stands. Empty: no condition. Configuration
+    /// writes a secret with its key opening the line (dotenv, shell, INI, a
+    /// compose list, PowerShell's `$env:`); code and URLs put something else
+    /// before the key (`f(api_token=x)`, `e.token=t1`, `#access_token=`).
+    pub key_shape: String,
+    /// Values that are documentation, not secrets: lowercase patterns
+    /// matched against the value (the quoted content, or the unquoted run).
+    /// A leading or trailing `*` matches any text there (`your_*`,
+    /// `*example*`); without one the value must equal the pattern.
+    pub placeholder_values: Vec<String>,
+}
+
+/// A [`SecretContentSignatureJSON`] as the scanner reads it: markers and mode
+/// lowercased, the value shape compiled once per params snapshot.
+#[derive(Debug, Clone)]
+pub struct SecretContentSignature {
+    pub label: String,
+    pub mode: String,
+    pub hits: usize,
+    pub per_marker: bool,
+    /// `markers` and `shaped_markers`.
+    pub markers: Vec<String>,
+    /// The compiled, anchored `value_shape`; `None` when it is empty.
+    pub value_shape: Option<regex::Regex>,
+    pub requires_any_of: Vec<String>,
+    /// The compiled `key_shape`, anchored at both ends; `None` when it is
+    /// empty.
+    pub key_shape: Option<regex::Regex>,
+    pub placeholder_values: Vec<String>,
+}
+
+/// Compiles a signature's `value_shape`, anchored at its start; `None` for an
+/// empty shape.
+pub fn compile_secret_value_shape(shape: &str) -> Result<Option<regex::Regex>> {
+    if shape.is_empty() {
+        return Ok(None);
+    }
+    regex::Regex::new(&format!("^(?:{shape})"))
+        .map(Some)
+        .with_context(|| format!("invalid secret value shape {shape:?}"))
+}
+
+/// Compiles a signature's `key_shape`, anchored at both ends; `None` for an
+/// empty shape.
+pub fn compile_secret_key_shape(shape: &str) -> Result<Option<regex::Regex>> {
+    if shape.is_empty() {
+        return Ok(None);
+    }
+    regex::Regex::new(&format!("^(?:{shape})$"))
+        .map(Some)
+        .with_context(|| format!("invalid secret key shape {shape:?}"))
+}
+
+/// Refuses params whose value or key shapes do not compile, as a parse
+/// error: a published file with a broken shape never replaces the params in
+/// force.
+fn check_secret_content_value_shapes(json: &CveDetectionParamsJSON) -> Result<()> {
+    for signature in &json.secret_content_signatures {
+        compile_secret_value_shape(&signature.value_shape)
+            .and_then(|_| compile_secret_key_shape(&signature.key_shape))
+            .with_context(|| format!("secret_content_signatures['{}']", signature.label))?;
+    }
+    Ok(())
+}
+
+fn normalized_secret_content_signature(sig: &SecretContentSignatureJSON) -> SecretContentSignature {
+    // The parse paths refuse a shape that does not compile
+    // (`check_secret_content_value_shapes`); a caller that skipped that check
+    // gets the marker's own qualification only, which reads more, never
+    // less, than the shape would.
+    let value_shape = match compile_secret_value_shape(&sig.value_shape) {
+        Ok(shape) => shape,
+        Err(e) => {
+            warn!(
+                "Ignoring the value shape of secret signature {}: {e:#}",
+                sig.label
+            );
+            None
+        }
+    };
+    let key_shape = match compile_secret_key_shape(&sig.key_shape) {
+        Ok(shape) => shape,
+        Err(e) => {
+            warn!(
+                "Ignoring the key shape of secret signature {}: {e:#}",
+                sig.label
+            );
+            None
+        }
+    };
+    SecretContentSignature {
+        label: sig.label.clone(),
+        mode: sig.mode.to_ascii_lowercase(),
+        hits: sig.hits,
+        per_marker: sig.per_marker,
+        markers: sig
+            .markers
+            .iter()
+            .chain(&sig.shaped_markers)
+            .map(|m| m.to_ascii_lowercase())
+            .collect(),
+        value_shape,
+        requires_any_of: sig
+            .requires_any_of
+            .iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect(),
+        key_shape,
+        placeholder_values: sig
+            .placeholder_values
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect(),
+    }
 }
 
 /// A sandboxed-application container whose data directory mirrors a user
@@ -1073,6 +1218,15 @@ pub struct CveDetectionParamsJSON {
     /// remembered reads.
     pub credential_harvest_non_secret_suffixes: Vec<String>,
     pub secret_content_scan_max_bytes: u64,
+    /// How far past a secret marker its qualification and its signature's
+    /// `value_shape` read, in bytes. One occurrence costs at most this much
+    /// work, so a file of `secret_content_scan_max_bytes` costs at most its
+    /// occurrences times this; a file of a marker repeated with no delimiter
+    /// read to its end once per occurrence (quadratic). Longer than the
+    /// longest value a shape describes (a fine-grained GitHub token, 82
+    /// characters after its prefix; a base64 secret access key, 56) with room
+    /// for the blanks and quote before it.
+    pub secret_value_shape_window_bytes: usize,
     pub secret_content_min_hits: usize,
     pub secret_content_script_extensions: Vec<String>,
     pub secret_content_network_command_tokens: Vec<String>,
@@ -1800,6 +1954,7 @@ pub struct CveDetectionParams {
     /// remembered reads.
     pub credential_harvest_non_secret_suffixes: Vec<String>,
     pub secret_content_scan_max_bytes: u64,
+    pub secret_value_shape_window_bytes: usize,
     pub secret_content_min_hits: usize,
     pub secret_content_script_extensions: Vec<String>,
     pub secret_content_network_command_tokens: Vec<String>,
@@ -1958,7 +2113,7 @@ pub struct CveDetectionParams {
     pub evidence_weights: EvidenceWeightsJSON,
     pub secret_content_powershell_probe_read_verbs: Vec<String>,
     pub secret_content_powershell_dangerous_verbs: Vec<String>,
-    pub secret_content_signatures: Vec<SecretContentSignatureJSON>,
+    pub secret_content_signatures: Vec<SecretContentSignature>,
     pub per_user_app_data_roots: Vec<String>,
     pub sandbox_container_layouts: Vec<SandboxContainerLayoutJSON>,
     pub application_install_roots: Vec<String>,
@@ -2522,6 +2677,7 @@ impl CveDetectionParams {
                 .map(|suffix| suffix.to_ascii_lowercase())
                 .collect(),
             secret_content_scan_max_bytes: json.secret_content_scan_max_bytes,
+            secret_value_shape_window_bytes: json.secret_value_shape_window_bytes,
             secret_content_min_hits: json.secret_content_min_hits,
             secret_content_script_extensions: json
                 .secret_content_script_extensions
@@ -3148,13 +3304,7 @@ impl CveDetectionParams {
             secret_content_signatures: json
                 .secret_content_signatures
                 .iter()
-                .map(|sig| SecretContentSignatureJSON {
-                    label: sig.label.clone(),
-                    mode: sig.mode.to_ascii_lowercase(),
-                    hits: sig.hits,
-                    per_marker: sig.per_marker,
-                    markers: sig.markers.iter().map(|m| m.to_ascii_lowercase()).collect(),
-                })
+                .map(normalized_secret_content_signature)
                 .collect(),
             per_user_app_data_roots: normalized_path_fragments(&json.per_user_app_data_roots),
             sandbox_container_layouts: normalized_sandbox_container_layouts(
@@ -3481,6 +3631,8 @@ fn build_fallback_params() -> CveDetectionParams {
     // through the Lazy to get a `&str` for from_str.
     let json: CveDetectionParamsJSON = serde_json::from_str(&CVE_DETECTION_PARAMS_DB)
         .expect("Built-in cve-detection-params-db.json must be valid");
+    check_secret_content_value_shapes(&json)
+        .expect("Built-in cve-detection-params-db.json value shapes must compile");
     CveDetectionParams::new_from_json(&json)
 }
 
@@ -3492,6 +3644,7 @@ lazy_static! {
             |data| {
                 let json: CveDetectionParamsJSON = serde_json::from_str(data)
                     .with_context(|| "Failed to parse CVE params JSON")?;
+                check_secret_content_value_shapes(&json)?;
                 Ok(CveDetectionParams::new_from_json(&json))
             },
         );
@@ -3526,6 +3679,7 @@ pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
     let status = CVE_PARAMS
         .update(branch, force, |data| {
             let json: CveDetectionParamsJSON = serde_json::from_str(data)?;
+            check_secret_content_value_shapes(&json)?;
             Ok(CveDetectionParams::new_from_json(&json))
         })
         .await?;
@@ -3572,6 +3726,7 @@ pub fn sync_capture_params() {
 pub fn install_params_snapshot_from_json(json: &str) -> Result<()> {
     let parsed: CveDetectionParamsJSON =
         serde_json::from_str(json).with_context(|| "Failed to parse candidate CVE params JSON")?;
+    check_secret_content_value_shapes(&parsed)?;
     PARAMS_SNAPSHOT.store(Arc::new(CveDetectionParams::new_from_json(&parsed)));
     Ok(())
 }
@@ -5334,6 +5489,12 @@ pub fn secret_content_min_hits() -> usize {
     PARAMS_SNAPSHOT.load().secret_content_min_hits
 }
 
+/// How far past a secret marker its qualification and value shape read
+/// (`secret_value_shape_window_bytes`).
+pub fn secret_value_shape_window_bytes() -> usize {
+    PARAMS_SNAPSHOT.load().secret_value_shape_window_bytes
+}
+
 /// Lowercased filename suffixes treated as "script-like" by the secret-
 /// content scanner. Returned as an owned `Vec<String>` so callers can
 /// hold onto the snapshot without keeping the `ArcSwap` guard alive.
@@ -5372,12 +5533,6 @@ pub fn secret_content_powershell_dangerous_verbs() -> Vec<String> {
         .load()
         .secret_content_powershell_dangerous_verbs
         .clone()
-}
-
-/// Normalized secret-marker signatures (markers and mode lowercased)
-/// searched for in file bodies by the secret-content scanner.
-pub fn secret_content_signatures() -> Vec<SecretContentSignatureJSON> {
-    PARAMS_SNAPSHOT.load().secret_content_signatures.clone()
 }
 
 /// Lowercased, slash-normalized path substrings that mark a path as
@@ -6208,6 +6363,76 @@ mod tests {
             msg.contains("evidence_weights") || msg.contains("missing field"),
             "error should name the missing field, got: {msg}"
         );
+    }
+
+    /// FP-MAC-28: every secret-content signature is published with its
+    /// value shape and its `requires_any_of`, the params with the read window
+    /// (born complete), and every non-empty shape compiles into
+    /// the snapshot the scanner reads: a shape dropped at compile time would
+    /// leave its markers counting alone, silently.
+    #[test]
+    fn test_secret_content_value_shapes_are_published_and_compile() {
+        let json = serde_json::from_str::<CveDetectionParamsJSON>(&CVE_DETECTION_PARAMS_DB)
+            .expect("embedded snapshot parses");
+        check_secret_content_value_shapes(&json).expect("embedded value shapes compile");
+        let params = CveDetectionParams::new_from_json(&json);
+        assert_eq!(
+            params.secret_content_signatures.len(),
+            json.secret_content_signatures.len()
+        );
+        for (published, compiled) in json
+            .secret_content_signatures
+            .iter()
+            .zip(&params.secret_content_signatures)
+        {
+            assert_eq!(
+                published.value_shape.is_empty(),
+                compiled.value_shape.is_none(),
+                "{}",
+                published.label
+            );
+        }
+
+        for field in [
+            "value_shape",
+            "requires_any_of",
+            "key_shape",
+            "placeholder_values",
+            "shaped_markers",
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+            value["secret_content_signatures"][0]
+                .as_object_mut()
+                .expect("signature object")
+                .remove(field);
+            assert!(
+                serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
+                "{field}"
+            );
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        value
+            .as_object_mut()
+            .expect("params object")
+            .remove("secret_value_shape_window_bytes");
+        assert!(serde_json::from_value::<CveDetectionParamsJSON>(value).is_err());
+        assert!(params.secret_value_shape_window_bytes > 0);
+    }
+
+    /// A published file whose value shape does not compile is refused like a
+    /// parse error: the params in force stay.
+    #[test]
+    fn test_a_value_shape_that_does_not_compile_is_refused() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        value["secret_content_signatures"][1]["value_shape"] =
+            serde_json::Value::String("(unclosed".to_string());
+        let json: CveDetectionParamsJSON =
+            serde_json::from_value(value.clone()).expect("shape is a string");
+        assert!(check_secret_content_value_shapes(&json).is_err());
+        assert!(install_params_snapshot_from_json(&value.to_string()).is_err());
     }
 
     /// The session binding by tool-call time is published with its switch
