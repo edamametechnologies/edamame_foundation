@@ -1620,6 +1620,31 @@ mod tests {
         assert!(labels_of(&scan).iter().any(|l| l == "env"), "{scan:?}");
     }
 
+    /// The line openers with flags and Dockerfile's instructions open a key.
+    #[test]
+    fn line_openers_with_flags_and_dockerfile_instructions_label_env() {
+        for (name, body) in [
+            ("declare_x", "declare -x API_TOKEN=tok4f9a8b7c6d5e\ndeclare -x DB_PASSWORD=correcthorsebattery\n"),
+            ("typeset_flags", "typeset -x -r API_TOKEN=tok4f9a8b7c6d5e\ntypeset -x DB_PASSWORD=correcthorsebattery\n"),
+            ("dockerfile_arg_run", "ARG API_TOKEN=tok4f9a8b7c6d5e\nRUN DB_PASSWORD=correcthorsebattery ./setup.sh\n"),
+        ] {
+            let scan = scan_body(name, body).expect("scan");
+            assert!(
+                scan.secret_labels.iter().any(|l| l == "env")
+                    && scan.secret_hits >= vuln_detector_params::secret_content_min_hits(),
+                "{name}: {scan:?}"
+            );
+        }
+    }
+
+    /// The key echo is the key itself: a value that only starts with the key's
+    /// head and ends with its tail is a value.
+    #[test]
+    fn a_value_longer_than_its_key_is_not_an_echo() {
+        let scan = scan_body("echo_longer", "DB_PASSWORD=db_9f8e7d6c5b4a_password\n");
+        assert!(labels_of(&scan).iter().any(|l| l == "env"), "{scan:?}");
+    }
+
     /// The secrets the first `env` value shape (a digit required) lost label
     /// again (S-review-1 Q2): letters only, a quoted passphrase, a blank after
     /// `=`, base64 without a digit, a value holding `&`, CRLF. FP-DEV-2's
