@@ -143,6 +143,8 @@ pub(crate) mod blocking_probe {
         PROBES.insert(order, (delay, Arc::new(AtomicU32::new(0)), false));
     }
 
+    /// Compiled with its one caller, the file monitor's start test.
+    #[cfg(feature = "fim")]
     pub(crate) fn arm_panic(order: &'static str) {
         PROBES.insert(order, (Duration::ZERO, Arc::new(AtomicU32::new(0)), true));
     }
