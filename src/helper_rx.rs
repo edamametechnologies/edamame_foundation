@@ -110,6 +110,9 @@ const ORDER_BUDGET_HEADROOM: std::time::Duration = std::time::Duration::from_sec
 /// - `scan_secret_content` and `attest_dev_trees` stop at
 ///   [`crate::secret_content_scan::SECRET_CONTENT_SCAN_BUDGET`] and
 ///   [`crate::dev_tree_attestation::DEV_TREE_ATTESTATION_BUDGET`];
+/// - `attest_binaries` and `process_open_files` stop at
+///   [`crate::publisher_attestation::BINARY_ATTESTATION_BUDGET`] and
+///   [`crate::process_open_files::MEASUREMENT_BUDGET`];
 /// - `run_agent_cli_insight` waits for the CLI up to
 ///   [`crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS`].
 fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Duration {
@@ -122,6 +125,10 @@ fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Durat
         ("utilityorder", "attest_dev_trees") => {
             crate::dev_tree_attestation::DEV_TREE_ATTESTATION_BUDGET
         }
+        ("utilityorder", "attest_binaries") => {
+            crate::publisher_attestation::BINARY_ATTESTATION_BUDGET
+        }
+        ("utilityorder", "process_open_files") => crate::process_open_files::MEASUREMENT_BUDGET,
         ("utilityorder", "run_agent_cli_insight") => {
             Duration::from_secs(crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS)
         }
@@ -2546,6 +2553,18 @@ mod tests {
         assert_eq!(
             order_slow_threshold("utilityorder", "attest_dev_trees"),
             crate::dev_tree_attestation::DEV_TREE_ATTESTATION_BUDGET + headroom
+        );
+        assert_eq!(
+            order_slow_threshold("utilityorder", "attest_binaries"),
+            crate::publisher_attestation::BINARY_ATTESTATION_BUDGET + headroom
+        );
+        assert_eq!(
+            order_slow_threshold("utilityorder", "process_open_files"),
+            crate::process_open_files::MEASUREMENT_BUDGET + headroom
+        );
+        assert_eq!(
+            order_slow_threshold("utilityorder", "attest_binaries"),
+            Duration::from_secs(25)
         );
         assert_eq!(
             order_slow_threshold("utilityorder", "run_agent_cli_insight"),

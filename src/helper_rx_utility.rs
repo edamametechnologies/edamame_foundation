@@ -122,9 +122,10 @@ fn join_error(label: &str, error: tokio::task::JoinError) -> anyhow::Error {
     }
 }
 
-/// Test hook in [`run_blocking`]: an armed order sleeps on entry (stands in
-/// for its blocking work, so a test can tell whether that work holds an
-/// async worker) and counts its entries.
+/// Test hook in [`run_blocking`] and at a few named points: an armed point
+/// counts its entries and sleeps on entry (stands in for an order's blocking
+/// work, so a test can tell whether that work holds an async worker), or
+/// panics (a failure at that point).
 #[cfg(test)]
 pub(crate) mod blocking_probe {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -132,11 +133,18 @@ pub(crate) mod blocking_probe {
     use std::time::Duration;
     use undeadlock::CustomDashMap;
 
-    static PROBES: LazyLock<CustomDashMap<&'static str, (Duration, Arc<AtomicU32>)>> =
+    /// (sleep on entry, entries, panic on entry)
+    type Probe = (Duration, Arc<AtomicU32>, bool);
+
+    static PROBES: LazyLock<CustomDashMap<&'static str, Probe>> =
         LazyLock::new(|| CustomDashMap::new("helper_blocking_probes"));
 
     pub(crate) fn arm(order: &'static str, delay: Duration) {
-        PROBES.insert(order, (delay, Arc::new(AtomicU32::new(0))));
+        PROBES.insert(order, (delay, Arc::new(AtomicU32::new(0)), false));
+    }
+
+    pub(crate) fn arm_panic(order: &'static str) {
+        PROBES.insert(order, (Duration::ZERO, Arc::new(AtomicU32::new(0)), true));
     }
 
     pub(crate) fn disarm(order: &'static str) {
@@ -153,9 +161,12 @@ pub(crate) mod blocking_probe {
     pub(crate) fn enter(order: &'static str) {
         let armed = PROBES
             .get(order)
-            .map(|probe| (probe.value().0, probe.value().1.clone()));
-        if let Some((delay, entries)) = armed {
+            .map(|probe| (probe.value().0, probe.value().1.clone(), probe.value().2));
+        if let Some((delay, entries, panics)) = armed {
             entries.fetch_add(1, Ordering::SeqCst);
+            if panics {
+                panic!("blocking probe {} armed to panic", order);
+            }
             std::thread::sleep(delay);
         }
     }
@@ -1388,6 +1399,48 @@ async fn start_file_monitor_with(
     .map_err(|e| join_error("start_file_monitor", e))?
 }
 
+/// A started watcher not stored in `FIM_WATCHER` yet. Dropped before the
+/// store (a panic after the start, the start's task dropped at shutdown), it
+/// stops the watcher: a watcher dropped without `stop()` keeps its
+/// Endpoint Security sink installed (macOS), its threads and its
+/// publications.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+struct UnstoredWatcher(Option<FimWatcher>);
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+impl UnstoredWatcher {
+    fn new(watcher: FimWatcher) -> Self {
+        Self(Some(watcher))
+    }
+
+    /// The watcher, for the store: the guard no longer stops it.
+    fn into_stored(mut self) -> FimWatcher {
+        self.0
+            .take()
+            .expect("an unstored watcher holds its watcher until the store")
+    }
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+impl Drop for UnstoredWatcher {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.0.take() {
+            watcher.stop();
+            #[cfg(test)]
+            blocking_probe::enter("start_file_monitor.unstored_stopped");
+        }
+    }
+}
+
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
@@ -1414,6 +1467,12 @@ async fn start_file_monitor_detached(
     let user_home = start_args.user_home;
     let raw_paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
 
+    // In the watchdog's table under a name of its own: the order's entry
+    // leaves with its caller, this one when the start ends.
+    let _in_flight = crate::helper_watchdog::track_order(
+        "start_file_monitor (detached)",
+        crate::helper_watchdog::SLOW_UTILITY_ORDER,
+    );
     // From the take to the store: a start never overlaps another start or a
     // stop, so a second start (another home) takes and stops the first one's
     // watcher instead of storing over it.
@@ -1426,6 +1485,8 @@ async fn start_file_monitor_detached(
     let started = run_blocking("start_file_monitor", move || {
         if let Some(watcher) = previous {
             watcher.stop();
+            #[cfg(test)]
+            blocking_probe::enter("start_file_monitor.previous_stopped");
         }
         crate::fim_support::stop_transcript_capture();
 
@@ -1438,8 +1499,13 @@ async fn start_file_monitor_detached(
             FimMode::Desktop,
         );
 
-        let started = FimWatcher::start_with_roots(watch_roots, make_config());
+        // Held by a guard until the store: a watcher dropped before it (a
+        // panic from here on, the task dropped at shutdown) is stopped.
+        let started =
+            FimWatcher::start_with_roots(watch_roots, make_config()).map(UnstoredWatcher::new);
         if started.is_ok() {
+            #[cfg(test)]
+            blocking_probe::enter("start_file_monitor.started");
             crate::fim_support::start_transcript_capture(user_home_path);
         }
         started
@@ -1447,7 +1513,9 @@ async fn start_file_monitor_detached(
     .await?;
     match started {
         Ok(watcher) => {
-            *FIM_WATCHER.write().await = Some(watcher);
+            let mut slot = FIM_WATCHER.write().await;
+            *slot = Some(watcher.into_stored());
+            drop(slot);
             info!("File monitor started via helper");
             Ok("".to_string())
         }
@@ -1475,6 +1543,10 @@ pub async fn utility_stop_file_monitor() -> Result<String> {
     feature = "fim"
 ))]
 async fn stop_file_monitor_detached() -> Result<String> {
+    let _in_flight = crate::helper_watchdog::track_order(
+        "stop_file_monitor (detached)",
+        crate::helper_watchdog::SLOW_UTILITY_ORDER,
+    );
     let _lifecycle = FIM_LIFECYCLE.lock().await;
     // Taken out under FIM_WATCHER's lock, stopped on the blocking pool
     // without it.
@@ -2333,12 +2405,15 @@ mod tests {
     #[serial_test::serial(fim_watcher)]
     async fn a_second_start_waits_for_the_first_and_replaces_it() {
         const ORDER: &str = "start_file_monitor";
+        const STOPPED: &str = "start_file_monitor.previous_stopped";
+        let _ = utility_stop_file_monitor().await;
         let first = test_watch_dir("first_start");
         let second = test_watch_dir("second_start");
         let start = |dir: &std::path::Path| {
             let paths = serde_json::to_string(&[dir.to_string_lossy()]).unwrap();
             tokio::spawn(async move { start_file_monitor_with(&paths, "", test_fim_config).await })
         };
+        blocking_probe::arm(STOPPED, Duration::ZERO);
         blocking_probe::arm(ORDER, Duration::from_millis(400));
         let a = start(&first);
         let first_entered = wait_for_probe(ORDER, 1).await;
@@ -2347,7 +2422,9 @@ mod tests {
         let entered_while_the_first_runs = blocking_probe::entered(ORDER);
         let (ra, rb) = (a.await.expect("first"), b.await.expect("second"));
         let entered = blocking_probe::entered(ORDER);
+        let stopped_previous = blocking_probe::entered(STOPPED);
         blocking_probe::disarm(ORDER);
+        blocking_probe::disarm(STOPPED);
         let stored = stored_watch_paths().await;
         let stopped = utility_stop_file_monitor().await;
         let _ = std::fs::remove_dir_all(&first);
@@ -2360,6 +2437,10 @@ mod tests {
             "the second start ran while the first one did"
         );
         assert_eq!(entered, 2);
+        assert_eq!(
+            stopped_previous, 1,
+            "the second start did not stop the first start's watcher"
+        );
         let stored = stored.expect("a watcher is stored");
         assert!(
             stored
@@ -2374,6 +2455,132 @@ mod tests {
                 .any(|root| root.ends_with(first.file_name().unwrap())),
             "{:?}",
             stored
+        );
+    }
+
+    /// A stop whose caller goes away while it waits for a start in progress
+    /// still stops the watcher once the start stored it: the core's sync
+    /// only starts, never stops, so a dropped stop is never sent again.
+    #[cfg(feature = "fim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(fim_watcher)]
+    async fn a_stop_whose_caller_went_away_still_stops() {
+        const ORDER: &str = "start_file_monitor";
+        let _ = utility_stop_file_monitor().await;
+        let dir = test_watch_dir("stop_cancelled");
+        let paths = serde_json::to_string(&[dir.to_string_lossy()]).unwrap();
+        blocking_probe::arm(ORDER, Duration::from_millis(800));
+        let start =
+            tokio::spawn(async move { start_file_monitor_with(&paths, "", test_fim_config).await });
+        let entered = wait_for_probe(ORDER, 1).await;
+        let stop = tokio::spawn(async { utility_stop_file_monitor().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.abort();
+        let _ = stop.await;
+        let started = start.await.expect("start");
+        blocking_probe::disarm(ORDER);
+        let mut gone = false;
+        for _ in 0..50 {
+            if stored_watch_paths().await.is_none() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !gone {
+            let _ = utility_stop_file_monitor().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(entered);
+        assert!(started.is_ok(), "{:?}", started.err());
+        assert!(
+            gone,
+            "a stop whose caller went away left the watcher running"
+        );
+    }
+
+    /// A start that fails after its watcher started (a panic before the
+    /// store) stops that watcher instead of dropping it.
+    #[cfg(feature = "fim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(fim_watcher)]
+    async fn a_start_that_fails_after_starting_its_watcher_stops_it() {
+        const STARTED: &str = "start_file_monitor.started";
+        const UNSTORED_STOPPED: &str = "start_file_monitor.unstored_stopped";
+        let _ = utility_stop_file_monitor().await;
+        let dir = test_watch_dir("start_fails_after_start");
+        let paths = serde_json::to_string(&[dir.to_string_lossy()]).unwrap();
+        blocking_probe::arm_panic(STARTED);
+        blocking_probe::arm(UNSTORED_STOPPED, Duration::ZERO);
+        let out = start_file_monitor_with(&paths, "", test_fim_config).await;
+        let failed_at = blocking_probe::entered(STARTED);
+        let stopped = blocking_probe::entered(UNSTORED_STOPPED);
+        blocking_probe::disarm(STARTED);
+        blocking_probe::disarm(UNSTORED_STOPPED);
+        let stored = stored_watch_paths().await;
+        if stored.is_some() {
+            let _ = utility_stop_file_monitor().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(failed_at, 1, "the start never reached its watcher");
+        assert_eq!(
+            out.unwrap_err().to_string(),
+            "start_file_monitor task panicked"
+        );
+        assert_eq!(stopped, 1, "the started watcher was dropped without stop()");
+        assert!(stored.is_none(), "{:?}", stored);
+    }
+
+    /// The start and the stop each stay in the watchdog's in-flight table,
+    /// under a name of their own, after their callers went away and until
+    /// they end: a stuck lifecycle stays visible.
+    #[cfg(feature = "fim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(fim_watcher)]
+    async fn a_lifecycle_task_stays_in_flight_after_its_caller_went_away() {
+        const ORDER: &str = "start_file_monitor";
+        const START: &str = "start_file_monitor (detached)";
+        const STOP: &str = "stop_file_monitor (detached)";
+        let count = |name: &str| {
+            crate::helper_watchdog::in_flight()
+                .snapshot()
+                .iter()
+                .filter(|(_, order)| order.name == name)
+                .count()
+        };
+        let _ = utility_stop_file_monitor().await;
+        let dir = test_watch_dir("lifecycle_in_flight");
+        let paths = serde_json::to_string(&[dir.to_string_lossy()]).unwrap();
+        blocking_probe::arm(ORDER, Duration::from_millis(800));
+        let start =
+            tokio::spawn(async move { start_file_monitor_with(&paths, "", test_fim_config).await });
+        let entered = wait_for_probe(ORDER, 1).await;
+        let stop = tokio::spawn(async { utility_stop_file_monitor().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        start.abort();
+        stop.abort();
+        let _ = start.await;
+        let _ = stop.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (start_in_flight, stop_in_flight) = (count(START), count(STOP));
+        // Both run to their end (the probe, the start, then the stop).
+        let mut drained = false;
+        for _ in 0..150 {
+            if count(START) == 0 && count(STOP) == 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        blocking_probe::disarm(ORDER);
+        let _ = utility_stop_file_monitor().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(entered);
+        assert_eq!(start_in_flight, 1, "the detached start left the table");
+        assert_eq!(stop_in_flight, 1, "the detached stop left the table");
+        assert!(
+            drained,
+            "a lifecycle task stayed in the table after it ended"
         );
     }
 
