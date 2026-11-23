@@ -64,7 +64,7 @@ pub struct ProcessOpenFilesBatch {
 }
 
 /// Read the open files of each pid now, bypassing the per-pid cache the
-/// L7 resolver uses (one shared handle snapshot per batch on Windows), and
+/// L7 resolver uses (on Windows, from each process's own handle table), and
 /// the holders of the lock files around `lock_material` (paths the
 /// processes hold open) where the enumeration leaves those out.
 ///
@@ -162,9 +162,8 @@ fn collect_with(
     }
 
     let started = Instant::now();
-    // Every occupant is read once before the files (and before the shared
-    // handle snapshot on Windows) and once after them, so the two readings
-    // bracket the moment the files were read.
+    // Every occupant is read once before the files and once after them, so
+    // the two readings bracket the moment the files were read.
     let before: HashMap<u32, Occupant> =
         measured.iter().map(|pid| (*pid, occupant(*pid))).collect();
     flodbadd::open_files::begin_fresh_open_files_scan();
