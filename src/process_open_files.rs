@@ -46,6 +46,11 @@ pub struct ProcessOpenFilesBatch {
     pub processes: Vec<ProcessOpenFiles>,
     /// Processes past `MAX_PROCESSES` or the time budget were not measured.
     pub truncated: bool,
+    /// How many of the distinct processes asked for were read before the
+    /// batch ended (those past `MAX_PROCESSES` or the time budget were not),
+    /// so a truncated batch says how far it got. `None` from a sender that
+    /// predates the count: a missing field reads as `None`.
+    pub measured: Option<usize>,
     /// The processes holding each lock file found around `lock_material`
     /// (`flodbadd::open_files::lock_file_candidates`), by path. Only where
     /// the enumeration above cannot see a handle held for writing (Windows,
@@ -146,6 +151,7 @@ fn collect_with(
         return ProcessOpenFilesBatch {
             processes: Vec::new(),
             truncated,
+            measured: Some(0),
             lock_holders: HashMap::new(),
         };
     }
@@ -158,11 +164,13 @@ fn collect_with(
         measured.iter().map(|pid| (*pid, occupant(*pid))).collect();
     flodbadd::open_files::begin_fresh_open_files_scan();
     let mut processes = Vec::new();
+    let mut read_count = 0usize;
     for pid in measured {
         if started.elapsed() >= budget {
             truncated = true;
             break;
         }
+        read_count += 1;
         let files = read(*pid);
         if !files.is_empty() {
             processes.push(ProcessOpenFiles {
@@ -181,6 +189,7 @@ fn collect_with(
     ProcessOpenFilesBatch {
         processes,
         truncated,
+        measured: Some(read_count),
         lock_holders: HashMap::new(),
     }
 }
@@ -216,6 +225,7 @@ mod tests {
                     image_path: None,
                 }],
                 truncated: false,
+                measured: Some(2),
                 lock_holders: HashMap::new(),
             }
         );
@@ -231,6 +241,11 @@ mod tests {
         );
         assert!(batch.processes.is_empty());
         assert!(batch.truncated);
+        assert_eq!(
+            batch.measured,
+            Some(0),
+            "the budget was spent before the first read"
+        );
     }
 
     #[test]
@@ -248,6 +263,7 @@ mod tests {
         );
         assert_eq!(count, MAX_PROCESSES);
         assert!(batch.truncated);
+        assert_eq!(batch.measured, Some(MAX_PROCESSES));
     }
 
     #[test]
@@ -260,6 +276,7 @@ mod tests {
                 image_path: Some("C:\\Program Files\\Tool\\tool.exe".to_string()),
             }],
             truncated: true,
+            measured: Some(1),
             lock_holders: HashMap::from([(
                 "C:\\Users\\u\\AppData\\Local\\lockfile".to_string(),
                 vec![42, 7],
@@ -409,5 +426,15 @@ mod tests {
             kept,
             HashMap::from([("/profile/lockfile".to_string(), vec![other])])
         );
+    }
+
+    /// A sender that predates the count: the batch still parses, with the
+    /// count unknown.
+    #[test]
+    fn a_batch_without_the_count_reads_as_unknown() {
+        let batch: ProcessOpenFilesBatch =
+            serde_json::from_str(r#"{"processes":[],"truncated":true,"lock_holders":{}}"#).unwrap();
+        assert!(batch.truncated);
+        assert_eq!(batch.measured, None);
     }
 }
