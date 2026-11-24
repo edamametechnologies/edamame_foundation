@@ -51,6 +51,10 @@ pub struct ProcessOpenFilesBatch {
     /// so a truncated batch says how far it got. `None` from a sender that
     /// predates the count: a missing field reads as `None`.
     pub measured: Option<usize>,
+    /// How many distinct processes were asked for: the pids given, without
+    /// duplicates, pid 0 and the measuring process, the same processes
+    /// `measured` counts from. `None` from a sender that predates the count.
+    pub requested: Option<usize>,
     /// The processes holding each lock file found around `lock_material`
     /// (`flodbadd::open_files::lock_file_candidates`), by path. Only where
     /// the enumeration above cannot see a handle held for writing (Windows,
@@ -152,6 +156,7 @@ fn collect_with(
             processes: Vec::new(),
             truncated,
             measured: Some(0),
+            requested: Some(unique.len()),
             lock_holders: HashMap::new(),
         };
     }
@@ -190,6 +195,7 @@ fn collect_with(
         processes,
         truncated,
         measured: Some(read_count),
+        requested: Some(unique.len()),
         lock_holders: HashMap::new(),
     }
 }
@@ -226,6 +232,7 @@ mod tests {
                 }],
                 truncated: false,
                 measured: Some(2),
+                requested: Some(2),
                 lock_holders: HashMap::new(),
             }
         );
@@ -246,6 +253,7 @@ mod tests {
             Some(0),
             "the budget was spent before the first read"
         );
+        assert_eq!(batch.requested, Some(3));
     }
 
     #[test]
@@ -264,6 +272,7 @@ mod tests {
         assert_eq!(count, MAX_PROCESSES);
         assert!(batch.truncated);
         assert_eq!(batch.measured, Some(MAX_PROCESSES));
+        assert_eq!(batch.requested, Some(MAX_PROCESSES + 1));
     }
 
     #[test]
@@ -277,6 +286,7 @@ mod tests {
             }],
             truncated: true,
             measured: Some(1),
+            requested: Some(2),
             lock_holders: HashMap::from([(
                 "C:\\Users\\u\\AppData\\Local\\lockfile".to_string(),
                 vec![42, 7],
@@ -436,5 +446,35 @@ mod tests {
             serde_json::from_str(r#"{"processes":[],"truncated":true,"lock_holders":{}}"#).unwrap();
         assert!(batch.truncated);
         assert_eq!(batch.measured, None);
+        assert_eq!(batch.requested, None);
+    }
+
+    /// The processes asked for are counted as the ones read are: distinct,
+    /// without pid 0, so a list that names a process twice is not read as a
+    /// batch that got through half of it.
+    #[test]
+    fn the_requested_count_is_of_distinct_processes() {
+        let pids: Vec<u32> = (1..=(MAX_PROCESSES as u32 + 1)).collect();
+        let mut asked_twice = pids.clone();
+        asked_twice.extend(pids.iter().copied());
+        asked_twice.push(0);
+        let batch = collect_with(
+            &asked_twice,
+            MEASUREMENT_BUDGET,
+            |_| Vec::new(),
+            |_| Occupant::default(),
+        );
+        assert!(batch.truncated);
+        assert_eq!(batch.measured, Some(MAX_PROCESSES));
+        assert_eq!(batch.requested, Some(MAX_PROCESSES + 1));
+    }
+
+    /// The measuring process is not asked for: it is neither read nor
+    /// counted as requested.
+    #[test]
+    fn the_measuring_process_is_not_requested() {
+        let batch = collect_process_open_files(&[std::process::id(), 0], &[]);
+        assert_eq!(batch.requested, Some(0));
+        assert_eq!(batch.measured, Some(0));
     }
 }
