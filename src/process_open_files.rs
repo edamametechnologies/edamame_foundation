@@ -43,11 +43,33 @@ pub struct ProcessOpenFiles {
     /// Handles of the process whose name was not read
     /// (`flodbadd::open_files::OpenFilesRead::unanswered`: on Windows, a
     /// name query that waited past `flodbadd::open_files::NAME_QUERY_TIMEOUT`
-    /// behind an I/O pending on the file). Above 0, `files` is partial: the
-    /// files of those handles were not measured, never "not held". A
-    /// missing field (a sender that predates it) reads as `None`: that
-    /// sender waited on every name query instead.
+    /// behind an I/O pending on the file, the handles left once the read
+    /// spent `flodbadd::open_files::NAME_QUERY_PROCESS_BUDGET` or while a
+    /// query of the process waited, and those not asked at the host-wide
+    /// ceiling). Above 0, `files` is partial: the files of those handles
+    /// were not measured, never "not held". A missing field (a sender that
+    /// predates it) reads as `None`: that sender waited on every name query
+    /// instead.
     pub unanswered_names: Option<u32>,
+}
+
+/// The name queries of the reader that measured a batch
+/// (`flodbadd::open_files::name_queries_*`). All 0 where naming a file does
+/// not wait on its I/O (Linux, macOS).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameQueryCounts {
+    /// Queries given up on that still waited when the batch ended, each
+    /// holding a thread of the reader.
+    pub waiting: u32,
+    /// Queries given up on since the reader started.
+    pub abandoned_total: u64,
+    /// Handles left unnamed since the reader started because
+    /// `flodbadd::open_files::MAX_NAME_QUERY_THREADS` queries were in
+    /// flight or waiting: while that lasts no process's files are named.
+    pub capped_total: u64,
+    /// Of those, the handles of this batch: above 0, the host-wide ceiling
+    /// was reached during it.
+    pub capped_in_batch: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +94,9 @@ pub struct ProcessOpenFilesBatch {
     /// `flodbadd::open_files::lock_file_holders`); empty elsewhere, and when
     /// no material was given.
     pub lock_holders: HashMap<String, Vec<u32>>,
+    /// The reader's name queries when the batch ended. A missing field (a
+    /// sender that predates it) reads as `None`: unknown.
+    pub name_queries: Option<NameQueryCounts>,
 }
 
 /// Read the open files of each pid now, bypassing the per-pid cache the
@@ -96,30 +121,48 @@ pub fn collect_process_open_files(pids: &[u32], lock_material: &[String]) -> Pro
         flodbadd::open_files::read_open_files_fresh,
         read_occupant,
     );
+    let capped_in_batch = batch
+        .name_queries
+        .map_or(0, |counts| counts.capped_in_batch);
+    let counts = NameQueryCounts {
+        waiting: u32::try_from(flodbadd::open_files::name_queries_waiting()).unwrap_or(u32::MAX),
+        abandoned_total: flodbadd::open_files::name_queries_abandoned_total(),
+        capped_total: flodbadd::open_files::name_queries_capped_total(),
+        capped_in_batch,
+    };
+    batch.name_queries = Some(counts);
     let partial: Vec<(u32, u32)> = batch
         .processes
         .iter()
         .filter_map(|p| p.unanswered_names.filter(|n| *n > 0).map(|n| (p.pid, n)))
         .collect();
-    if !partial.is_empty() {
+    if counts.capped_in_batch > 0 {
+        // The last resort: no process's files were named meanwhile.
+        tracing::warn!(
+            "process_open_files: {} handle(s) not named, {} name queries in flight or waiting (the host-wide ceiling); read partially (pid, handles not named): {:?}",
+            counts.capped_in_batch,
+            flodbadd::open_files::MAX_NAME_QUERY_THREADS,
+            partial
+        );
+    } else if !partial.is_empty() {
         // Loud when a name query was given up on since the last batch; a
-        // handle still waited on is skipped at once afterwards, every batch.
+        // process with a query still waiting is skipped at once afterwards,
+        // every batch.
         static ABANDONED_SEEN: AtomicU64 = AtomicU64::new(0);
-        let abandoned = flodbadd::open_files::name_queries_abandoned_total();
-        let new_wait = ABANDONED_SEEN.swap(abandoned, Ordering::Relaxed) != abandoned;
-        let waiting = flodbadd::open_files::name_queries_waiting();
+        let new_wait = ABANDONED_SEEN.swap(counts.abandoned_total, Ordering::Relaxed)
+            != counts.abandoned_total;
         if new_wait {
             tracing::warn!(
                 "process_open_files: read partially (pid, handles not named): {:?}; a name query waited past {:?} ({} waiting); those files are unmeasured",
                 partial,
                 flodbadd::open_files::NAME_QUERY_TIMEOUT,
-                waiting
+                counts.waiting
             );
         } else {
             tracing::debug!(
                 "process_open_files: read partially (pid, handles not named): {:?} ({} name queries waiting)",
                 partial,
-                waiting
+                counts.waiting
             );
         }
     }
@@ -196,6 +239,7 @@ fn collect_with(
             measured: Some(0),
             requested: Some(unique.len()),
             lock_holders: HashMap::new(),
+            name_queries: Some(NameQueryCounts::default()),
         };
     }
 
@@ -207,13 +251,19 @@ fn collect_with(
     flodbadd::open_files::begin_fresh_open_files_scan();
     let mut processes = Vec::new();
     let mut read_count = 0usize;
+    let mut capped_in_batch: u32 = 0;
     for pid in measured {
         if started.elapsed() >= budget {
             truncated = true;
             break;
         }
         read_count += 1;
-        let OpenFilesRead { paths, unanswered } = read(*pid);
+        let OpenFilesRead {
+            paths,
+            unanswered,
+            capped,
+        } = read(*pid);
+        capped_in_batch = capped_in_batch.saturating_add(u32::try_from(capped).unwrap_or(u32::MAX));
         if !paths.is_empty() || unanswered > 0 {
             processes.push(ProcessOpenFiles {
                 pid: *pid,
@@ -235,6 +285,11 @@ fn collect_with(
         measured: Some(read_count),
         requested: Some(unique.len()),
         lock_holders: HashMap::new(),
+        // The reader's own counts are added by the caller.
+        name_queries: Some(NameQueryCounts {
+            capped_in_batch,
+            ..NameQueryCounts::default()
+        }),
     }
 }
 
@@ -243,10 +298,7 @@ mod tests {
     use super::*;
 
     fn complete(paths: Vec<String>) -> OpenFilesRead {
-        OpenFilesRead {
-            paths,
-            unanswered: 0,
-        }
+        OpenFilesRead::from(paths)
     }
 
     #[test]
@@ -280,6 +332,7 @@ mod tests {
                 measured: Some(2),
                 requested: Some(2),
                 lock_holders: HashMap::new(),
+                name_queries: Some(NameQueryCounts::default()),
             }
         );
     }
@@ -338,6 +391,12 @@ mod tests {
                 "C:\\Users\\u\\AppData\\Local\\lockfile".to_string(),
                 vec![42, 7],
             )]),
+            name_queries: Some(NameQueryCounts {
+                waiting: 1,
+                abandoned_total: 3,
+                capped_total: 5,
+                capped_in_batch: 2,
+            }),
         };
         let json = serde_json::to_string(&batch).unwrap();
         assert_eq!(
@@ -394,6 +453,7 @@ mod tests {
         assert_eq!(batch.processes[0].start_ms, None);
         assert_eq!(batch.processes[0].image_path, None);
         assert_eq!(batch.processes[0].unanswered_names, None);
+        assert_eq!(batch.name_queries, None);
     }
 
     /// A process some of whose handles went unnamed is reported, with their
@@ -408,10 +468,12 @@ mod tests {
                 21 => OpenFilesRead {
                     paths: vec!["C:\\Users\\u\\.ssh\\id_ed25519".to_string()],
                     unanswered: 1,
+                    capped: 0,
                 },
                 22 => OpenFilesRead {
                     paths: Vec::new(),
                     unanswered: 3,
+                    capped: 0,
                 },
                 _ => complete(Vec::new()),
             },
@@ -423,6 +485,34 @@ mod tests {
             .map(|p| (p.pid, p.unanswered_names, p.files.len()))
             .collect();
         assert_eq!(unanswered, vec![(21, Some(1), 1), (22, Some(3), 0)]);
+        assert!(!batch.truncated);
+        assert_eq!(batch.name_queries.map(|c| c.capped_in_batch), Some(0));
+    }
+
+    /// Handles not asked at the host-wide ceiling are summed over the batch:
+    /// the batch says the ceiling was reached during it.
+    #[test]
+    fn handles_left_at_the_ceiling_are_counted_for_the_batch() {
+        let batch = collect_with(
+            &[31, 32, 33],
+            MEASUREMENT_BUDGET,
+            |pid| match pid {
+                31 => complete(vec!["C:\\Users\\u\\a.txt".to_string()]),
+                32 => OpenFilesRead {
+                    paths: Vec::new(),
+                    unanswered: 4,
+                    capped: 4,
+                },
+                _ => OpenFilesRead {
+                    paths: Vec::new(),
+                    unanswered: 3,
+                    capped: 2,
+                },
+            },
+            |_| Occupant::default(),
+        );
+        assert_eq!(batch.name_queries.map(|c| c.capped_in_batch), Some(6));
+        assert_eq!(batch.processes.len(), 3);
         assert!(!batch.truncated);
     }
 
