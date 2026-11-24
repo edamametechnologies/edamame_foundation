@@ -115,6 +115,8 @@ pub enum ManagedLlmProvider {
     Claude,
     OpenAI,
     Ollama,
+    /// Mistral AI; its API is fixed, so `LLMBaseURL` does not apply.
+    Mistral,
     None,
 }
 
@@ -126,6 +128,7 @@ impl ManagedLlmProvider {
             Self::Claude => "claude",
             Self::OpenAI => "openai",
             Self::Ollama => "ollama",
+            Self::Mistral => "mistral",
             Self::None => "none",
         }
     }
@@ -137,6 +140,7 @@ impl ManagedLlmProvider {
             Self::Claude => "claude",
             Self::OpenAI => "openai",
             Self::Ollama => "ollama",
+            Self::Mistral => "mistral",
             Self::None => "none",
         }
     }
@@ -276,10 +280,11 @@ impl ManagedPolicy {
             Some("claude") | Some("anthropic") => Some(ManagedLlmProvider::Claude),
             Some("openai") => Some(ManagedLlmProvider::OpenAI),
             Some("ollama") => Some(ManagedLlmProvider::Ollama),
+            Some("mistral") => Some(ManagedLlmProvider::Mistral),
             Some("none") => Some(ManagedLlmProvider::None),
             Some(other) => {
                 errors.push(format!(
-                    "{}: '{}' is not one of portal, claude, openai, ollama, none",
+                    "{}: '{}' is not one of portal, claude, openai, ollama, mistral, none",
                     KEY_LLM_PROVIDER, other
                 ));
                 None
@@ -311,6 +316,12 @@ impl ManagedPolicy {
             // The Portal chooses its model.
             errors.push(format!("{}: ignored for the EDAMAME Portal", KEY_LLM_MODEL));
             policy.llm_model = None;
+        }
+        if policy.llm_provider == Some(ManagedLlmProvider::Mistral) && policy.llm_base_url.is_some()
+        {
+            // The key goes to Mistral's own API only.
+            errors.push(format!("{}: ignored for Mistral", KEY_LLM_BASE_URL));
+            policy.llm_base_url = None;
         }
         policy.lock_llm = bool_value(values, KEY_LOCK_LLM, &mut errors).unwrap_or(false);
         if policy.lock_llm && policy.llm_provider.is_none() {
@@ -939,6 +950,33 @@ mod tests {
     }
 
     #[test]
+    fn mistral_is_a_managed_provider_whose_api_is_fixed() {
+        let policy = ManagedPolicy::from_values(&values(&[
+            (KEY_LLM_PROVIDER, s("Mistral")),
+            (KEY_LLM_MODEL, s("mistral-medium-latest")),
+            (KEY_LLM_BASE_URL, s("https://elsewhere.example/v1")),
+            (KEY_LOCK_LLM, ManagedValue::Bool(true)),
+        ]));
+        assert_eq!(policy.llm_provider, Some(ManagedLlmProvider::Mistral));
+        assert_eq!(policy.llm_model.as_deref(), Some("mistral-medium-latest"));
+        assert_eq!(
+            policy.llm_base_url, None,
+            "the key goes to Mistral's API only"
+        );
+        assert!(policy.lock_llm);
+        assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+        assert!(policy.errors[0].contains(KEY_LLM_BASE_URL));
+
+        let unknown = ManagedPolicy::from_values(&values(&[(KEY_LLM_PROVIDER, s("gemini"))]));
+        assert_eq!(unknown.llm_provider, None);
+        assert!(
+            unknown.errors[0].contains("mistral"),
+            "{:?}",
+            unknown.errors
+        );
+    }
+
+    #[test]
     fn registry_dwords_and_intune_strings_are_booleans() {
         let policy = ManagedPolicy::from_values(&values(&[
             (KEY_PROTECTION_ENABLED, ManagedValue::Int(1)),
@@ -1032,6 +1070,8 @@ mod tests {
     fn provider_ids_map_to_core() {
         assert_eq!(ManagedLlmProvider::Portal.core_provider_id(), "internal");
         assert_eq!(ManagedLlmProvider::Claude.core_provider_id(), "claude");
+        assert_eq!(ManagedLlmProvider::Mistral.core_provider_id(), "mistral");
+        assert_eq!(ManagedLlmProvider::Mistral.policy_name(), "mistral");
         assert_eq!(ManagedLlmProvider::None.core_provider_id(), "none");
     }
 
