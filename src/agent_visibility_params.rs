@@ -1491,6 +1491,20 @@ pub fn params() -> Arc<AgentVisibilityParams> {
     PARAMS_SNAPSHOT.load().clone()
 }
 
+/// Installs `json` (the published `agent-visibility-params-db.json` shape)
+/// as the params every accessor reads, for offline replays that grade a
+/// candidate params file against the corpora (the params replay gate in
+/// `edamame_core/tools/params_gate`). Not a runtime override: no RPC or MCP
+/// route reaches it, the CloudModel keeps its own data, and its next update
+/// replaces the snapshot. The parse is the CloudModel's: a candidate missing
+/// a field is refused, like a published file, and the params in force stay.
+pub fn install_params_snapshot_from_json(json: &str) -> Result<()> {
+    let parsed: AgentVisibilityParamsJSON = serde_json::from_str(json)
+        .with_context(|| "Failed to parse candidate agent visibility params JSON")?;
+    PARAMS_SNAPSHOT.store(Arc::new(AgentVisibilityParams::new_from_json(&parsed)));
+    Ok(())
+}
+
 /// High-precision, vendor-anchored secret signatures for agent TRANSCRIPT
 /// text (BR-1). Markers already lowercased. Every entry is "definite" tier:
 /// one hit marks the session as secret-exposed.
@@ -1972,6 +1986,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A candidate file goes through the CloudModel's parse: the embedded
+    /// snapshot installs, and a file without one of its fields is refused
+    /// and leaves the params in force unchanged.
+    #[test]
+    #[serial]
+    fn test_install_params_snapshot_from_json_parses_like_the_model() {
+        let before = params();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("valid JSON");
+        value
+            .as_object_mut()
+            .expect("params object")
+            .remove("model_pricing");
+        let error = install_params_snapshot_from_json(&value.to_string())
+            .expect_err("a file without model_pricing is refused");
+        assert!(
+            format!("{error:#}").contains("missing field `model_pricing`"),
+            "{error:#}"
+        );
+        assert!(
+            Arc::ptr_eq(&before, &params()),
+            "a refused file installs nothing"
+        );
+
+        install_params_snapshot_from_json(&AGENT_VISIBILITY_PARAMS_DB)
+            .expect("the embedded snapshot installs");
+        let after = params();
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "an accepted file is installed"
+        );
+        assert_eq!(after.signature, before.signature);
+        assert_eq!(after.model_pricing, before.model_pricing);
     }
 
     /// The content keys are lowercased and never an action key; ssh is a
