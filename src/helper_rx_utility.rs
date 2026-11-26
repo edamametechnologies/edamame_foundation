@@ -1840,6 +1840,9 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
 
     // `delivery`: whether events still reach the watcher (its delivery
     // probe); the core reads a status without it as unmeasured delivery.
+    // `attribution`: what the monitor's writer attribution dropped (its
+    // deferred lookups, the ETW access record's bound); a status without it
+    // comes from an older helper.
     // The newest timestamp is a pass over the whole store, whose shards the
     // sensor threads write: on the blocking pool.
     run_blocking("get_file_monitor_status", move || {
@@ -1850,6 +1853,7 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "event_count": store.event_count() as u64,
                 "last_event_time": store.latest_timestamp().map(|ts| ts.to_rfc3339()),
                 "delivery": delivery,
+                "attribution": flodbadd::fim::attribution_counters(),
             }),
             None => serde_json::json!({
                 "is_monitoring": false,
@@ -1857,6 +1861,7 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "event_count": 0,
                 "last_event_time": null,
                 "delivery": null,
+                "attribution": null,
             }),
         };
         serde_json::to_string(&status)
