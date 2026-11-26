@@ -58,11 +58,17 @@ pub mod helper_watchdog;
 pub mod history;
 pub mod llm_client;
 pub mod logger;
+/// Whether a Windows path only SYSTEM and the Administrators can change
+/// (read from one handle that follows no link); refuses elsewhere.
+pub mod machine_scope;
 /// Managed (MDM) configuration: policy readers and the secrets file (2.0.2).
 pub mod managed_config;
 pub mod mcp_tool_integrity;
 /// Authenticity of the downloaded models (`model-signatures`, 2.0.3).
 pub mod model_authenticity;
+/// The last verified download of each model, kept across a restart, and
+/// the start that reads it.
+pub mod model_copies;
 /// Raise the soft open-files limit of a long-running process (2.0.8).
 pub mod open_files_limit;
 pub mod order;
@@ -97,6 +103,8 @@ pub mod sensor_coverage;
 pub mod store_writer_relay;
 pub mod sudoers_grading;
 pub mod supported_agents;
+/// The params switches held at a start until the published params are known.
+pub mod switch_hold;
 pub mod threat;
 pub mod threat_factory;
 pub mod threat_metrics_android;

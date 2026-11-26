@@ -96,7 +96,8 @@ pub struct ModelAuthenticityEntry {
     /// `exec` (threat models: their scripts are run) or `data`.
     pub scope: String,
     /// `embedded`, `custom` (set locally), `downloaded` (not authenticated:
-    /// the feature is off) or `downloaded_verified`.
+    /// the feature is off), `downloaded_verified`, or `stored_verified` (a
+    /// verified download kept from an earlier run, checked again at start).
     pub provenance: String,
     /// Why the last download was refused; empty when it was not.
     pub last_authenticity_error: String,

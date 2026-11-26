@@ -4703,7 +4703,7 @@ mod tests {
                 && gap.until_ms >= wget.arrival_from_ms));
     }
 
-    // -- round 4: what nothing recorded explains, re-reads, cuts, finality ---
+    // -- what nothing recorded explains, re-reads, cuts, finality -----------
 
     /// A reported truncation names its process in the rewrite gap; a
     /// rewrite nothing reported names none.
@@ -5391,7 +5391,7 @@ mod tests {
         assert!(bench.given_back.iter().any(|facts| facts.multiple_names));
     }
 
-    // -- round 5: the wire ------------------------------------------------------
+    // -- the wire ---------------------------------------------------------------
 
     /// The first user turn is stamped once, when its arrival is measured
     /// (read as appended to a file read since its creation); a turn read

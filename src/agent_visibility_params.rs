@@ -824,31 +824,94 @@ pub struct TranscriptStoreRootsJSON {
     pub windows: Vec<String>,
 }
 
+/// A desktop platform, as the params publish per-platform lists for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DesktopPlatform {
+    Macos,
+    Linux,
+    Windows,
+}
+
+impl DesktopPlatform {
+    pub const ALL: [DesktopPlatform; 3] = [Self::Macos, Self::Linux, Self::Windows];
+
+    /// The platform this build runs on; `None` off the desktop (iOS,
+    /// Android), where no agent harness runs and no list applies.
+    pub fn current() -> Option<Self> {
+        if cfg!(target_os = "macos") {
+            Some(Self::Macos)
+        } else if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else if cfg!(target_os = "windows") {
+            Some(Self::Windows)
+        } else {
+            None
+        }
+    }
+
+    /// The platform's key in the params (`macos`, `linux`, `windows`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+}
+
 impl TranscriptStoreRootsJSON {
+    /// The roots of `platform`, `common` first.
+    pub fn for_platform(&self, platform: DesktopPlatform) -> Vec<String> {
+        let listed = match platform {
+            DesktopPlatform::Macos => &self.macos,
+            DesktopPlatform::Linux => &self.linux,
+            DesktopPlatform::Windows => &self.windows,
+        };
+        let mut roots = self.common.clone();
+        for root in listed {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        roots
+    }
+
     /// The roots of the platform this build runs on, `common` first. Empty
     /// on a platform that runs no agent harness.
     pub fn for_this_platform(&self) -> Vec<String> {
-        #[cfg(target_os = "macos")]
-        let platform: &[String] = &self.macos;
-        #[cfg(target_os = "linux")]
-        let platform: &[String] = &self.linux;
-        #[cfg(target_os = "windows")]
-        let platform: &[String] = &self.windows;
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        {
-            let mut roots = self.common.clone();
-            for root in platform {
-                if !roots.contains(root) {
-                    roots.push(root.clone());
-                }
-            }
-            roots
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            Vec::new()
-        }
+        DesktopPlatform::current()
+            .map(|platform| self.for_platform(platform))
+            .unwrap_or_default()
     }
+}
+
+/// The agent types of `stores` whose transcript store has a root on
+/// `platform`: the only stores a file monitor there publishes, records the
+/// writers of and reads (`fim_support::store_specs_for_home`). The write
+/// provenance and the session binding by tool-call time run only for these,
+/// so a store published with roots for one platform alone confines both to
+/// that platform. Empty off the desktop (`None`).
+pub fn agents_with_a_store_on(
+    stores: &std::collections::BTreeMap<String, TranscriptStoreJSON>,
+    platform: Option<DesktopPlatform>,
+) -> std::collections::BTreeSet<String> {
+    let Some(platform) = platform else {
+        return std::collections::BTreeSet::new();
+    };
+    stores
+        .iter()
+        .filter(|(_, store)| !store.roots.for_platform(platform).is_empty())
+        .map(|(agent, _)| agent.clone())
+        .collect()
+}
+
+/// [`agents_with_a_store_on`] for the published stores on the platform this
+/// build runs on.
+pub fn agents_with_a_store_here() -> std::collections::BTreeSet<String> {
+    agents_with_a_store_on(
+        &PARAMS_SNAPSHOT.load().transcript_stores,
+        DesktopPlatform::current(),
+    )
 }
 
 /// One agent type's transcript store.
@@ -869,10 +932,16 @@ impl TranscriptStoreRootsJSON {
 ///   stem is the process id.
 /// - `writer_images`: tool names of the images that write the store, besides
 ///   the agent's own process names; lowercased.
-/// - `launcher_images`: images that start the store's harness and are not the
-///   agent, each a tool name or a `/`-separated path pattern (`*` stands for
-///   any characters), matched against the image path lowercased with `/`
-///   separators; lowercased.
+/// - `launcher_identities`: images that start the store's harness and are
+///   not the agent ([`LauncherImageJSON`]): each a tool name or a
+///   `/`-separated path pattern (`*` stands for the characters of one
+///   segment, a whole segment `**` for any number of segments), matched
+///   against the image path lowercased with `/` separators, and the code
+///   signer the process must be measured with: a launcher is never admitted
+///   by its image alone. The published store also carries
+///   `launcher_images`, the launchers as patterns alone: the shape 2.3.3
+///   clients parse (a file they cannot parse leaves them on their embedded
+///   snapshot). This client neither declares nor reads it.
 /// - `append_only`: the harness only ever appends to a transcript.
 /// - `call_logged_before_spawn`: the harness writes a shell call's line
 ///   before it starts the command.
@@ -892,10 +961,42 @@ pub struct TranscriptStoreJSON {
     pub pid_file_roots: Vec<String>,
     pub pid_file_suffixes: Vec<String>,
     pub writer_images: Vec<String>,
-    pub launcher_images: Vec<String>,
+    pub launcher_identities: Vec<LauncherImageJSON>,
     pub append_only: bool,
     pub call_logged_before_spawn: bool,
     pub finding_mode: TranscriptFindingMode,
+}
+
+/// An image that starts a store's harness and is not the agent: its image (a
+/// lowercase tool name or a `/`-separated pattern, see
+/// [`TranscriptStoreJSON`]) and the code signer (macOS) it must be measured
+/// with, the identifier exact or, with `signing_id_prefix`, a prefix ending
+/// at a `.`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LauncherImageJSON {
+    pub image: String,
+    pub team_id: String,
+    pub signing_id: String,
+    pub signing_id_prefix: bool,
+}
+
+impl LauncherImageJSON {
+    /// A launcher published with no signer at all: read by its image, for a
+    /// process whose signer no sensor measured (Linux, Windows, a macOS row
+    /// without a measurement), as every launcher was read before signers
+    /// were measured. A measured process never matches it.
+    pub fn is_image_only(&self) -> bool {
+        self.team_id.is_empty() && self.signing_id.is_empty() && !self.signing_id_prefix
+    }
+
+    /// The launcher's signer.
+    pub fn signer(&self) -> crate::vuln_detector_params::CodeSignerJSON {
+        crate::vuln_detector_params::CodeSignerJSON {
+            team_id: self.team_id.clone(),
+            signing_id: self.signing_id.clone(),
+            signing_id_prefix: self.signing_id_prefix,
+        }
+    }
 }
 
 /// How a write to an agent's transcript store by another process is
@@ -1404,7 +1505,26 @@ impl AgentVisibilityParams {
                             file_suffixes: lower(&store.file_suffixes),
                             pid_file_suffixes: lower(&store.pid_file_suffixes),
                             writer_images: lower(&store.writer_images),
-                            launcher_images: lower(&store.launcher_images),
+                            // A launcher with part of a signer is no
+                            // launcher; one with none at all is read by its
+                            // image for an unmeasured process only
+                            // (`LauncherImageJSON::is_image_only`).
+                            launcher_identities: store
+                                .launcher_identities
+                                .iter()
+                                .map(|launcher| LauncherImageJSON {
+                                    image: launcher.image.trim().to_ascii_lowercase(),
+                                    team_id: launcher.team_id.trim().to_string(),
+                                    signing_id: launcher.signing_id.trim().to_string(),
+                                    signing_id_prefix: launcher.signing_id_prefix,
+                                })
+                                .filter(|launcher| {
+                                    !launcher.image.is_empty()
+                                        && (launcher.is_image_only()
+                                            || (!launcher.team_id.is_empty()
+                                                && !launcher.signing_id.is_empty()))
+                                })
+                                .collect(),
                             ..store.clone()
                         },
                     )
@@ -1426,16 +1546,20 @@ fn build_fallback_params() -> AgentVisibilityParams {
     AgentVisibilityParams::new_from_json(&json)
 }
 
+/// The parser of the published params: the embedded snapshot's, every
+/// download's and a kept copy's.
+pub(crate) fn parse_params(data: &str) -> Result<AgentVisibilityParams> {
+    let json: AgentVisibilityParamsJSON = serde_json::from_str(data)
+        .with_context(|| "Failed to parse agent visibility params JSON")?;
+    Ok(AgentVisibilityParams::new_from_json(&json))
+}
+
 lazy_static! {
     pub static ref AGENT_VISIBILITY_PARAMS: CloudModel<AgentVisibilityParams> = {
         let model = CloudModel::initialize(
             AGENT_VISIBILITY_PARAMS_NAME.to_string(),
             &AGENT_VISIBILITY_PARAMS_DB,
-            |data| {
-                let json: AgentVisibilityParamsJSON = serde_json::from_str(data)
-                    .with_context(|| "Failed to parse agent visibility params JSON")?;
-                Ok(AgentVisibilityParams::new_from_json(&json))
-            },
+            parse_params,
         );
         match model {
             Ok(m) => m,
@@ -1455,25 +1579,36 @@ lazy_static! {
         ArcSwap::from_pointee(build_fallback_params());
 }
 
-async fn refresh_params_snapshot() {
+/// Put the model's params in force: the snapshot every accessor reads. A
+/// change of the published transcript stores wakes the file monitor's
+/// follower (`switch_hold`).
+pub(crate) async fn refresh_params_snapshot() {
     let db = AGENT_VISIBILITY_PARAMS.data.read().await;
     PARAMS_SNAPSHOT.store(Arc::new(db.clone()));
+    drop(db);
+    crate::switch_hold::store_inputs_changed();
 }
 
 pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
     info!("Starting agent visibility params update from backend");
 
-    let status = AGENT_VISIBILITY_PARAMS
-        .update(branch, force, |data| {
-            let json: AgentVisibilityParamsJSON = serde_json::from_str(data)?;
-            Ok(AgentVisibilityParams::new_from_json(&json))
-        })
-        .await?;
+    let result = AGENT_VISIBILITY_PARAMS
+        .update(branch, force, parse_params)
+        .await;
+    if let Ok(UpdateStatus::Updated) = result {
+        refresh_params_snapshot().await;
+    }
+    // The first refresh attempt ended, whatever its outcome (see
+    // `vuln_detector_params::update`).
+    crate::switch_hold::HOLD.note_known(
+        crate::switch_hold::SwitchModel::AgentVisibilityParams,
+        crate::switch_hold::Known::Refreshed,
+    );
+    let status = result?;
 
     match status {
         UpdateStatus::Updated => {
             info!("Agent visibility params were successfully updated.");
-            refresh_params_snapshot().await;
         }
         UpdateStatus::NotUpdated => info!("Agent visibility params are already up to date."),
         UpdateStatus::FormatError => {
@@ -1824,6 +1959,19 @@ pub fn resolve_model_price(model: &str) -> ResolvedModelPrice {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    /// A params refresh wakes the file monitor's store follower: the stores
+    /// and their roots may have changed (`switch_hold`). Serial with every
+    /// test that changes the store inputs: another change would wake the
+    /// receiver too.
+    #[tokio::test]
+    #[serial_test::serial(store_inputs)]
+    async fn a_params_refresh_wakes_the_store_followers() {
+        let mut inputs = crate::switch_hold::subscribe_store_inputs();
+        inputs.borrow_and_update();
+        refresh_params_snapshot().await;
+        assert!(inputs.has_changed().unwrap());
+    }
 
     fn model_price_entry(
         input: f64,
@@ -2246,14 +2394,19 @@ mod tests {
                 .transcript_stores
                 .get(agent)
                 .unwrap_or_else(|| panic!("no transcript store for {agent}"));
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            // A store has a root on one desktop platform at least; it may be
+            // published for one platform alone, which confines the write
+            // provenance and the binding by tool-call time to it.
             assert!(
-                !store.roots.for_this_platform().is_empty(),
-                "{agent} has no root on this platform"
+                DesktopPlatform::ALL
+                    .iter()
+                    .any(|platform| !store.roots.for_platform(*platform).is_empty()),
+                "{agent} has no root on any platform"
             );
-            for root in store
-                .roots
-                .for_this_platform()
+            for root in DesktopPlatform::ALL
+                .iter()
+                .flat_map(|platform| store.roots.for_platform(*platform))
+                .collect::<Vec<_>>()
                 .iter()
                 .chain(store.pid_file_roots.iter())
             {
@@ -2297,11 +2450,34 @@ mod tests {
         assert_eq!(params.transcript_stores["codex"].subagent_segment, "");
         // The desktop application that starts the command-line harness is
         // a launcher of its store, not the agent.
+        assert!(claude.launcher_identities.contains(&LauncherImageJSON {
+            image: "**/claude.app/contents/macos/claude".to_string(),
+            team_id: "Q6L2SF6YDW".to_string(),
+            signing_id: "com.anthropic.claudefordesktop".to_string(),
+            signing_id_prefix: false,
+        }));
+        // Every launcher carries its whole signer, or none (read by its
+        // image for an unmeasured process: the Windows desktop
+        // application's images, where no signer is measured).
+        for store in params.transcript_stores.values() {
+            for launcher in &store.launcher_identities {
+                assert!(
+                    launcher.is_image_only()
+                        || (!launcher.team_id.is_empty() && !launcher.signing_id.is_empty()),
+                    "{launcher:?}"
+                );
+            }
+        }
         assert!(claude
-            .launcher_images
-            .contains(&"*/claude.app/contents/macos/claude".to_string()));
+            .launcher_identities
+            .iter()
+            .any(|launcher| launcher.is_image_only()
+                && launcher.image == "**/anthropicclaude/app-*/**/claude.exe"));
+        assert!(params.transcript_stores["openclaw"]
+            .launcher_identities
+            .is_empty());
         assert!(params.transcript_stores["cursor"]
-            .launcher_images
+            .launcher_identities
             .is_empty());
         assert_eq!(
             params.transcript_stores["cursor"].file_suffixes,
@@ -2311,6 +2487,145 @@ mod tests {
             params.transcript_stores["cursor"].path_segment,
             "agent-transcripts"
         );
+    }
+
+    /// The stores that have a root on a platform are the ones the write
+    /// provenance and the binding by tool-call time run for there. As
+    /// embedded, every store has one on the three desktop platforms; with
+    /// every root published under `macos` alone, only macOS has a store, and
+    /// Linux and Windows none. Off the
+    /// desktop no store applies.
+    #[test]
+    fn a_store_published_for_one_platform_alone_exists_there_only() {
+        let params = build_fallback_params();
+        let all: std::collections::BTreeSet<String> =
+            params.transcript_stores.keys().cloned().collect();
+        for platform in DesktopPlatform::ALL {
+            assert_eq!(
+                agents_with_a_store_on(&params.transcript_stores, Some(platform)),
+                all,
+                "{platform:?}"
+            );
+        }
+        assert!(agents_with_a_store_on(&params.transcript_stores, None).is_empty());
+        let mut macos_only = params.transcript_stores.clone();
+        for store in macos_only.values_mut() {
+            let roots = store.roots.for_platform(DesktopPlatform::Macos);
+            store.roots = TranscriptStoreRootsJSON {
+                common: Vec::new(),
+                macos: roots,
+                linux: Vec::new(),
+                windows: Vec::new(),
+            };
+        }
+        assert_eq!(
+            agents_with_a_store_on(&macos_only, Some(DesktopPlatform::Macos)),
+            all
+        );
+        for platform in [DesktopPlatform::Linux, DesktopPlatform::Windows] {
+            assert!(agents_with_a_store_on(&macos_only, Some(platform)).is_empty());
+        }
+        // One store moved: the others stay everywhere.
+        let mut one = params.transcript_stores.clone();
+        one.get_mut("codex").unwrap().roots = TranscriptStoreRootsJSON {
+            common: Vec::new(),
+            macos: vec![".codex/sessions".to_string()],
+            linux: Vec::new(),
+            windows: Vec::new(),
+        };
+        assert!(agents_with_a_store_on(&one, Some(DesktopPlatform::Macos)).contains("codex"));
+        let linux = agents_with_a_store_on(&one, Some(DesktopPlatform::Linux));
+        assert!(!linux.contains("codex") && linux.contains("claude_code"));
+        // The platform this build runs on.
+        assert_eq!(
+            agents_with_a_store_here(),
+            agents_with_a_store_on(&params.transcript_stores, DesktopPlatform::current())
+        );
+    }
+
+    /// A launcher with its whole signer loads as published; one with no
+    /// signer at all loads as image-only; one with part of a signer is no
+    /// launcher.
+    #[test]
+    fn test_launchers_load_whole_signed_or_image_only() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded snapshot");
+        value["transcript_stores"]["codex"]["launcher_identities"] = serde_json::json!([
+            {"image": "**/vendor/app-*/runner.exe", "team_id": "", "signing_id": "", "signing_id_prefix": false},
+            {"image": "**/half/signed", "team_id": "2DC432GLL2", "signing_id": "", "signing_id_prefix": false},
+            {"image": "**/prefix/only", "team_id": "", "signing_id": "", "signing_id_prefix": true},
+            {"image": "**/Codex.app/Contents/MacOS/Codex", "team_id": "2DC432GLL2", "signing_id": "com.openai.codex", "signing_id_prefix": false}
+        ]);
+        let parsed: AgentVisibilityParamsJSON = serde_json::from_value(value).expect("parses");
+        let launchers = AgentVisibilityParams::new_from_json(&parsed).transcript_stores["codex"]
+            .launcher_identities
+            .clone();
+        assert_eq!(launchers.len(), 2, "{launchers:?}");
+        assert!(launchers[0].is_image_only());
+        assert_eq!(launchers[0].image, "**/vendor/app-*/runner.exe");
+        assert!(!launchers[1].is_image_only());
+        assert_eq!(launchers[1].image, "**/codex.app/contents/macos/codex");
+    }
+
+    /// 2.3.3 clients parse each store's `launcher_images` as a list of
+    /// patterns: the file keeps it in that shape, at its published values
+    /// (a reshaped key leaves every 2.3.3 client on its embedded snapshot).
+    /// This client reads `launcher_identities` alone: a store without the
+    /// legacy key parses and reads the same launchers.
+    #[test]
+    fn test_the_released_launcher_shape_stays_published_and_unread() {
+        let value: serde_json::Value =
+            serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded snapshot");
+        assert_eq!(
+            value["transcript_stores"]["claude_code"]["launcher_images"],
+            serde_json::json!([
+                "*/claude.app/contents/macos/claude",
+                "*/anthropicclaude/app-*/claude.exe",
+                "*/windowsapps/claude*/claude.exe"
+            ])
+        );
+        assert_eq!(
+            value["transcript_stores"]["codex"]["launcher_images"],
+            serde_json::json!(["*/codex.app/contents/macos/codex"])
+        );
+        assert_eq!(
+            value["transcript_stores"]["openclaw"]["launcher_images"],
+            serde_json::json!(["openclaw"])
+        );
+        for (agent, store) in value["transcript_stores"].as_object().expect("stores") {
+            assert!(
+                store["launcher_images"]
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .all(serde_json::Value::is_string),
+                "{agent}"
+            );
+        }
+        let as_published = AgentVisibilityParams::new_from_json(
+            &serde_json::from_value::<AgentVisibilityParamsJSON>(value.clone()).expect("parses"),
+        );
+        let mut without_legacy = value;
+        for store in without_legacy["transcript_stores"]
+            .as_object_mut()
+            .expect("stores")
+            .values_mut()
+        {
+            store
+                .as_object_mut()
+                .expect("store object")
+                .remove("launcher_images");
+        }
+        let read = AgentVisibilityParams::new_from_json(
+            &serde_json::from_value::<AgentVisibilityParamsJSON>(without_legacy)
+                .expect("parses without the legacy launchers"),
+        );
+        for (agent, store) in &as_published.transcript_stores {
+            assert_eq!(
+                read.transcript_stores[agent].launcher_identities, store.launcher_identities,
+                "{agent}"
+            );
+        }
     }
 
     /// A published file without one of the store's keys, or without the
@@ -2329,7 +2644,7 @@ mod tests {
             "pid_file_roots",
             "pid_file_suffixes",
             "writer_images",
-            "launcher_images",
+            "launcher_identities",
             "append_only",
             "call_logged_before_spawn",
             "finding_mode",

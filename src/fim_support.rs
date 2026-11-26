@@ -1,6 +1,10 @@
-use flodbadd::fim::{self, FimConfig, FimMode, FimWatchRoots};
+use crate::agent_visibility_params::{DesktopPlatform, TranscriptStoreJSON};
+use flodbadd::fim::{self, FimConfig, FimMode, FimWatchRoots, FimWatcher, StoreReplacement};
 use flodbadd::store_writers::StoreSpec;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use undeadlock::{CustomMutex, CustomRwLock};
 
 pub fn current_fim_config() -> FimConfig {
     FimConfig {
@@ -10,13 +14,27 @@ pub fn current_fim_config() -> FimConfig {
     }
 }
 
+/// The config a file monitor starts with ([`current_fim_config`]), after
+/// handing the sensors of this process the params they read
+/// (`vuln_detector_params::sync_capture_params`). Starting the file monitor
+/// starts the process sensor where it is not running yet (Endpoint Security
+/// on macOS), with or without the capture, and that sensor reads the runtime
+/// switch names in each exec and in its first reading of the running
+/// processes: given after it started, they would reach only the processes
+/// started later. Both FIM startup paths (standalone core, helper daemon)
+/// start through it.
+pub fn file_monitor_start_config() -> FimConfig {
+    crate::vuln_detector_params::sync_capture_params();
+    current_fim_config()
+}
+
 /// Where the file monitor's delivery probe writes (`flodbadd::fim_delivery`):
 /// the process's own application data, never a temp or watched home tree,
 /// so another file monitor on the host drops the probe's events. A root
 /// process uses root's home from the user database, not an inherited
 /// `$HOME` (as `secret_store::secrets_location`): `sudo` keeps the calling
 /// user's home on macOS. Both FIM startup paths (standalone core, helper
-/// daemon) take it through [`current_fim_config`].
+/// daemon) take it through [`file_monitor_start_config`].
 pub fn delivery_probe_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -109,9 +127,11 @@ pub const NO_HOME: &str = "no_home";
 /// The home is the caller's to give: none is resolved here. A caller that
 /// has none gives why (a word the status shows) and gets roots that say the
 /// stores were not resolved ([`FimWatchRoots::with_unresolved_stores`]),
-/// which the file monitor publishes as such. While
-/// `transcript_write_trust_enabled` is published false there is no store to
-/// resolve, with or without a home.
+/// which the file monitor publishes as such. While the trust is switched
+/// off on this platform (`transcript_write_trust_enabled`: this platform
+/// among the published `transcript_write_trust_platforms`), or no published
+/// store has a root here, there is no store to resolve, with or without a
+/// home.
 ///
 /// A caller whose roots need no home (explicit paths, the CI roots) passes
 /// the home it resolved for the stores here.
@@ -132,7 +152,25 @@ pub fn attach_stores_with(
     stores_home: Result<&Path, &str>,
     switched_on: bool,
 ) -> FimWatchRoots {
-    if !switched_on {
+    attach_stores_for(
+        roots,
+        stores_home,
+        switched_on,
+        !crate::agent_visibility_params::agents_with_a_store_here().is_empty(),
+    )
+}
+
+/// [`attach_stores_with`], given whether any published store has a root on
+/// this platform (`agents_with_a_store_here`). Where none has, there is no
+/// store to resolve: no store is attached, and a missing home is not
+/// reported as stores left unresolved.
+fn attach_stores_for(
+    roots: FimWatchRoots,
+    stores_home: Result<&Path, &str>,
+    switched_on: bool,
+    a_store_here: bool,
+) -> FimWatchRoots {
+    if !switched_on || !a_store_here {
         return roots.with_stores(Vec::new());
     }
     match stores_home {
@@ -149,6 +187,20 @@ pub fn attach_stores_with(
 /// directory the home's owner owns (on Windows, never): the reader reads
 /// what the stores hold.
 pub fn store_specs_for_home(home: &Path) -> Vec<StoreSpec> {
+    store_specs_for_home_on(
+        home,
+        &crate::agent_visibility_params::transcript_stores(),
+        DesktopPlatform::current(),
+    )
+}
+
+/// [`store_specs_for_home`] for `stores` as published on `platform` (`None`
+/// off the desktop: no store).
+pub fn store_specs_for_home_on(
+    home: &Path,
+    stores: &BTreeMap<String, TranscriptStoreJSON>,
+    platform: Option<DesktopPlatform>,
+) -> Vec<StoreSpec> {
     let home_owner = path_owner(home);
     let mut refused = 0usize;
     let mut adopt = |root: PathBuf| -> Option<PathBuf> {
@@ -159,7 +211,7 @@ pub fn store_specs_for_home(home: &Path) -> Vec<StoreSpec> {
             None
         }
     };
-    let specs = store_specs_under(home, &mut adopt);
+    let specs = store_specs_under(home, stores, platform, &mut adopt);
     if refused > 0 {
         tracing::warn!(
             "agent stores: {} root(s) refused (reached through a link that leads out of the home owner's directories)",
@@ -211,6 +263,8 @@ fn root_is_adoptable(home: &Path, root: &Path, home_owner: Option<u32>) -> bool 
 
 fn store_specs_under(
     home: &Path,
+    stores: &BTreeMap<String, TranscriptStoreJSON>,
+    platform: Option<DesktopPlatform>,
     adopt: &mut dyn FnMut(PathBuf) -> Option<PathBuf>,
 ) -> Vec<StoreSpec> {
     // Component by component, so the separators are the platform's.
@@ -222,12 +276,13 @@ fn store_specs_under(
     };
     let creation_reorder_ms =
         crate::agent_visibility_params::transcript_capture().creation_reorder_ms;
-    crate::agent_visibility_params::transcript_stores()
-        .into_iter()
+    stores
+        .iter()
+        .map(|(agent, store)| (agent.clone(), store.clone()))
         .filter_map(|(agent, store)| {
-            let roots: Vec<PathBuf> = store
-                .roots
-                .for_this_platform()
+            let roots: Vec<PathBuf> = platform
+                .map(|platform| store.roots.for_platform(platform))
+                .unwrap_or_default()
                 .iter()
                 .map(under_home)
                 .filter_map(&mut *adopt)
@@ -258,7 +313,8 @@ fn store_specs_under(
 /// [`resolve_fim_watch_roots`].
 /// The transcript reader (`agent_transcripts::capture`) beside the file
 /// monitor: started when a monitor that published the transcript stores
-/// starts, while `transcript_write_trust_enabled` is published true, and
+/// starts, while the trust is switched on here (`transcript_write_trust_enabled`:
+/// this platform among the published `transcript_write_trust_platforms`), and
 /// started again at each start of the monitor (the stores are published
 /// again, another record instance). Reads only the files of the account
 /// that owns `stores_home`. The helper and the standalone core both call it.
@@ -305,6 +361,136 @@ fn home_owner_uid(_home: &Path) -> Option<u32> {
     None
 }
 
+/// The stores a file monitor started now would publish for `stores_home`
+/// ([`attach_stores`]): the published stores with a root on this platform,
+/// while `transcript_write_trust_enabled` reads on (it reads off while the
+/// params switches are held at a start); or none, not resolved, with why.
+pub fn stores_now(stores_home: Result<&Path, &str>) -> (Vec<StoreSpec>, Option<String>) {
+    let attached = attach_stores(FimWatchRoots::default(), stores_home);
+    (attached.stores, attached.stores_unresolved)
+}
+
+/// A file monitor's slot: the helper's and the standalone core's.
+pub type WatcherSlot = Arc<CustomRwLock<Option<FimWatcher>>>;
+
+/// Keeps a running file monitor's transcript stores what they are now
+/// ([`follow_stores`]). Dropped, it stops.
+pub struct StoreFollower {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StoreFollower {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+static FOLLOWER: once_cell::sync::Lazy<CustomMutex<Option<StoreFollower>>> =
+    once_cell::sync::Lazy::new(|| CustomMutex::new(None));
+
+/// Follow the stores of the file monitor in `slot` started as
+/// `roots_generation` for `stores_home`: at once, then each time what they
+/// depend on may have changed (a params refresh, the release of the switches
+/// held at a start; `switch_hold::store_inputs_changed`), the stores are
+/// brought to [`stores_now`] on the running monitor
+/// (`FimWatcher::replace_stores`): attached when the switch reads on and the
+/// stores have a root here, detached when it reads off, changed with the
+/// published stores and their roots. The other roots are untouched. The
+/// transcript reader follows them ([`start_transcript_capture`]). One per
+/// process: it replaces the follower of an earlier start. The helper's file
+/// monitor and the standalone core's both call it.
+pub async fn follow_stores(
+    slot: WatcherSlot,
+    roots_generation: u64,
+    stores_home: Result<PathBuf, String>,
+) {
+    let follower = follow_stores_with(
+        slot,
+        roots_generation,
+        stores_home,
+        crate::switch_hold::subscribe_store_inputs(),
+        stores_now,
+    );
+    *FOLLOWER.lock().await = Some(follower);
+}
+
+/// Stop following the stores (the file monitor stops).
+pub async fn stop_following_stores() {
+    FOLLOWER.lock().await.take();
+}
+
+/// [`follow_stores`] with the changes it waits for (`inputs`) and what the
+/// stores should be (`desired`) given: the follower itself, returned rather
+/// than kept as the process's.
+pub fn follow_stores_with<D>(
+    slot: WatcherSlot,
+    roots_generation: u64,
+    stores_home: Result<PathBuf, String>,
+    mut inputs: tokio::sync::watch::Receiver<u64>,
+    desired: D,
+) -> StoreFollower
+where
+    D: Fn(Result<&Path, &str>) -> (Vec<StoreSpec>, Option<String>) + Send + Sync + 'static,
+{
+    let task = tokio::spawn(async move {
+        loop {
+            let home = match &stores_home {
+                Ok(home) => Ok(home.as_path()),
+                Err(reason) => Err(reason.as_str()),
+            };
+            // The stores' roots resolved under the home (a read of each
+            // root's metadata, links followed), then the replacement on the
+            // running monitor (the store roots registered with the OS, the
+            // Linux marks): in place, off the worker's queue
+            // ([`run_in_place`]). This task runs on the async workers of
+            // the helper and of the standalone core.
+            let (stores, unresolved) = run_in_place(|| desired(home));
+            let replaced = {
+                let mut guard = slot.write().await;
+                match guard.as_mut() {
+                    Some(watcher) if watcher.roots_generation() == roots_generation => {
+                        run_in_place(|| watcher.replace_stores(stores, unresolved))
+                    }
+                    // Stopped, or replaced by a later start (which follows
+                    // its own stores).
+                    _ => return,
+                }
+            };
+            if let StoreReplacement::Replaced { before, after } = replaced {
+                tracing::info!(
+                    "File monitor: transcript stores {} -> {} on the running monitor",
+                    before,
+                    after
+                );
+                start_transcript_capture(home.ok());
+            }
+            if inputs.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    StoreFollower { task }
+}
+
+/// Run `section`, which may borrow the caller's state, without holding the
+/// queue of the runtime worker it runs on: through `block_in_place` on a
+/// multi-thread runtime (the worker's queue, the task it woke last
+/// included, goes to another thread first; the section stays on this
+/// thread, so a guard the caller holds is held as long as before, and an
+/// abort of the caller's task cannot cut the section short), inline on a
+/// current-thread runtime or outside a runtime. A blocking section run
+/// inline on an async worker holds every task queued behind it, the
+/// orders' among them in the helper.
+fn run_in_place<T>(section: impl FnOnce() -> T) -> T {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(section)
+    } else {
+        section()
+    }
+}
+
 pub fn default_watch_roots_for_home(home: &Path) -> FimWatchRoots {
     fim::default_watch_roots_for_home(home)
 }
@@ -348,7 +534,7 @@ mod tests {
         resolve_fim_watch_roots_with(paths, user_home, mode, true)
     }
 
-    /// Switched off (as published for 2.3.3), no store is attached to any
+    /// Switched off (as published), no store is attached to any
     /// roots, with or without a home, and the transcript reader does not
     /// start: the file monitor publishes no store, so nothing of the write
     /// provenance runs in the sensors.
@@ -494,6 +680,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Where no published store has a root on the
+    /// platform, nothing is left to resolve, so a monitor started without a
+    /// home publishes no store rather than stores left unresolved. Where one
+    /// has, a missing home is still reported as such.
+    #[test]
+    fn no_store_here_is_not_reported_as_unresolved() {
+        let none_here = attach_stores_for(
+            FimWatchRoots::operator(Vec::new()),
+            Err(NO_HOME),
+            true,
+            false,
+        );
+        assert!(none_here.stores.is_empty());
+        assert!(none_here.stores_unresolved.is_none());
+        let unresolved = attach_stores_for(
+            FimWatchRoots::operator(Vec::new()),
+            Err(NO_HOME),
+            true,
+            true,
+        );
+        assert!(unresolved.stores.is_empty());
+        assert_eq!(unresolved.stores_unresolved.as_deref(), Some(NO_HOME));
+        let off = attach_stores_for(
+            FimWatchRoots::operator(Vec::new()),
+            Err(NO_HOME),
+            false,
+            true,
+        );
+        assert!(off.stores_unresolved.is_none());
+    }
+
     /// The stores are attached to the default roots and to explicit paths
     /// alike, under the home the caller gave: every published agent type
     /// with its roots joined onto it, and the pid-file roots of the agents
@@ -503,6 +720,15 @@ mod tests {
         let home = temp_home("stores");
         let specs = store_specs_for_home(&home);
         let agents: Vec<&str> = specs.iter().map(|spec| spec.agent.as_str()).collect();
+        // Every store published with a root on this platform, and only those
+        // (`agents_with_a_store_here`: a store published for another
+        // platform alone is attached there only).
+        let here = crate::agent_visibility_params::agents_with_a_store_here();
+        assert_eq!(agents, here.iter().map(String::as_str).collect::<Vec<_>>());
+        if !here.contains("claude_code") {
+            let _ = std::fs::remove_dir_all(&home);
+            return;
+        }
         assert_eq!(
             agents,
             vec![
@@ -608,6 +834,297 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A watch root out of the temp directories (a temp path's events take
+    /// the live writer lookup), under the crate's target directory.
+    fn plain_root(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("fim-support-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !condition() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "not within 15s: {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn event_arrives(slot: &WatcherSlot, name: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let seen = slot.read().await.as_ref().is_some_and(|watcher| {
+                watcher
+                    .store()
+                    .get_all_events()
+                    .iter()
+                    .any(|event| event.path.ends_with(name))
+            });
+            if seen {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no event for {name} within 15s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The follower resolves the stores and replaces them off its worker's
+    /// queue: on a runtime with one async worker, a resolution that blocks
+    /// for 600 ms (standing in for the roots' metadata reads and their
+    /// registration with the OS) does not hold a timer task ticking every
+    /// 20 ms beside it. The control, the same block inline, holds it.
+    #[test]
+    fn the_store_follower_blocks_no_async_worker() {
+        const WORK: std::time::Duration = std::time::Duration::from_millis(600);
+        let longest_gap = |in_place: bool| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let ticks = Arc::new(CustomMutex::new(Vec::<std::time::Instant>::new()));
+                let recorder = ticks.clone();
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        recorder.lock().await.push(std::time::Instant::now());
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let slot: WatcherSlot = Arc::new(CustomRwLock::new(None));
+                let (_inputs, rx) = tokio::sync::watch::channel(0u64);
+                let follower = if in_place {
+                    follow_stores_with(slot, 1, Err(NO_HOME.to_string()), rx, |_| {
+                        std::thread::sleep(WORK);
+                        (Vec::new(), None)
+                    })
+                } else {
+                    StoreFollower {
+                        task: tokio::spawn(async {
+                            std::thread::sleep(WORK);
+                        }),
+                    }
+                };
+                tokio::time::sleep(WORK + std::time::Duration::from_millis(300)).await;
+                drop(follower);
+                ticker.abort();
+                let ticks = ticks.lock().await.clone();
+                ticks
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .max()
+                    .expect("ticks")
+            })
+        };
+        let held = longest_gap(false);
+        assert!(
+            held >= std::time::Duration::from_millis(500),
+            "the measure did not see a held worker: {held:?}"
+        );
+        let gap = longest_gap(true);
+        assert!(
+            gap < std::time::Duration::from_millis(300),
+            "the follower held the async worker: the timer waited {gap:?}"
+        );
+    }
+
+    /// The shared function both file monitors run (the helper's and the
+    /// standalone core's): the switch turned on, then off, while the
+    /// monitor runs. The stores are attached, then detached, on the running
+    /// monitor, and its watch root keeps delivering into the same event
+    /// store throughout.
+    #[tokio::test]
+    #[serial_test::serial(store_writers)]
+    async fn the_switch_turned_on_then_off_attaches_then_detaches_the_stores_on_the_running_monitor(
+    ) {
+        let home = temp_home("follow-switch");
+        std::fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+        let watched = plain_root("follow-switch");
+        let watcher = FimWatcher::start_with_roots(
+            FimWatchRoots::operator(vec![watched.clone()]),
+            FimConfig::default(),
+        )
+        .expect("start watcher");
+        let generation = watcher.roots_generation();
+        let slot: WatcherSlot = Arc::new(CustomRwLock::new(Some(watcher)));
+        let switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (inputs, rx) = tokio::sync::watch::channel(0u64);
+        let reads = switch.clone();
+        let follower = follow_stores_with(
+            slot.clone(),
+            generation,
+            Ok(home.clone()),
+            rx,
+            move |home| {
+                let attached = attach_stores_with(
+                    FimWatchRoots::default(),
+                    home,
+                    reads.load(std::sync::atomic::Ordering::SeqCst),
+                );
+                (attached.stores, attached.stores_unresolved)
+            },
+        );
+        let transcript = home
+            .join(".claude")
+            .join("projects")
+            .join("p")
+            .join("s.jsonl")
+            .to_string_lossy()
+            .to_string();
+        let here = !store_specs_for_home(&home).is_empty();
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!flodbadd::store_writers::is_configured());
+
+        // On: attached.
+        switch.store(true, std::sync::atomic::Ordering::SeqCst);
+        inputs.send_modify(|g| *g += 1);
+        if here {
+            eventually(
+                "the stores attached",
+                flodbadd::store_writers::is_configured,
+            )
+            .await;
+            assert!(flodbadd::store_writers::classify(&transcript).is_some());
+            assert_eq!(
+                slot.read().await.as_ref().unwrap().stores(),
+                store_specs_for_home(&home).as_slice()
+            );
+        }
+        assert_eq!(
+            slot.read().await.as_ref().unwrap().watch_paths(),
+            &[watched.clone()]
+        );
+        std::fs::write(watched.join("while-on.txt"), "on").unwrap();
+        event_arrives(&slot, "while-on.txt").await;
+
+        // Off: detached, nothing published.
+        switch.store(false, std::sync::atomic::Ordering::SeqCst);
+        inputs.send_modify(|g| *g += 1);
+        eventually("the stores detached", || {
+            !flodbadd::store_writers::is_configured()
+        })
+        .await;
+        assert_eq!(flodbadd::store_writers::classify(&transcript), None);
+        assert!(slot.read().await.as_ref().unwrap().stores().is_empty());
+        std::fs::write(watched.join("while-off.txt"), "off").unwrap();
+        event_arrives(&slot, "while-off.txt").await;
+        event_arrives(&slot, "while-on.txt").await;
+
+        drop(follower);
+        if let Some(watcher) = slot.write().await.take() {
+            watcher.stop();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&watched);
+    }
+
+    /// A refresh that publishes the stores with roots on another platform
+    /// only: the running monitor, switched on, detaches them here, and
+    /// attaches none for a platform with no root.
+    #[tokio::test]
+    #[serial_test::serial(store_writers)]
+    async fn after_a_refresh_no_store_is_attached_on_a_platform_with_no_root() {
+        let Some(here) = DesktopPlatform::current() else {
+            return;
+        };
+        let elsewhere = DesktopPlatform::ALL
+            .into_iter()
+            .find(|platform| *platform != here)
+            .unwrap();
+        let published = crate::agent_visibility_params::transcript_stores();
+        let rooted_elsewhere: BTreeMap<String, TranscriptStoreJSON> = published
+            .iter()
+            .map(|(agent, store)| {
+                let mut store = store.clone();
+                let roots = store.roots.for_platform(here);
+                store.roots = crate::agent_visibility_params::TranscriptStoreRootsJSON {
+                    common: Vec::new(),
+                    macos: Vec::new(),
+                    linux: Vec::new(),
+                    windows: Vec::new(),
+                };
+                match elsewhere {
+                    DesktopPlatform::Macos => store.roots.macos = roots,
+                    DesktopPlatform::Linux => store.roots.linux = roots,
+                    DesktopPlatform::Windows => store.roots.windows = roots,
+                }
+                (agent.clone(), store)
+            })
+            .collect();
+        assert!(crate::agent_visibility_params::agents_with_a_store_on(
+            &rooted_elsewhere,
+            Some(here)
+        )
+        .is_empty());
+
+        let home = temp_home("follow-platform");
+        let watched = plain_root("follow-platform");
+        let watcher = FimWatcher::start_with_roots(
+            FimWatchRoots::operator(vec![watched.clone()]),
+            FimConfig::default(),
+        )
+        .expect("start watcher");
+        let generation = watcher.roots_generation();
+        let slot: WatcherSlot = Arc::new(CustomRwLock::new(Some(watcher)));
+        let refreshed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (inputs, rx) = tokio::sync::watch::channel(0u64);
+        let reads = refreshed.clone();
+        let follower = follow_stores_with(
+            slot.clone(),
+            generation,
+            Ok(home.clone()),
+            rx,
+            move |home| {
+                let stores = if reads.load(std::sync::atomic::Ordering::SeqCst) {
+                    &rooted_elsewhere
+                } else {
+                    &published
+                };
+                let specs = match home {
+                    Ok(home) => store_specs_for_home_on(home, stores, Some(here)),
+                    Err(_) => Vec::new(),
+                };
+                (specs, None)
+            },
+        );
+        let attached_before = !store_specs_for_home(&home).is_empty();
+        if attached_before {
+            eventually(
+                "the published stores attached",
+                flodbadd::store_writers::is_configured,
+            )
+            .await;
+        }
+
+        refreshed.store(true, std::sync::atomic::Ordering::SeqCst);
+        inputs.send_modify(|g| *g += 1);
+        eventually("no store attached here", || {
+            !flodbadd::store_writers::is_configured()
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(slot.read().await.as_ref().unwrap().stores().is_empty());
+        assert!(!flodbadd::store_writers::is_configured());
+
+        drop(follower);
+        if let Some(watcher) = slot.write().await.take() {
+            watcher.stop();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&watched);
+    }
+
     #[test]
     fn test_resolve_fim_watch_paths_explicit_paths_win() {
         let home = temp_home("explicit");
@@ -673,6 +1190,92 @@ mod tests {
             crate::vuln_detector_params::fim_hash_size_threshold()
         );
         assert!(cfg.recursive, "default FIM config is recursive");
+    }
+
+    /// The file monitor started while the capture is off: the process
+    /// sensor it starts reads the agents' published runtime switches (and
+    /// the start tolerance), handed over by the start itself. Handed over at
+    /// a capture start only, every process the sensor recorded under the
+    /// file monitor alone would read "environment not read". The params in
+    /// force publish a tolerance the sensor does not hold until it is handed
+    /// over, so the hand-over of each value is seen; the embedded snapshot
+    /// is put back after. Serial: it changes process-wide values.
+    #[test]
+    #[serial_test::serial]
+    fn a_file_monitor_start_hands_the_process_sensor_its_params() {
+        use crate::cve_detection_params_db::CVE_DETECTION_PARAMS_DB;
+        struct PutBack;
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                crate::vuln_detector_params::install_params_snapshot_from_json(
+                    &CVE_DETECTION_PARAMS_DB,
+                )
+                .expect("the embedded snapshot");
+                crate::vuln_detector_params::sync_capture_params();
+            }
+        }
+        let _put_back = PutBack;
+        let mut value: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("the embedded snapshot");
+        let embedded = value["process_start_event_tolerance_ms"]
+            .as_u64()
+            .expect("a tolerance");
+        let tolerance = embedded + 1_500;
+        value["process_start_event_tolerance_ms"] = serde_json::json!(tolerance);
+        crate::vuln_detector_params::install_params_snapshot_from_json(&value.to_string())
+            .expect("the edited snapshot");
+        assert_eq!(
+            crate::vuln_detector_params::params().process_start_event_tolerance_ms,
+            tolerance
+        );
+        flodbadd::process_events::set_runtime_switch_names(&[]);
+        flodbadd::process_events::set_start_event_tolerance_ms(embedded);
+        assert!(flodbadd::process_events::runtime_switch_names().is_empty());
+
+        let cfg = file_monitor_start_config();
+        assert_eq!(
+            cfg.hash_size_threshold,
+            crate::vuln_detector_params::fim_hash_size_threshold()
+        );
+        assert_eq!(cfg.delivery_probe_dir, delivery_probe_dir());
+        let mut published = crate::vuln_detector_params::runtime_switch_names();
+        published.sort();
+        published.dedup();
+        assert!(!published.is_empty(), "no runtime switch is published");
+        assert_eq!(*flodbadd::process_events::runtime_switch_names(), published);
+        assert_eq!(
+            flodbadd::process_events::start_event_tolerance_ms(),
+            tolerance
+        );
+    }
+
+    /// Both file-monitor starts go through [`file_monitor_start_config`]:
+    /// the helper's order here, and the standalone core's start, which the
+    /// core pins with a test of its own.
+    #[test]
+    fn the_helpers_file_monitor_order_starts_through_the_start_config() {
+        let source = include_str!("helper_rx_utility.rs");
+        let start = source
+            .find("pub async fn utility_start_file_monitor(")
+            .expect("utility_start_file_monitor");
+        let body = &source[start..];
+        let body = &body[..body
+            .find("pub async fn utility_stop_file_monitor(")
+            .expect("utility_stop_file_monitor")];
+        // The order hands `file_monitor_start_config` to the start as its
+        // config maker, and the start calls it in the watcher's start
+        // arguments, so the params are handed over before the watcher runs.
+        let config = body
+            .find("crate::fim_support::file_monitor_start_config,")
+            .expect("the order takes its config from file_monitor_start_config");
+        let watcher = body
+            .find("FimWatcher::start_with_roots(watch_roots, make_config())")
+            .expect("the order starts a watcher with that config");
+        assert!(
+            config < watcher,
+            "the params are handed over after the start"
+        );
+        assert!(!body.contains("current_fim_config()"));
     }
 
     /// A store root reached through a symbolic link is adopted only when the

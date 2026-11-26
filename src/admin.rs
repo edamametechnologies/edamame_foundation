@@ -34,42 +34,48 @@ mod platform_impl {
 #[cfg(target_os = "windows")]
 mod platform_impl {
     use std::mem;
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     pub fn is_admin() -> bool {
+        elevation().unwrap_or(false)
+    }
+
+    /// Whether this process's token is elevated (an administrator's elevated
+    /// process, SYSTEM); `None` when the token cannot be read, which a
+    /// caller deciding where privileged state may live must not read as
+    /// "not elevated".
+    pub fn elevation() -> Option<bool> {
         let mut token_handle: HANDLE = HANDLE::default();
-        let process_handle = unsafe { GetCurrentProcess() };
-
+        // SAFETY: the pseudo handle of this process, a query of its own
+        // token, closed below.
         unsafe {
-            if OpenProcessToken(process_handle, TOKEN_QUERY, &mut token_handle).is_ok() {
-                let mut elevation: TOKEN_ELEVATION = mem::zeroed();
-                let mut return_length = 0;
-
-                if GetTokenInformation(
-                    token_handle,
-                    TokenElevation,
-                    Some(&mut elevation as *mut _ as *mut _),
-                    mem::size_of::<TOKEN_ELEVATION>() as u32,
-                    &mut return_length,
-                )
-                .is_ok()
-                {
-                    if elevation.TokenIsElevated != 0 {
-                        return true;
-                    }
-                }
-            }
+            let process_handle = GetCurrentProcess();
+            OpenProcessToken(process_handle, TOKEN_QUERY, &mut token_handle).ok()?;
+            let mut elevation: TOKEN_ELEVATION = mem::zeroed();
+            let mut return_length = 0;
+            let read = GetTokenInformation(
+                token_handle,
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut _),
+                mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut return_length,
+            );
+            let _ = CloseHandle(token_handle);
+            read.ok()?;
+            Some(elevation.TokenIsElevated != 0)
         }
-
-        false
     }
 }
 
 // Re-export a single platform-agnostic function name
+/// Whether this Windows process is elevated, `None` when its token cannot be
+/// read.
+#[cfg(target_os = "windows")]
+pub use platform_impl::elevation as windows_elevation;
 pub use platform_impl::is_admin as get_admin_status;
 
 #[cfg(test)]

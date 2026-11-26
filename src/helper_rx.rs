@@ -340,6 +340,22 @@ impl ServerControl {
         // small subset of the catalog, until a process puts the catalog in
         // force.
         flodbadd::sensitive_paths::refresh_catalog_snapshots().await;
+        // The params the sensors read (the runtime switch names, the start
+        // tolerance, the ownership lock-file names), in force before any
+        // order can start one: the process sensor starts with the capture,
+        // with the file monitor, or at the first read of its records, and
+        // its first reading of the running processes takes the names in
+        // force then. The helper keeps them from its own params (the model
+        // upkeep below hands them over again after each update), so a
+        // restarted helper has them before the core's sync restarts its
+        // services.
+        crate::vuln_detector_params::sync_capture_params();
+
+        // The kernel process events this helper's sensors push are read by
+        // the app's core, which can restart while the helper runs on: the
+        // stream keeps the live record of its processes from now, before any
+        // order starts a sensor, so the rundown is in it.
+        crate::process_event_relay::keep_live_processes_for_the_relay();
 
         // Store branch name
         {
@@ -418,6 +434,14 @@ impl ServerControl {
         // running its tasks, which an order holding a worker cannot.
         crate::helper_watchdog::start(&tokio::runtime::Handle::current());
 
+        // The helper's last verified downloads, kept in its own account's
+        // directory (root's home, SYSTEM's profile): its models start from
+        // them before the upkeep's first pass, and the params switches read
+        // off until the published params are known (`switch_hold`). After
+        // the server was built, so a start refused for its arguments keeps
+        // nothing.
+        start_from_kept_models(branch).await;
+
         // Kept current for as long as the server serves: ended with it.
         let _model_upkeep = spawn_model_upkeep(branch.to_string());
         serve_until_stopped(server_future, &self.stop).await
@@ -427,6 +451,12 @@ impl ServerControl {
         self.stop.notify_one();
         Ok(())
     }
+}
+
+/// The helper's start with its kept verified downloads, the switches held
+/// until its first refresh (`model_copies`, `switch_hold`).
+async fn start_from_kept_models(branch: &str) {
+    crate::model_copies::start(crate::model_copies::CopiesOwner::Helper, branch, true).await;
 }
 
 /// How often the helper updates the models of [`HELPER_UPKEEP_MODELS`], in
@@ -1097,11 +1127,13 @@ mod tests {
         );
     }
 
-    /// The helper's start puts the catalog in force before anything can
-    /// serve an order, and keeps the model upkeep for as long as it serves (a
-    /// guard bound to `_` would be dropped, and the task aborted, at once).
-    /// Read from `start_server` in this file's source; what the first call
-    /// does is `tests/helper_catalog_at_start.rs`.
+    /// The helper's start puts the catalog and the sensors' params in force
+    /// before anything can serve an order, and keeps the model upkeep for as
+    /// long as it serves (a guard bound to `_` would be dropped, and the task
+    /// aborted, at once). Read from `start_server` in this file's source;
+    /// what the first call does is `tests/helper_catalog_at_start.rs`, and
+    /// what the params' hand-over does is
+    /// `fim_support::tests::a_file_monitor_start_hands_the_process_sensor_its_params`.
     #[test]
     fn the_server_puts_the_catalog_in_force_then_keeps_its_models_current() {
         let source = include_str!("helper_rx.rs");
@@ -1118,11 +1150,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{needle}` not found in start_server"))
         };
         let seed = at("flodbadd::sensitive_paths::refresh_catalog_snapshots().await;");
+        let sensor_params = at("crate::vuln_detector_params::sync_capture_params();");
+        let copies = at("start_from_kept_models(branch).await;");
         let upkeep = at("let _model_upkeep = spawn_model_upkeep(branch.to_string());");
         let serve = at("serve_until_stopped(server_future, &self.stop).await");
         assert!(
             seed < at("Server::builder()"),
             "the seed comes before the server"
+        );
+        // The sensors' params too: an order that starts the file monitor
+        // alone starts the process sensor, which reads them at once.
+        assert!(
+            sensor_params < at("Server::builder()"),
+            "the sensors' params are handed over after the server is built"
+        );
+        assert!(
+            at("Server::builder()") < copies,
+            "a start refused for its arguments keeps nothing"
+        );
+        assert!(
+            copies < upkeep,
+            "the kept copies and the held switches come before the first refresh"
         );
         assert!(upkeep < serve, "the upkeep starts before the server serves");
     }

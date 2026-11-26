@@ -860,15 +860,29 @@ pub async fn utility_scan_secret_content(paths_json: &str, reply: &str) -> Resul
 /// whether a print-mode marker is on its command line and whether its
 /// standard input and output are its terminal, each a yes, a no or
 /// unmeasured. No command line, path or device leaves this process. Thin
-/// delegate; the standalone core calls the same function in process.
+/// delegate; the standalone core reads through the same function in
+/// process. One read at a time (`harness_launch::read_launches_in_slot`): an
+/// order that arrives while an earlier read holds the slot (the core stopped
+/// waiting for it) answers no process, every harness unmeasured, instead of
+/// leaving one more blocked thread per order; a read past the slot's
+/// deadline gives it up.
 pub async fn utility_harness_print_mode(queries_json: &str) -> Result<String> {
     let queries: Vec<crate::harness_launch::PrintModeQuery> = serde_json::from_str(queries_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse print-mode queries: {}", e))?;
-    // Process table reads: off the async workers.
-    let answers =
-        tokio::task::spawn_blocking(move || crate::harness_launch::measure_print_modes(&queries))
-            .await
-            .map_err(|e| join_error("Print-mode", e))?;
+    // The slot is taken here and the process-table read runs through
+    // `run_blocking`, holding it until the read ends: one read at a time, off
+    // the async workers, and a read that panics answers with `join_error`'s
+    // text, never the panic's message (it can quote a path under the user's
+    // home). The slot is released on unwind.
+    let answers = match crate::harness_launch::take_launch_read_slot() {
+        Some(slot) => {
+            run_blocking("harness_print_mode", move || {
+                crate::harness_launch::measure_print_modes_in_slot(slot, &queries)
+            })
+            .await?
+        }
+        None => Vec::new(),
+    };
     serde_json::to_string(&answers)
         .map_err(|e| anyhow::anyhow!("Failed to serialize print-mode answers: {}", e))
 }
@@ -1131,8 +1145,11 @@ pub async fn utility_collect_sensor_coverage(_arg1: &str, _arg2: &str) -> Result
 /// The kernel process events this helper's sensors delivered at or after
 /// `arg1` (epoch milliseconds; empty or 0 for the whole ring), for the app's
 /// lineage table (`process_event_relay::process_events_since`), with the
-/// listing of the pids in `arg2` (a JSON array; empty for none). Thin
-/// delegate; the standalone core drains the ring in process.
+/// events of the processes still running that the ring evicted since (the
+/// live record: a core that restarted while the helper ran on reads the
+/// creations the ring no longer holds), the helper's launch-read slot
+/// counters, and the listing of the pids in `arg2` (a JSON array; empty for
+/// none). Thin delegate; the standalone core drains the ring in process.
 pub async fn utility_process_events_since(since_ms: &str, listed_pids: &str) -> Result<String> {
     let since_ms = match since_ms.trim() {
         "" => 0,
@@ -1365,10 +1382,12 @@ pub async fn utility_confirm_absent_instruction_paths(
     feature = "fim"
 ))]
 pub async fn utility_start_file_monitor(paths_json: &str, start_args_json: &str) -> Result<String> {
+    // The process sensor this start may start reads the params first,
+    // whether or not the capture runs (`file_monitor_start_config`).
     start_file_monitor_with(
         paths_json,
         start_args_json,
-        crate::fim_support::current_fim_config,
+        crate::fim_support::file_monitor_start_config,
     )
     .await
 }
@@ -1468,6 +1487,10 @@ async fn start_file_monitor_detached(
     };
     let user_home = start_args.user_home;
     let raw_paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
+    // Where the transcript stores the follower attaches live, or why none.
+    let stores_home = (!user_home.is_empty())
+        .then(|| std::path::PathBuf::from(&user_home))
+        .ok_or_else(|| crate::fim_support::NO_HOME.to_string());
 
     // In the watchdog's table under a name of its own: the order's entry
     // leaves with its caller, this one when the start ends.
@@ -1479,6 +1502,8 @@ async fn start_file_monitor_detached(
     // stop, so a second start (another home) takes and stops the first one's
     // watcher instead of storing over it.
     let _lifecycle = FIM_LIFECYCLE.lock().await;
+    // The previous monitor's store follower stops with it.
+    crate::fim_support::stop_following_stores().await;
     // The running watcher is taken out under FIM_WATCHER's lock; it is
     // stopped, and the new one started, on the blocking pool without that
     // lock (the readers never wait on a start): the start waits up to
@@ -1516,9 +1541,16 @@ async fn start_file_monitor_detached(
     match started {
         Ok(watcher) => {
             let mut slot = FIM_WATCHER.write().await;
-            *slot = Some(watcher.into_stored());
+            let watcher = watcher.into_stored();
+            let roots_generation = watcher.roots_generation();
+            *slot = Some(watcher);
             drop(slot);
             info!("File monitor started via helper");
+            // The transcript stores follow the helper's params from now on
+            // (a refresh, the switches held at the helper's start), on this
+            // monitor (the shared function the standalone core runs too).
+            crate::fim_support::follow_stores(FIM_WATCHER.clone(), roots_generation, stores_home)
+                .await;
             Ok("".to_string())
         }
         Err(e) => {
@@ -1550,6 +1582,8 @@ async fn stop_file_monitor_detached() -> Result<String> {
         crate::helper_watchdog::SLOW_UTILITY_ORDER,
     );
     let _lifecycle = FIM_LIFECYCLE.lock().await;
+    // The monitor's store follower stops with it.
+    crate::fim_support::stop_following_stores().await;
     // Taken out under FIM_WATCHER's lock, stopped on the blocking pool
     // without it.
     let previous = FIM_WATCHER.write().await.take();
@@ -1854,6 +1888,55 @@ pub async fn utility_clear_file_events() -> Result<String> {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+
+    /// The helper's file monitor follows its transcript stores from its
+    /// start (the function the standalone core's monitor runs), and its stop
+    /// ends the following. Read from this file's source: a start in a test
+    /// would watch the account's home.
+    #[cfg(feature = "fim")]
+    #[test]
+    fn the_helper_monitor_follows_its_stores_from_its_start_to_its_stop() {
+        let source = include_str!("helper_rx_utility.rs");
+        let body = |name: &str, end: &str| {
+            let start = source
+                .find(&format!("pub async fn {name}("))
+                .unwrap_or_else(|| panic!("{name}"));
+            let stop = start + source[start..].find(end).unwrap_or_else(|| panic!("{end}"));
+            &source[start..stop]
+        };
+        let start = body(
+            "utility_start_file_monitor",
+            "pub async fn utility_stop_file_monitor(",
+        );
+        let installed = start
+            .find("*slot = Some(watcher);")
+            .expect("the watcher is installed");
+        let follows = start
+            .find("crate::fim_support::follow_stores(")
+            .expect("the start follows the stores");
+        assert!(installed < follows, "it follows the installed watcher");
+        assert!(start.contains("let roots_generation = watcher.roots_generation();"));
+        // The previous follower stops under the lifecycle lock, before the
+        // previous watcher is taken out: a start or stop never overlaps it.
+        let lifecycle = start
+            .find("let _lifecycle = FIM_LIFECYCLE.lock().await;")
+            .expect("the start holds the lifecycle lock");
+        let unfollowed = start
+            .find("crate::fim_support::stop_following_stores().await;")
+            .expect("the start stops the previous follower");
+        let taken = start
+            .find("FIM_WATCHER.write().await.take()")
+            .expect("the start takes the previous watcher out");
+        assert!(lifecycle < unfollowed && unfollowed < taken);
+        let stop = body("utility_stop_file_monitor", "Ok(\"\".to_string())");
+        let lifecycle = stop
+            .find("let _lifecycle = FIM_LIFECYCLE.lock().await;")
+            .expect("the stop holds the lifecycle lock");
+        let unfollowed = stop
+            .find("crate::fim_support::stop_following_stores().await;")
+            .expect("the stop ends the following");
+        assert!(lifecycle < unfollowed);
+    }
     use flodbadd::sessions::DomainResolutionType;
     use flodbadd::sessions::{
         Protocol, Session, SessionFilter, SessionInfo, SessionStats, SessionStatus, WhitelistState,
@@ -1861,6 +1944,55 @@ mod tests {
     use macaddr::MacAddr6;
     use serde_json;
     use std::net::{IpAddr, Ipv4Addr};
+
+    /// A read of the harnesses' launch that panics answers with
+    /// `join_error`'s text: the panic's own message can quote a path under
+    /// the user's home, and the reply reaches the core's log. The slot is
+    /// released on unwind: the next read takes it.
+    #[tokio::test]
+    #[serial_test::serial(launch_read_slot)]
+    async fn a_panicking_print_mode_read_keeps_its_text_out_of_the_reply() {
+        blocking_probe::arm_panic("harness_print_mode");
+        let error = utility_harness_print_mode("[]")
+            .await
+            .unwrap_err()
+            .to_string();
+        blocking_probe::disarm("harness_print_mode");
+        assert_eq!(error, "harness_print_mode task panicked");
+        assert!(crate::harness_launch::take_launch_read_slot().is_some());
+    }
+
+    /// While an earlier read of the harnesses' launch has not ended, an
+    /// order answers no process at once (each harness unmeasured); once it
+    /// ended, the order measures again, one answer per query.
+    #[tokio::test]
+    #[serial_test::serial(launch_read_slot)]
+    async fn a_print_mode_order_waits_for_no_read_still_running() {
+        let own = std::process::id();
+        let start = flodbadd::process_events::process_start_ms(own).unwrap_or(0);
+        let queries = serde_json::to_string(&vec![crate::harness_launch::PrintModeQuery {
+            pid: own,
+            start_ms: start,
+            agent_type: "codex".to_string(),
+        }])
+        .unwrap();
+        let held = crate::harness_launch::take_launch_read_slot().expect("no read in flight");
+        for _ in 0..2 {
+            let answered = utility_harness_print_mode(&queries).await.unwrap();
+            let answers: Vec<crate::harness_launch::PrintModeAnswer> =
+                serde_json::from_str(&answered).unwrap();
+            assert!(answers.is_empty());
+        }
+        // The orders held back left the earlier read's slot held.
+        assert!(crate::harness_launch::take_launch_read_slot().is_none());
+        drop(held);
+        let answered = utility_harness_print_mode(&queries).await.unwrap();
+        let answers: Vec<crate::harness_launch::PrintModeAnswer> =
+            serde_json::from_str(&answered).unwrap();
+        assert_eq!(answers.len(), 1);
+        // The read ended: the slot was released with it.
+        assert!(crate::harness_launch::take_launch_read_slot().is_some());
+    }
 
     #[tokio::test]
     async fn the_helper_instance_is_one_per_process_and_round_trips() {
@@ -2209,7 +2341,7 @@ mod tests {
     /// would hold the timer back by the whole sleep; the control shows the
     /// measure sees that.
     #[test]
-    #[serial_test::serial(fim_watcher)]
+    #[serial_test::serial(fim_watcher, launch_read_slot)]
     fn orders_do_their_blocking_work_off_the_async_worker() {
         const WORK: Duration = Duration::from_millis(600);
         const BOUND: Duration = Duration::from_millis(300);
@@ -2258,6 +2390,10 @@ mod tests {
             (
                 "store_writers_since",
                 Box::pin(async { utility_store_writers_since("").await }),
+            ),
+            (
+                "harness_print_mode",
+                Box::pin(async { utility_harness_print_mode("[]").await }),
             ),
         ];
         cases.extend(fim_order_cases());

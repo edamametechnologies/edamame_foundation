@@ -25,6 +25,65 @@ pub struct PlatformStringLists {
     pub windows: Vec<String>,
 }
 
+/// A code signer as the params publish it (macOS): the Apple team id and the
+/// signing identifier of the signature, the identifier matched exactly or,
+/// with `signing_id_prefix`, as itself or itself followed by `.` and more (a
+/// vendor that signs each helper of one product with its own identifier).
+/// Only macOS measures a signer: Endpoint Security's exec and fork messages,
+/// and the running code's signature of a process older than the sensor.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeSignerJSON {
+    pub team_id: String,
+    pub signing_id: String,
+    pub signing_id_prefix: bool,
+}
+
+impl CodeSignerJSON {
+    /// The signer of a signature with team `team_id` and identifier
+    /// `signing_id`. Team ids compare exactly; identifiers exactly or as a
+    /// prefix ending at a `.`.
+    pub fn matches(&self, team_id: &str, signing_id: &str) -> bool {
+        if self.team_id.is_empty() || self.team_id != team_id.trim() {
+            return false;
+        }
+        let signing_id = signing_id.trim();
+        signing_id == self.signing_id
+            || (self.signing_id_prefix
+                && signing_id
+                    .strip_prefix(self.signing_id.as_str())
+                    .is_some_and(|rest| rest.starts_with('.')))
+    }
+}
+
+/// An editor's extension host (session binding): its image name and the
+/// code signer that image must be measured with, and the editor's own
+/// process it must be the child of ([`IdeEditorJSON`]). The image and the
+/// signer alone do not identify an extension host; its parent does.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdeExtensionHostJSON {
+    pub image: String,
+    pub team_id: String,
+    pub signing_id: String,
+    pub editor: IdeEditorJSON,
+}
+
+/// The editor process an extension host is the child of: its image name and
+/// the code signer that image must be measured with.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdeEditorJSON {
+    pub image: String,
+    pub team_id: String,
+    pub signing_id: String,
+}
+
+/// [`IdeExtensionHostJSON`] lists per platform.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PlatformIdeExtensionHosts {
+    pub macos: Vec<IdeExtensionHostJSON>,
+    pub linux: Vec<IdeExtensionHostJSON>,
+    pub windows: Vec<IdeExtensionHostJSON>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct HelperMatcherConfig {
     pub exact_paths: Vec<String>,
@@ -1206,6 +1265,38 @@ pub struct AgentHarnessOutputCaptureJSON {
     pub file_suffix: String,
 }
 
+/// How the divergence policy plane grades a conversation started from
+/// another one against the human scope of the conversation at the root of
+/// its chain (2.3.3): its own human plane is the text of the agent that
+/// started it. `off`: not graded. `count`: graded and counted (the engine's
+/// status, the verdict's trace), nothing reported. `apply`: a value the
+/// root's human did not authorize is reported as a scope escalation. A value
+/// outside the three does not parse, so a published file carrying one keeps
+/// the snapshot in force. The set is closed: a fourth position published
+/// later would make every client that does not know it refuse the whole CVE
+/// detection params file, so a new position is a release change, published
+/// only once every client in the field knows it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedScopeMode {
+    /// The default of a policy context that carries no tick (no sessions,
+    /// so no chain): nothing is read.
+    #[default]
+    Off,
+    Count,
+    Apply,
+}
+
+impl NestedScopeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NestedScopeMode::Off => "off",
+            NestedScopeMode::Count => "count",
+            NestedScopeMode::Apply => "apply",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CveDetectionParamsJSON {
     pub date: String,
@@ -1530,9 +1621,25 @@ pub struct CveDetectionParamsJSON {
     pub macos_sealed_system_binary_path_prefixes: Vec<String>,
     /// Process lineage agent-subtree binding: agent slug (the plugin slugs
     /// of `agent_plugin`) -> the tool names of its images (lowercase, `.exe`
-    /// stripped). A name belongs to one agent. Monitoring-only evidence: the
-    /// kernel-vouched signing identity is the intended replacement.
+    /// stripped). A name belongs to one agent. A name alone never grants an
+    /// agent's identity: it may raise a grade, and every read that lowers,
+    /// narrows or admits needs the measured signer (`agent_code_signers`).
     pub agent_process_names: BTreeMap<String, Vec<String>>,
+    /// Per agent of `agent_process_names`, the code signers (macOS) of its
+    /// images. A process measured with one of them IS that agent, whatever
+    /// its file is named; a process named like an agent and measured with
+    /// another signer is a renamed copy. An empty list: nothing grants the
+    /// agent's identity. One signer names one agent.
+    pub agent_code_signers: BTreeMap<String, Vec<CodeSignerJSON>>,
+    /// Per agent of `agent_process_names`, the environment variables that
+    /// make its signed binary run a program it is given (a runtime switch:
+    /// Bun's `BUN_OPTIONS` preload for Claude Code, Electron's
+    /// `ELECTRON_RUN_AS_NODE` for Cursor's images), each listed only once
+    /// measured honoured by the agent's genuine binary. A process carrying
+    /// one runs another program under the agent's signature: it is not the
+    /// agent. The sensor records which of these names a process's
+    /// environment holds (names only, never a value).
+    pub agent_runtime_switches: BTreeMap<String, Vec<String>>,
     /// Directory names that hold a tool's versioned releases rather than
     /// name it (`<tool>/versions/<ver>`, `<tool>/current/<ver>`): skipped
     /// when a version-named image takes its tool name from a directory.
@@ -1657,31 +1764,57 @@ pub struct CveDetectionParamsJSON {
     /// observer has not read the turn that produced it yet). Graded as
     /// before once this many seconds pass (Frank, 2026-10-31, FP-DIV-23).
     pub divergence_unexplained_ingest_grace_secs: u64,
-    /// Session binding by tool-call time: whether the conversation a
-    /// session's process tree is tied to by the time of a shell tool call is
-    /// the one the session is attributed to where no harness pid file gives
-    /// one. Default false: nothing of it is computed.
+    /// Divergence: how a conversation started from another one is graded
+    /// against the human scope of the conversation at the root of its chain
+    /// (`off`, `count`, `apply`; see [`NestedScopeMode`]). Published `count`.
+    /// A closed set: a new position is a release change.
+    pub divergence_nested_scope_mode: NestedScopeMode,
+    /// Session binding by tool-call time, the switch as 2.3.3 clients read
+    /// it: one boolean for every platform. Published false for good, since
+    /// every 2.3.3 client would turn the binding on everywhere on `true`.
+    /// No 2.3.4 reader decides with it: the switch is
+    /// `session_binding_tool_call_platforms`. Kept in the params in force
+    /// only for the hold at a start, which serves it off ([`held_view`]).
     pub session_binding_tool_call_enabled: bool,
     /// Session binding: the agent types (tool names of the harness, lower
     /// case) whose process trees are tied to a conversation by tool-call
     /// time while the switch is on. Published empty: an agent type is listed
     /// once the way it starts and records its commands has been verified.
     pub session_binding_tool_call_agents: Vec<String>,
+    /// Session binding by tool-call time, the switch: the desktop platforms
+    /// (`macos`, `linux`, `windows`) where the conversation a session's
+    /// process tree is tied to by the time of a shell tool call is the one
+    /// the session is attributed to where no harness pid file gives one. A
+    /// listed platform is on, whatever `session_binding_tool_call_enabled`
+    /// says; elsewhere nothing of the binding runs, whatever the agent
+    /// visibility params' stores say. 2.3.3 clients do not read it.
+    /// Published empty.
+    pub session_binding_tool_call_platforms: Vec<String>,
     /// Session binding: the agent types whose process hosts another agent's
     /// harness (an editor's extension host starting Claude Code or Codex): a
     /// harness such a process starts directly, with no process between them,
     /// was not started by one of its conversations' tool calls, and the host
     /// is no conversation of the chain.
     pub session_binding_host_agents: Vec<String>,
-    /// Session binding: per platform, the image names (tool names: lower
-    /// case, without `.exe`) of editors' extension hosts. A harness whose
-    /// standard input and output are not both its terminal reads as started
-    /// in print mode (its conversation never narrows), unless the process
-    /// that created it, its creation verified, is one of these: an editor's
+    /// Session binding: per platform, editors' extension hosts, each an
+    /// image name (a tool name: compared without case and without `.exe`),
+    /// the code signer of that image, and the editor process it must be the
+    /// child of (its image name and signer, [`IdeEditorJSON`]). A harness
+    /// whose standard input and output are not both its terminal reads as
+    /// started in print mode (its conversation never narrows), unless the
+    /// process that created it, its creation verified, is one of these, by
+    /// its image name AND its measured signer, AND that process's own parent
+    /// is the editor, by its image name AND its measured signer: an editor's
     /// extension runs the harness for a person typing in the editor. It may
-    /// then narrow, on its print-mode markers and its first user turn as any
-    /// other. An empty list: no such exception.
-    pub session_binding_ide_extension_hosts: PlatformStringLists,
+    /// then narrow, on its measured print-mode markers and its first user
+    /// turn as any other. An empty list: no such exception. Only macOS
+    /// measures a signer, so the Linux and Windows lists are empty.
+    ///
+    /// The published file also carries `session_binding_ide_extension_hosts`,
+    /// the hosts as image names alone: the shape 2.3.3 clients parse (a file
+    /// they cannot parse leaves them on their embedded snapshot). This
+    /// client neither declares nor reads it.
+    pub session_binding_ide_extension_host_identities: PlatformIdeExtensionHosts,
     /// Session binding: tool names (lower case, without `.exe`) of the
     /// shells a harness runs a command through. A process tree whose first
     /// process is one of them is compared with a tool call by the programs
@@ -1827,9 +1960,18 @@ pub struct CveDetectionParamsJSON {
     /// stamped (observation time, after its coalescer) still belongs to that
     /// session.
     pub fim_observation_lag_secs: i64,
-    /// Whether the processes recorded per agent transcript file are read
-    /// (the store-writer record and the trust state built from it).
+    /// Transcript write trust, the switch as 2.3.3 clients read it: one
+    /// boolean for every platform. Published false for good, for the reason
+    /// `session_binding_tool_call_enabled` is. No 2.3.4 reader decides with
+    /// it: the switch is `transcript_write_trust_platforms`.
     pub transcript_write_trust_enabled: bool,
+    /// Transcript write trust, the switch: the desktop platforms (`macos`,
+    /// `linux`, `windows`) where the processes recorded per agent transcript
+    /// file are read (the store-writer record and the trust state built from
+    /// it). A listed platform is on, whatever
+    /// `transcript_write_trust_enabled` says. 2.3.3 clients do not read it.
+    /// Published empty.
+    pub transcript_write_trust_platforms: Vec<String>,
     /// How many days a transcript's record is kept after its last recorded
     /// operation.
     pub transcript_write_trust_retention_days: u64,
@@ -2125,6 +2267,8 @@ pub struct CveDetectionParams {
     pub os_service_image_path_prefixes: Vec<String>,
     pub macos_sealed_system_binary_path_prefixes: Vec<String>,
     pub agent_process_names: BTreeMap<String, Vec<String>>,
+    pub agent_code_signers: BTreeMap<String, Vec<CodeSignerJSON>>,
+    pub agent_runtime_switches: BTreeMap<String, Vec<String>>,
     pub version_layout_directories: HashSet<String>,
     pub desktop_session_root_roles: HashSet<String>,
     /// `access_network_plumbing_ipv4_cidrs` parsed as (network, mask).
@@ -2178,12 +2322,17 @@ pub struct CveDetectionParams {
     /// observer has not read the turn that produced it yet). Graded as
     /// before once this many seconds pass (Frank, 2026-10-31, FP-DIV-23).
     pub divergence_unexplained_ingest_grace_secs: u64,
-    /// Session binding by tool-call time: the switch, its windows and the
-    /// limits of the shell-call list (see `CveDetectionParamsJSON`).
+    /// The nested grading's position (see `CveDetectionParamsJSON`).
+    pub divergence_nested_scope_mode: NestedScopeMode,
+    /// Session binding by tool-call time: its windows and the limits of the
+    /// shell-call list (see `CveDetectionParamsJSON`). The 2.3.3 switch, read
+    /// by nothing: [`held_view`] serves it off with the others.
     pub session_binding_tool_call_enabled: bool,
     pub session_binding_tool_call_agents: Vec<String>,
+    /// The switch: the platforms it is on for. Lower case, trimmed.
+    pub session_binding_tool_call_platforms: Vec<String>,
     pub session_binding_host_agents: Vec<String>,
-    pub session_binding_ide_extension_hosts: PlatformStringLists,
+    pub session_binding_ide_extension_host_identities: PlatformIdeExtensionHosts,
     pub session_binding_shell_programs: Vec<String>,
     pub session_binding_clock_slack_ms: u64,
     pub session_binding_spawn_window_ms: u64,
@@ -2233,7 +2382,11 @@ pub struct CveDetectionParams {
     pub evaluator_materialisation_burst_secs: i64,
     pub evaluator_session_attribution_slack_secs: i64,
     pub fim_observation_lag_secs: i64,
+    /// The 2.3.3 switch, read by nothing: [`held_view`] serves it off with
+    /// the others.
     pub transcript_write_trust_enabled: bool,
+    /// The switch: the platforms it is on for. Lower case, trimmed.
+    pub transcript_write_trust_platforms: Vec<String>,
     /// At least one day.
     pub transcript_write_trust_retention_days: u64,
     /// `project_tool_config_files`, lowercase, `/`-separated, no leading
@@ -2657,7 +2810,48 @@ fn normalize_app_self_temp_staging(patterns: &AppSelfTempStagingJSON) -> AppSelf
     }
 }
 
+/// A published platform list, lower case and trimmed, empty entries dropped.
+fn platform_keys(platforms: &[String]) -> Vec<String> {
+    platforms
+        .iter()
+        .map(|platform| platform.trim().to_ascii_lowercase())
+        .filter(|platform| !platform.is_empty())
+        .collect()
+}
+
+/// Whether `platform` is one of `platforms` (published keys); never off the
+/// desktop (`None`).
+fn platform_listed(
+    platforms: &[String],
+    platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+) -> bool {
+    platform.is_some_and(|platform| platforms.iter().any(|listed| listed == platform.as_str()))
+}
+
 impl CveDetectionParams {
+    /// Whether the session binding by tool-call time is switched on for
+    /// `platform`: the platform among `session_binding_tool_call_platforms`,
+    /// whatever `session_binding_tool_call_enabled` says. That boolean is
+    /// 2.3.3's switch for every platform, published false while 2.3.3
+    /// clients exist; ANDed with it, the list could never switch a platform
+    /// on without switching every 2.3.3 client on everywhere.
+    pub fn session_binding_tool_call_switched_on(
+        &self,
+        platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+    ) -> bool {
+        platform_listed(&self.session_binding_tool_call_platforms, platform)
+    }
+
+    /// Whether the transcript write trust is switched on for `platform`: the
+    /// platform among `transcript_write_trust_platforms`, whatever
+    /// `transcript_write_trust_enabled` (2.3.3's switch) says.
+    pub fn transcript_write_trust_switched_on(
+        &self,
+        platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+    ) -> bool {
+        platform_listed(&self.transcript_write_trust_platforms, platform)
+    }
+
     pub fn new_from_json(json: &CveDetectionParamsJSON) -> Self {
         info!(
             "Loading CVE detection params: {} checks, {} reuse tokens, {} app tokens",
@@ -3332,6 +3526,42 @@ impl CveDetectionParams {
                 .map(|(slug, names)| (slug.trim().to_string(), lowercase_token_list(names)))
                 .filter(|(slug, _)| !slug.is_empty())
                 .collect(),
+            agent_code_signers: json
+                .agent_code_signers
+                .iter()
+                .map(|(slug, signers)| {
+                    (
+                        slug.trim().to_string(),
+                        signers
+                            .iter()
+                            .map(|signer| CodeSignerJSON {
+                                team_id: signer.team_id.trim().to_string(),
+                                signing_id: signer.signing_id.trim().to_string(),
+                                signing_id_prefix: signer.signing_id_prefix,
+                            })
+                            .filter(|signer| {
+                                !signer.team_id.is_empty() && !signer.signing_id.is_empty()
+                            })
+                            .collect(),
+                    )
+                })
+                .filter(|(slug, _)| !slug.is_empty())
+                .collect(),
+            agent_runtime_switches: json
+                .agent_runtime_switches
+                .iter()
+                .map(|(slug, names)| {
+                    let mut names: Vec<String> = names
+                        .iter()
+                        .map(|name| name.trim().to_string())
+                        .filter(|name| !name.is_empty())
+                        .collect();
+                    names.sort();
+                    names.dedup();
+                    (slug.trim().to_string(), names)
+                })
+                .filter(|(slug, _)| !slug.is_empty())
+                .collect(),
             version_layout_directories: lowercase_token_set(&json.version_layout_directories),
             desktop_session_root_roles: lowercase_token_set(&json.desktop_session_root_roles),
             access_network_plumbing_ipv4_ranges: json
@@ -3402,6 +3632,7 @@ impl CveDetectionParams {
             forward_proxy_ports: json.forward_proxy_ports.clone(),
             forward_proxy_min_distinct_processes: json.forward_proxy_min_distinct_processes,
             divergence_unexplained_ingest_grace_secs: json.divergence_unexplained_ingest_grace_secs,
+            divergence_nested_scope_mode: json.divergence_nested_scope_mode,
             session_binding_tool_call_enabled: json.session_binding_tool_call_enabled,
             session_binding_tool_call_agents: json
                 .session_binding_tool_call_agents
@@ -3409,24 +3640,49 @@ impl CveDetectionParams {
                 .map(|agent| agent.trim().to_ascii_lowercase())
                 .filter(|agent| !agent.is_empty())
                 .collect(),
+            session_binding_tool_call_platforms: platform_keys(
+                &json.session_binding_tool_call_platforms,
+            ),
             session_binding_host_agents: json
                 .session_binding_host_agents
                 .iter()
                 .map(|agent| agent.trim().to_ascii_lowercase())
                 .filter(|agent| !agent.is_empty())
                 .collect(),
-            session_binding_ide_extension_hosts: {
-                let names = |list: &[String]| -> Vec<String> {
+            session_binding_ide_extension_host_identities: {
+                // A host without its whole signer, or without its editor's
+                // whole identity, is no host: it would be admitted on a name.
+                let hosts = |list: &[IdeExtensionHostJSON]| -> Vec<IdeExtensionHostJSON> {
                     list.iter()
-                        .map(|name| name.trim().to_ascii_lowercase())
-                        .filter(|name| !name.is_empty())
+                        .map(|host| IdeExtensionHostJSON {
+                            image: host.image.trim().to_ascii_lowercase(),
+                            team_id: host.team_id.trim().to_string(),
+                            signing_id: host.signing_id.trim().to_string(),
+                            editor: IdeEditorJSON {
+                                image: host.editor.image.trim().to_ascii_lowercase(),
+                                team_id: host.editor.team_id.trim().to_string(),
+                                signing_id: host.editor.signing_id.trim().to_string(),
+                            },
+                        })
+                        .filter(|host| {
+                            [
+                                &host.image,
+                                &host.team_id,
+                                &host.signing_id,
+                                &host.editor.image,
+                                &host.editor.team_id,
+                                &host.editor.signing_id,
+                            ]
+                            .iter()
+                            .all(|value| !value.is_empty())
+                        })
                         .collect()
                 };
-                let lists = &json.session_binding_ide_extension_hosts;
-                PlatformStringLists {
-                    macos: names(&lists.macos),
-                    linux: names(&lists.linux),
-                    windows: names(&lists.windows),
+                let lists = &json.session_binding_ide_extension_host_identities;
+                PlatformIdeExtensionHosts {
+                    macos: hosts(&lists.macos),
+                    linux: hosts(&lists.linux),
+                    windows: hosts(&lists.windows),
                 }
             },
             session_binding_shell_programs: json
@@ -3501,6 +3757,7 @@ impl CveDetectionParams {
             evaluator_session_attribution_slack_secs: json.evaluator_session_attribution_slack_secs,
             fim_observation_lag_secs: json.fim_observation_lag_secs.max(0),
             transcript_write_trust_enabled: json.transcript_write_trust_enabled,
+            transcript_write_trust_platforms: platform_keys(&json.transcript_write_trust_platforms),
             transcript_write_trust_retention_days: json
                 .transcript_write_trust_retention_days
                 .max(1),
@@ -3636,17 +3893,23 @@ fn build_fallback_params() -> CveDetectionParams {
     CveDetectionParams::new_from_json(&json)
 }
 
+/// The parser of the published params: the embedded snapshot's, every
+/// download's and a kept copy's. A file whose value or key shapes do not
+/// compile is refused as a parse error
+/// (`check_secret_content_value_shapes`).
+pub(crate) fn parse_params(data: &str) -> Result<CveDetectionParams> {
+    let json: CveDetectionParamsJSON =
+        serde_json::from_str(data).with_context(|| "Failed to parse CVE params JSON")?;
+    check_secret_content_value_shapes(&json)?;
+    Ok(CveDetectionParams::new_from_json(&json))
+}
+
 lazy_static! {
     pub static ref CVE_PARAMS: CloudModel<CveDetectionParams> = {
         let model = CloudModel::initialize(
             CVE_PARAMS_NAME.to_string(),
             &CVE_DETECTION_PARAMS_DB,
-            |data| {
-                let json: CveDetectionParamsJSON = serde_json::from_str(data)
-                    .with_context(|| "Failed to parse CVE params JSON")?;
-                check_secret_content_value_shapes(&json)?;
-                Ok(CveDetectionParams::new_from_json(&json))
-            },
+            parse_params,
         );
         match model {
             Ok(m) => m,
@@ -3662,32 +3925,103 @@ lazy_static! {
             }
         }
     };
-    static ref PARAMS_SNAPSHOT: ArcSwap<CveDetectionParams> =
+    /// The params in force: the model's (refreshed), or a replay's
+    /// candidate (`install_params_snapshot_from_json`).
+    static ref PARAMS_IN_FORCE: ArcSwap<CveDetectionParams> =
         ArcSwap::from_pointee(build_fallback_params());
+    /// What every reader is served (every accessor of this module and
+    /// [`params`]): the params in force, with the switches the start's hold
+    /// covers off while it holds ([`held_view`], `switch_hold`). The hold is
+    /// applied here, below the readers, so none reads around it.
+    static ref PARAMS_SNAPSHOT: ArcSwap<CveDetectionParams> =
+        ArcSwap::from(served(PARAMS_IN_FORCE.load_full(), crate::switch_hold::serves_held()));
 }
 
-async fn refresh_params_snapshot() {
+/// `params` as a reader is served it: as they are, or, while the start's
+/// hold holds, with the switches it covers off. Always a value of its own,
+/// never the params in force themselves: the serve's compare-and-swap
+/// compares by identity, and a snapshot that came back to the same value
+/// after the hold (the params in force before the arm and after the
+/// release) would let a serve that read the hold in between store its held
+/// view over the released one.
+fn served(params: Arc<CveDetectionParams>, held: bool) -> Arc<CveDetectionParams> {
+    if held {
+        Arc::new(held_view(&params))
+    } else {
+        Arc::new((*params).clone())
+    }
+}
+
+/// The params with the switches the start's hold covers off: the session
+/// binding by tool-call time and the transcript write trust (their platform
+/// lists emptied: a list is the switch), the established-destination relief
+/// (`switch_hold`). Every predicate built on them (a switch's platform, a
+/// store scope) reads off too. The two 2.3.3 switches no reader decides with
+/// are served off as well, so nothing held reads on through them.
+pub(crate) fn held_view(params: &CveDetectionParams) -> CveDetectionParams {
+    let mut view = params.clone();
+    view.session_binding_tool_call_platforms.clear();
+    view.transcript_write_trust_platforms.clear();
+    view.session_binding_tool_call_enabled = false;
+    view.transcript_write_trust_enabled = false;
+    view.destination_history.established_enabled = false;
+    view
+}
+
+/// Serve the params in force again, held or not as the start's hold is
+/// now (`switch_hold::serves_held`): after the params in force change, and
+/// when the hold is armed or released. Each serve replaces the snapshot it
+/// read only if nobody replaced it meanwhile (`rcu`), reading both inputs
+/// after that snapshot: a serve that read them before another serve stored
+/// cannot store its older view over the newer one, so once the release has
+/// served the released params, no held view comes back.
+pub(crate) fn serve_params_snapshot() {
+    PARAMS_SNAPSHOT.rcu(|_| {
+        served(
+            PARAMS_IN_FORCE.load_full(),
+            crate::switch_hold::serves_held(),
+        )
+    });
+}
+
+/// Put `params` in force and serve them.
+fn put_in_force(params: CveDetectionParams) {
+    PARAMS_IN_FORCE.store(Arc::new(params));
+    serve_params_snapshot();
+}
+
+/// Put the model's params in force: the snapshot every accessor reads, and
+/// what the capture reads of them. A change of what the file monitor's
+/// transcript stores depend on wakes its follower (`switch_hold`).
+pub(crate) async fn refresh_params_snapshot() {
     let db = CVE_PARAMS.data.read().await;
-    PARAMS_SNAPSHOT.store(Arc::new(db.clone()));
+    let params = db.clone();
     drop(db);
+    put_in_force(params);
     sync_capture_params();
+    crate::switch_hold::store_inputs_changed();
 }
 
 pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
     info!("Starting CVE detection params update from backend");
 
-    let status = CVE_PARAMS
-        .update(branch, force, |data| {
-            let json: CveDetectionParamsJSON = serde_json::from_str(data)?;
-            check_secret_content_value_shapes(&json)?;
-            Ok(CveDetectionParams::new_from_json(&json))
-        })
-        .await?;
+    let result = CVE_PARAMS.update(branch, force, parse_params).await;
+    if let Ok(UpdateStatus::Updated) = result {
+        refresh_params_snapshot().await;
+    }
+    // The first refresh attempt ended, whatever its outcome: the held
+    // switches read the params in force from now on, the download's or, on a
+    // failure, the data the model holds (`switch_hold`). After the snapshot,
+    // so they never read the value this download replaced.
+    crate::switch_hold::HOLD.note_known(
+        crate::switch_hold::SwitchModel::CveDetectionParams,
+        crate::switch_hold::Known::Refreshed,
+    );
+    let status = result?;
 
     match status {
         UpdateStatus::Updated => {
             info!("CVE detection params were successfully updated.");
-            refresh_params_snapshot().await;
         }
         UpdateStatus::NotUpdated => info!("CVE detection params are already up to date."),
         UpdateStatus::FormatError => {
@@ -3705,15 +4039,25 @@ pub fn params() -> Arc<CveDetectionParams> {
     PARAMS_SNAPSHOT.load().clone()
 }
 
-/// Hands the capture (flodbadd: in the helper on the app path, in the daemon
-/// standalone) the params it reads: the ownership lock-file names it records
-/// on a session for the detector's OWNS-by-lock relation (FP-MAC-29). Called
-/// at capture start, in the process that runs the capture, and after each
-/// params update.
+/// Hands the sensors (flodbadd: in the helper on the app path, in the daemon
+/// standalone) the params they read: the ownership lock-file names the
+/// capture records on a session for the detector's OWNS-by-lock relation
+/// (a process holding open a lock file inside the store it uses), the start
+/// tolerance of the process events, and the agents' runtime switches, whose
+/// presence in a process's environment the process sensor records (names
+/// only). The process sensor starts with the capture,
+/// with the file monitor, or at the first read of its records, and takes
+/// the names in force then for its first reading of the running processes.
+/// Called in the process that runs the sensors at its start (the helper's
+/// server, the core's initialization), at each capture or file monitor
+/// start (`fim_support::file_monitor_start_config`), and after each params
+/// update.
 pub fn sync_capture_params() {
     let params = PARAMS_SNAPSHOT.load();
     flodbadd::open_files::set_ownership_lock_file_names(&params.ownership_lock_file_names);
     flodbadd::process_events::set_start_event_tolerance_ms(params.process_start_event_tolerance_ms);
+    drop(params);
+    flodbadd::process_events::set_runtime_switch_names(&runtime_switch_names());
 }
 
 /// Installs `json` (the published `cve-detection-params-db.json` shape) as
@@ -3727,7 +4071,8 @@ pub fn install_params_snapshot_from_json(json: &str) -> Result<()> {
     let parsed: CveDetectionParamsJSON =
         serde_json::from_str(json).with_context(|| "Failed to parse candidate CVE params JSON")?;
     check_secret_content_value_shapes(&parsed)?;
-    PARAMS_SNAPSHOT.store(Arc::new(CveDetectionParams::new_from_json(&parsed)));
+    put_in_force(CveDetectionParams::new_from_json(&parsed));
+    crate::switch_hold::store_inputs_changed();
     Ok(())
 }
 
@@ -5670,6 +6015,67 @@ pub fn agent_slug_for_process_name(tool_name: &str) -> Option<String> {
         .map(|(slug, _)| slug.clone())
 }
 
+/// The agent slug one of whose `agent_code_signers` matches a measured
+/// signature: team `team_id`, identifier `signing_id`. `None` when either is
+/// missing (ad hoc, unsigned, a platform binary without a team) or no agent
+/// publishes that signer.
+pub fn agent_slug_for_code_signer(
+    team_id: Option<&str>,
+    signing_id: Option<&str>,
+) -> Option<String> {
+    let team_id = team_id.map(str::trim).filter(|value| !value.is_empty())?;
+    let signing_id = signing_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_code_signers
+        .iter()
+        .find(|(_, signers)| {
+            signers
+                .iter()
+                .any(|signer| signer.matches(team_id, signing_id))
+        })
+        .map(|(slug, _)| slug.clone())
+}
+
+/// The published code signers of agent `agent_type` (empty when none).
+pub fn agent_code_signers(agent_type: &str) -> Vec<CodeSignerJSON> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_code_signers
+        .get(agent_type.trim())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The published runtime switches of agent `agent_type`: the environment
+/// variables that make its signed binary run a program it is given (empty
+/// when none).
+pub fn agent_runtime_switches(agent_type: &str) -> Vec<String> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_runtime_switches
+        .get(agent_type.trim())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Every agent's runtime switches, sorted, each once: the environment
+/// variable names the process sensor looks for ([`sync_capture_params`]).
+pub fn runtime_switch_names() -> Vec<String> {
+    let params = PARAMS_SNAPSHOT.load();
+    let mut names: Vec<String> = params
+        .agent_runtime_switches
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// True for a lowercase directory name that holds versioned releases.
 pub fn is_version_layout_directory(name: &str) -> bool {
     PARAMS_SNAPSHOT
@@ -5952,10 +6358,30 @@ pub fn divergence_unexplained_ingest_grace_secs() -> u64 {
         .divergence_unexplained_ingest_grace_secs
 }
 
-/// Whether the processes recorded per agent transcript file are read (see
-/// the field docs).
+/// The nested grading's position as published (see the field docs). The
+/// divergence tick reads it once and passes it down.
+pub fn divergence_nested_scope_mode() -> NestedScopeMode {
+    PARAMS_SNAPSHOT.load().divergence_nested_scope_mode
+}
+
+/// Whether the processes recorded per agent transcript file are read on the
+/// platform this build runs on: this platform among
+/// `transcript_write_trust_platforms`
+/// ([`CveDetectionParams::transcript_write_trust_switched_on`]). Every
+/// reader decides with this, never with the 2.3.3 boolean
+/// `transcript_write_trust_enabled`. Off while the params switches are held
+/// at a start, as every reader is served (`switch_hold`).
 pub fn transcript_write_trust_enabled() -> bool {
-    PARAMS_SNAPSHOT.load().transcript_write_trust_enabled
+    transcript_write_trust_enabled_on(crate::agent_visibility_params::DesktopPlatform::current())
+}
+
+/// [`transcript_write_trust_enabled`] for `platform`.
+pub fn transcript_write_trust_enabled_on(
+    platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+) -> bool {
+    PARAMS_SNAPSHOT
+        .load()
+        .transcript_write_trust_switched_on(platform)
 }
 
 /// How long a transcript's record is kept after its last recorded operation,
@@ -5967,9 +6393,22 @@ pub fn transcript_write_trust_retention_ms() -> u64 {
         .saturating_mul(24 * 60 * 60 * 1000)
 }
 
-/// Session binding by tool-call time switch (see the field docs).
+/// Session binding by tool-call time switch on the platform this build runs
+/// on: this platform among `session_binding_tool_call_platforms`
+/// ([`CveDetectionParams::session_binding_tool_call_switched_on`]), never the
+/// 2.3.3 boolean `session_binding_tool_call_enabled`. Off while the params
+/// switches are held at a start, as every reader is served (`switch_hold`).
 pub fn session_binding_tool_call_enabled() -> bool {
-    PARAMS_SNAPSHOT.load().session_binding_tool_call_enabled
+    session_binding_tool_call_enabled_on(crate::agent_visibility_params::DesktopPlatform::current())
+}
+
+/// [`session_binding_tool_call_enabled`] for `platform`.
+pub fn session_binding_tool_call_enabled_on(
+    platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+) -> bool {
+    PARAMS_SNAPSHOT
+        .load()
+        .session_binding_tool_call_switched_on(platform)
 }
 
 /// Session binding: slack before a tool call's time, in milliseconds.
@@ -6024,19 +6463,28 @@ pub fn session_binding_host_agents() -> Vec<String> {
     PARAMS_SNAPSHOT.load().session_binding_host_agents.clone()
 }
 
-/// Session binding: this platform's editors' extension hosts, lower case
-/// (see the field docs); empty on a platform without a list.
-pub fn session_binding_ide_extension_hosts() -> Vec<String> {
+/// Session binding: this platform's editors' extension hosts, image names
+/// lower case, each with its signer and its editor (see the field docs);
+/// empty on a platform without a list.
+pub fn session_binding_ide_extension_host_identities() -> Vec<IdeExtensionHostJSON> {
+    session_binding_ide_extension_host_identities_on(
+        crate::agent_visibility_params::DesktopPlatform::current(),
+    )
+}
+
+/// [`session_binding_ide_extension_host_identities`] of `platform`; empty
+/// off the desktop (`None`).
+pub fn session_binding_ide_extension_host_identities_on(
+    platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+) -> Vec<IdeExtensionHostJSON> {
+    use crate::agent_visibility_params::DesktopPlatform;
     let params = PARAMS_SNAPSHOT.load();
-    let lists = &params.session_binding_ide_extension_hosts;
-    if cfg!(target_os = "macos") {
-        lists.macos.clone()
-    } else if cfg!(target_os = "linux") {
-        lists.linux.clone()
-    } else if cfg!(target_os = "windows") {
-        lists.windows.clone()
-    } else {
-        Vec::new()
+    let lists = &params.session_binding_ide_extension_host_identities;
+    match platform {
+        Some(DesktopPlatform::Macos) => lists.macos.clone(),
+        Some(DesktopPlatform::Linux) => lists.linux.clone(),
+        Some(DesktopPlatform::Windows) => lists.windows.clone(),
+        None => Vec::new(),
     }
 }
 
@@ -6330,6 +6778,19 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
+    /// A params refresh wakes the file monitor's store follower: the switch
+    /// the stores depend on may have changed (`switch_hold`). Serial with
+    /// every test that changes the store inputs: another change would wake
+    /// the receiver too.
+    #[tokio::test]
+    #[serial_test::serial(store_inputs)]
+    async fn a_params_refresh_wakes_the_store_followers() {
+        let mut inputs = crate::switch_hold::subscribe_store_inputs();
+        inputs.borrow_and_update();
+        refresh_params_snapshot().await;
+        assert!(inputs.has_changed().unwrap());
+    }
+
     /// Regression guard (helper/app/posture startup): the embedded CVE/FIM
     /// detection-params snapshot MUST decode and parse. If a bad regen of
     /// `cve_detection_params_db.rs` makes it unparseable, the `CVE_PARAMS`
@@ -6433,11 +6894,64 @@ mod tests {
             serde_json::from_value(value.clone()).expect("shape is a string");
         assert!(check_secret_content_value_shapes(&json).is_err());
         assert!(install_params_snapshot_from_json(&value.to_string()).is_err());
+        // The parser of the embedded snapshot, every download and a kept
+        // copy refuses it too.
+        assert!(parse_params(&value.to_string()).is_err());
     }
 
-    /// The session binding by tool-call time is published with its switch
-    /// false, no agent type listed, its windows and its limits; a published
-    /// file without one of the keys does not parse (born complete).
+    /// The nested grading is published at `count` (measured, not
+    /// reported); each of the three positions parses, any other value or a
+    /// missing key fails the parse (born complete), and the accessor serves
+    /// the snapshot's value.
+    #[test]
+    fn test_divergence_nested_scope_mode_is_published_count() {
+        let json = serde_json::from_str::<CveDetectionParamsJSON>(&CVE_DETECTION_PARAMS_DB)
+            .expect("embedded snapshot parses");
+        assert_eq!(json.divergence_nested_scope_mode, NestedScopeMode::Count);
+        assert_eq!(
+            CveDetectionParams::new_from_json(&json).divergence_nested_scope_mode,
+            NestedScopeMode::Count
+        );
+        let complete: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        for (spelling, mode) in [
+            ("off", NestedScopeMode::Off),
+            ("count", NestedScopeMode::Count),
+            ("apply", NestedScopeMode::Apply),
+        ] {
+            let mut value = complete.clone();
+            value["divergence_nested_scope_mode"] = serde_json::json!(spelling);
+            let parsed = serde_json::from_value::<CveDetectionParamsJSON>(value)
+                .expect("a published position parses");
+            assert_eq!(parsed.divergence_nested_scope_mode, mode);
+            assert_eq!(mode.as_str(), spelling);
+        }
+        for bad in [
+            serde_json::json!("Count"),
+            serde_json::json!("shadow"),
+            serde_json::json!(""),
+            serde_json::json!(true),
+            serde_json::json!(1),
+        ] {
+            let mut value = complete.clone();
+            value["divergence_nested_scope_mode"] = bad.clone();
+            assert!(
+                serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
+                "{bad} parsed"
+            );
+        }
+        let mut value = complete;
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("divergence_nested_scope_mode");
+        assert!(serde_json::from_value::<CveDetectionParamsJSON>(value).is_err());
+    }
+
+    /// The session binding by tool-call time is published switched off (no
+    /// platform listed, and the 2.3.3 boolean false), no agent type listed,
+    /// its windows and its limits; a published file without one of the keys
+    /// this client reads does not parse (born complete).
     #[test]
     fn test_session_binding_params_are_published_complete() {
         let json = serde_json::from_str::<CveDetectionParamsJSON>(&CVE_DETECTION_PARAMS_DB)
@@ -6445,14 +6959,30 @@ mod tests {
         assert!(!json.session_binding_tool_call_enabled);
         assert!(json.session_binding_tool_call_agents.is_empty());
         assert_eq!(json.session_binding_host_agents, vec!["cursor".to_string()]);
-        // The editors' extension hosts seen starting Claude Code on macOS;
-        // none verified yet on Linux and Windows.
+        // The editors' extension hosts seen starting Claude Code on macOS,
+        // each the child of its editor's main process; none verified yet on
+        // Linux and Windows.
         assert_eq!(
-            json.session_binding_ide_extension_hosts.macos,
-            vec!["Cursor Helper (Plugin)".to_string()]
+            json.session_binding_ide_extension_host_identities.macos,
+            vec![IdeExtensionHostJSON {
+                image: "Cursor Helper (Plugin)".to_string(),
+                team_id: "VDXQ22DGB9".to_string(),
+                signing_id: "com.github.Electron.helper".to_string(),
+                editor: IdeEditorJSON {
+                    image: "Cursor".to_string(),
+                    team_id: "VDXQ22DGB9".to_string(),
+                    signing_id: "com.todesktop.230313mzl4w4u92".to_string(),
+                },
+            }]
         );
-        assert!(json.session_binding_ide_extension_hosts.linux.is_empty());
-        assert!(json.session_binding_ide_extension_hosts.windows.is_empty());
+        assert!(json
+            .session_binding_ide_extension_host_identities
+            .linux
+            .is_empty());
+        assert!(json
+            .session_binding_ide_extension_host_identities
+            .windows
+            .is_empty());
         assert_eq!(json.session_binding_max_remembered_roots, 4_096);
         assert_eq!(json.session_binding_process_start_tolerance_ms, 2_000);
         assert_eq!(json.session_binding_typed_prompt_min_delay_ms, 5_000);
@@ -6480,11 +7010,13 @@ mod tests {
         assert_eq!(json.session_binding_idle_transcript_secs, 7_200);
         assert_eq!(json.session_binding_max_conversation_chain, 4);
         assert_eq!(json.session_binding_result_wait_lines, 2_048);
+        assert!(json.session_binding_tool_call_platforms.is_empty());
         for key in [
             "session_binding_tool_call_enabled",
             "session_binding_tool_call_agents",
+            "session_binding_tool_call_platforms",
             "session_binding_host_agents",
-            "session_binding_ide_extension_hosts",
+            "session_binding_ide_extension_host_identities",
             "session_binding_shell_programs",
             "session_binding_clock_slack_ms",
             "session_binding_spawn_window_ms",
@@ -6512,6 +7044,56 @@ mod tests {
                 serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
                 "a snapshot without {key} must not parse"
             );
+        }
+    }
+
+    /// 2.3.3 clients parse `session_binding_ide_extension_hosts` as image
+    /// names per platform and read `session_binding_tool_call_enabled` and
+    /// `transcript_write_trust_enabled` as switches for every platform: the
+    /// file keeps those keys in that shape, at their published values (a
+    /// reshaped key leaves every 2.3.3 client on its embedded snapshot, a
+    /// `true` switches it on everywhere). This client reads none of them:
+    /// the extension hosts read the same without the legacy list, and the
+    /// 2.3.3 booleans switch nothing on.
+    #[test]
+    fn test_the_released_shape_stays_published_and_unread() {
+        let value: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        assert_eq!(
+            value["session_binding_ide_extension_hosts"],
+            serde_json::json!({"linux": [], "macos": ["Cursor Helper (Plugin)"], "windows": []})
+        );
+        assert_eq!(
+            value["session_binding_tool_call_enabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            value["transcript_write_trust_enabled"],
+            serde_json::json!(false)
+        );
+        let as_published = CveDetectionParams::new_from_json(
+            &serde_json::from_value::<CveDetectionParamsJSON>(value.clone()).expect("parses"),
+        );
+        let mut without_legacy = value;
+        without_legacy
+            .as_object_mut()
+            .expect("an object")
+            .remove("session_binding_ide_extension_hosts");
+        without_legacy["session_binding_tool_call_enabled"] = serde_json::json!(true);
+        without_legacy["transcript_write_trust_enabled"] = serde_json::json!(true);
+        let read = CveDetectionParams::new_from_json(
+            &serde_json::from_value::<CveDetectionParamsJSON>(without_legacy)
+                .expect("parses without the legacy hosts"),
+        );
+        assert_eq!(
+            read.session_binding_ide_extension_host_identities.macos,
+            as_published
+                .session_binding_ide_extension_host_identities
+                .macos
+        );
+        for platform in crate::agent_visibility_params::DesktopPlatform::ALL {
+            assert!(!read.session_binding_tool_call_switched_on(Some(platform)));
+            assert!(!read.transcript_write_trust_switched_on(Some(platform)));
         }
     }
 
@@ -8010,8 +8592,10 @@ mod tests {
             value["transcript_write_trust_retention_days"] = serde_json::json!(0);
         });
         assert_eq!(p.transcript_write_trust_retention_days, 1);
+        assert!(p.transcript_write_trust_platforms.is_empty());
         for key in [
             "transcript_write_trust_enabled",
+            "transcript_write_trust_platforms",
             "transcript_write_trust_retention_days",
         ] {
             let mut value: serde_json::Value =
@@ -8022,6 +8606,140 @@ mod tests {
                 "params without `{key}` parsed"
             );
         }
+    }
+
+    /// A switch is its platform list, in this model: the session binding by
+    /// tool-call time and the transcript write trust published with
+    /// `["macos"]` run on macOS alone, whatever the agent visibility params
+    /// say of the stores (a stale or embedded copy roots every store on every
+    /// platform) and whatever the 2.3.3 booleans say: `false` beside
+    /// `["macos"]` (how a macOS switch-on is published while 2.3.3 clients
+    /// exist) is on for macOS, and `true` with no platform is off
+    /// everywhere. Off the desktop nothing runs.
+    #[test]
+    fn a_switch_is_its_platform_list() {
+        use crate::agent_visibility_params::DesktopPlatform;
+        let switched = |legacy: bool, platforms: serde_json::Value| {
+            params_from_edited_snapshot(|value| {
+                value["session_binding_tool_call_enabled"] = serde_json::json!(legacy);
+                value["session_binding_tool_call_agents"] =
+                    serde_json::json!(["claude_code", "codex"]);
+                value["session_binding_tool_call_platforms"] = platforms.clone();
+                value["transcript_write_trust_enabled"] = serde_json::json!(legacy);
+                value["transcript_write_trust_platforms"] = platforms;
+            })
+        };
+        for legacy in [false, true] {
+            let on_macos = switched(legacy, serde_json::json!([" MacOS "]));
+            for platform in DesktopPlatform::ALL {
+                let here = platform == DesktopPlatform::Macos;
+                assert_eq!(
+                    on_macos.session_binding_tool_call_switched_on(Some(platform)),
+                    here,
+                    "{legacy} {platform:?}"
+                );
+                assert_eq!(
+                    on_macos.transcript_write_trust_switched_on(Some(platform)),
+                    here,
+                    "{legacy} {platform:?}"
+                );
+            }
+            assert!(!on_macos.session_binding_tool_call_switched_on(None));
+            assert!(!on_macos.transcript_write_trust_switched_on(None));
+            let listed_nowhere = switched(legacy, serde_json::json!([]));
+            for platform in DesktopPlatform::ALL {
+                assert!(!listed_nowhere.session_binding_tool_call_switched_on(Some(platform)));
+                assert!(!listed_nowhere.transcript_write_trust_switched_on(Some(platform)));
+            }
+        }
+        // As published: off everywhere, and the accessors read the platform
+        // this build runs on through the same rule.
+        assert!(!session_binding_tool_call_enabled());
+        assert!(!transcript_write_trust_enabled());
+        for platform in DesktopPlatform::ALL {
+            assert!(!session_binding_tool_call_enabled_on(Some(platform)));
+            assert!(!transcript_write_trust_enabled_on(Some(platform)));
+        }
+    }
+
+    /// Each switch reads its own list: with one list naming a platform and
+    /// the other empty, only the listed switch is on there, both ways. A
+    /// rollback of the write trust alone (its list emptied, the binding's
+    /// kept) turns the write trust off; the test above publishes the two
+    /// lists equal and cannot tell a switch that reads the other's list.
+    #[test]
+    fn each_switch_reads_its_own_platform_list() {
+        use crate::agent_visibility_params::DesktopPlatform;
+        let lists = |binding: serde_json::Value, trust: serde_json::Value| {
+            params_from_edited_snapshot(|value| {
+                value["session_binding_tool_call_agents"] =
+                    serde_json::json!(["claude_code", "codex"]);
+                value["session_binding_tool_call_platforms"] = binding;
+                value["transcript_write_trust_platforms"] = trust;
+            })
+        };
+        for listed in DesktopPlatform::ALL {
+            let name = serde_json::json!([listed.as_str()]);
+            let binding_only = lists(name.clone(), serde_json::json!([]));
+            let trust_only = lists(serde_json::json!([]), name);
+            for platform in DesktopPlatform::ALL {
+                let here = platform == listed;
+                assert_eq!(
+                    binding_only.session_binding_tool_call_switched_on(Some(platform)),
+                    here,
+                    "binding listed on {listed:?}, read on {platform:?}"
+                );
+                assert!(
+                    !binding_only.transcript_write_trust_switched_on(Some(platform)),
+                    "the write trust read the binding's list ({listed:?}, {platform:?})"
+                );
+                assert_eq!(
+                    trust_only.transcript_write_trust_switched_on(Some(platform)),
+                    here,
+                    "write trust listed on {listed:?}, read on {platform:?}"
+                );
+                assert!(
+                    !trust_only.session_binding_tool_call_switched_on(Some(platform)),
+                    "the binding read the write trust's list ({listed:?}, {platform:?})"
+                );
+            }
+        }
+    }
+
+    /// The hold at a start serves both switches off by emptying their
+    /// platform lists ([`held_view`]): published as production publishes a
+    /// switch-on (the lists set, the 2.3.3 booleans false), on by the lists
+    /// alone on every listed platform, the held view is off on every
+    /// platform, and it serves the 2.3.3 booleans and the
+    /// established-destination relief off too.
+    #[test]
+    fn the_held_view_holds_the_platform_lists() {
+        use crate::agent_visibility_params::DesktopPlatform;
+        let published = params_from_edited_snapshot(|value| {
+            let every = serde_json::json!(["macos", "linux", "windows"]);
+            value["session_binding_tool_call_platforms"] = every.clone();
+            value["transcript_write_trust_platforms"] = every;
+            value["session_binding_tool_call_enabled"] = serde_json::json!(false);
+            value["transcript_write_trust_enabled"] = serde_json::json!(false);
+            value["destination_history"]["established_enabled"] = serde_json::json!(true);
+        });
+        for platform in DesktopPlatform::ALL {
+            assert!(
+                published.session_binding_tool_call_switched_on(Some(platform)),
+                "on by the list alone"
+            );
+            assert!(published.transcript_write_trust_switched_on(Some(platform)));
+        }
+        let held = held_view(&published);
+        for platform in DesktopPlatform::ALL {
+            assert!(!held.session_binding_tool_call_switched_on(Some(platform)));
+            assert!(!held.transcript_write_trust_switched_on(Some(platform)));
+        }
+        assert!(held.session_binding_tool_call_platforms.is_empty());
+        assert!(held.transcript_write_trust_platforms.is_empty());
+        assert!(!held.session_binding_tool_call_enabled);
+        assert!(!held.transcript_write_trust_enabled);
+        assert!(!held.destination_history.established_enabled);
     }
 
     /// Process-lineage names load lowercased; the agent lookup answers by
@@ -8059,6 +8777,143 @@ mod tests {
         assert!(!is_version_layout_directory("claude"));
         assert!(is_desktop_session_root_role("explorer"));
         assert!(!is_desktop_session_root_role("bash"));
+    }
+
+    /// The published agent signers: a measured signature names the agent
+    /// whatever the file is called; a team alone, an identifier alone, a
+    /// prefix that does not end at a `.`, or another team names none.
+    #[test]
+    fn test_agent_code_signers() {
+        assert_eq!(
+            agent_slug_for_code_signer(Some("Q6L2SF6YDW"), Some("com.anthropic.claude-code"))
+                .as_deref(),
+            Some("claude_code")
+        );
+        assert_eq!(
+            agent_slug_for_code_signer(Some("2DC432GLL2"), Some("codex")).as_deref(),
+            Some("codex")
+        );
+        // Claude Desktop signs its helpers below its own identifier.
+        assert_eq!(
+            agent_slug_for_code_signer(
+                Some("Q6L2SF6YDW"),
+                Some("com.anthropic.claudefordesktop.helper")
+            )
+            .as_deref(),
+            Some("claude_desktop")
+        );
+        assert_eq!(
+            agent_slug_for_code_signer(Some("Q6L2SF6YDW"), Some("com.anthropic.claudefordesktopx")),
+            None
+        );
+        assert_eq!(
+            agent_slug_for_code_signer(Some("VDXQ22DGB9"), Some("com.github.Electron.helper"))
+                .as_deref(),
+            Some("cursor")
+        );
+        // Another team's signature with the same identifier is another
+        // product.
+        assert_eq!(
+            agent_slug_for_code_signer(Some("ABCDE12345"), Some("com.anthropic.claude-code")),
+            None
+        );
+        assert_eq!(
+            agent_slug_for_code_signer(None, Some("com.anthropic.claude-code")),
+            None
+        );
+        assert_eq!(agent_slug_for_code_signer(Some("Q6L2SF6YDW"), None), None);
+        assert_eq!(agent_slug_for_code_signer(Some(" "), Some(" ")), None);
+        // Every agent with process names has a signer list, possibly empty;
+        // the two whose stores are not off have at least one.
+        let params = PARAMS_SNAPSHOT.load();
+        assert_eq!(
+            params.agent_code_signers.keys().collect::<Vec<_>>(),
+            params.agent_process_names.keys().collect::<Vec<_>>()
+        );
+        assert!(!agent_code_signers("claude_code").is_empty());
+        assert!(!agent_code_signers("codex").is_empty());
+        assert!(agent_code_signers("hermes").is_empty());
+    }
+
+    /// The published runtime switches: every agent has a list (possibly
+    /// empty), the ones measured honoured are listed, names are kept as
+    /// written, trimmed, sorted and once; the sensor's list is their union.
+    #[test]
+    fn test_agent_runtime_switches() {
+        let params = PARAMS_SNAPSHOT.load();
+        assert_eq!(
+            params.agent_runtime_switches.keys().collect::<Vec<_>>(),
+            params.agent_process_names.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(agent_runtime_switches("claude_code"), vec!["BUN_OPTIONS"]);
+        assert_eq!(
+            agent_runtime_switches("cursor"),
+            vec!["ELECTRON_RUN_AS_NODE"]
+        );
+        assert!(agent_runtime_switches("codex").is_empty());
+        assert!(agent_runtime_switches("unknown").is_empty());
+        // Not honoured by Claude Code's binary as measured: users set it for
+        // other programs, and a listed name refutes a genuine agent.
+        assert!(!runtime_switch_names().contains(&"NODE_OPTIONS".to_string()));
+        assert_eq!(
+            runtime_switch_names(),
+            vec![
+                "BUN_OPTIONS".to_string(),
+                "ELECTRON_RUN_AS_NODE".to_string()
+            ]
+        );
+        let p = params_from_edited_snapshot(|value| {
+            value["agent_runtime_switches"]["cursor"] =
+                serde_json::json!([" ELECTRON_RUN_AS_NODE", "ELECTRON_RUN_AS_NODE", " "]);
+        });
+        assert_eq!(
+            p.agent_runtime_switches["cursor"],
+            vec!["ELECTRON_RUN_AS_NODE"]
+        );
+    }
+
+    /// A host or a signer published without its whole signer loads as none.
+    #[test]
+    fn test_incomplete_signers_load_as_none() {
+        let p = params_from_edited_snapshot(|value| {
+            value["agent_code_signers"]["codex"] = serde_json::json!([
+                {"team_id": " ", "signing_id": "codex", "signing_id_prefix": false},
+                {"team_id": "2DC432GLL2", "signing_id": " codex ", "signing_id_prefix": false}
+            ]);
+            let editor = serde_json::json!(
+                {"image": " Code ", "team_id": "UBF8T346G9", "signing_id": "com.microsoft.VSCode"}
+            );
+            value["session_binding_ide_extension_host_identities"]["macos"] = serde_json::json!([
+                {"image": "Cursor Helper (Plugin)", "team_id": "", "signing_id": "x",
+                 "editor": editor.clone()},
+                {"image": "Code Helper (Plugin)", "team_id": "UBF8T346G9",
+                 "signing_id": "com.microsoft.VSCode.helper",
+                 "editor": {"image": "Code", "team_id": "UBF8T346G9", "signing_id": " "}},
+                {"image": " Code Helper (Plugin) ", "team_id": "UBF8T346G9",
+                 "signing_id": "com.microsoft.VSCode.helper", "editor": editor}
+            ]);
+        });
+        assert_eq!(
+            p.agent_code_signers["codex"],
+            vec![CodeSignerJSON {
+                team_id: "2DC432GLL2".to_string(),
+                signing_id: "codex".to_string(),
+                signing_id_prefix: false,
+            }]
+        );
+        assert_eq!(
+            p.session_binding_ide_extension_host_identities.macos,
+            vec![IdeExtensionHostJSON {
+                image: "code helper (plugin)".to_string(),
+                team_id: "UBF8T346G9".to_string(),
+                signing_id: "com.microsoft.VSCode.helper".to_string(),
+                editor: IdeEditorJSON {
+                    image: "code".to_string(),
+                    team_id: "UBF8T346G9".to_string(),
+                    signing_id: "com.microsoft.VSCode".to_string(),
+                },
+            }]
+        );
     }
 
     /// Plumbing ranges parse as strict CIDRs; anything else, or anything

@@ -31,6 +31,11 @@ lock-diagnostics = [ "undeadlock/diagnostics", "flodbadd/lock-diagnostics" ]
 # the production root keys are in threatmodels_rs; enabling it earlier fails
 # the build.
 model-signatures = [ "threatmodels_rs/model-signatures" ]
+# A test hook inside a release of the params switches' hold
+# (`switch_hold::set_release_hook_for_tests`), for this crate's integration
+# tests. Never in a production build: only the dev-dependency on this crate
+# turns it on.
+testing = []
 
 [lib]
 # Dynamic lib version is not used on apple platforms as it's painful, but we must use it on Windows, Linux and Android
@@ -209,10 +214,16 @@ arp-toolkit = "0.3.2"
 
 # Windows
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.0", features = [ "Data_Xml_Dom", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Storage_FileSystem" ] }
+windows = { version = "0.62.0", features = [ "Data_Xml_Dom", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Com" ] }
 
 [dev-dependencies]
 serial_test = "3.2.0"
+# This crate with its test hooks (`testing`), for its integration tests.
+edamame_foundation = { path = ".", features = ["testing"] }
+# Test signers and planted kept copies (`threatmodels_rs::testing`).
+# Local copy in order to allow rapid development/debug
+#threatmodels_rs = { path = "../threatmodels-rs", default-features = false, features = ["blocking", "testing"] }
+threatmodels_rs = { git = "https://github.com/edamametechnologies/threatmodels-rs", branch = "main", default-features = false, features = ["blocking", "testing"] }
 
 [build-dependencies]
 # Conditional compilation for build dependencies

@@ -109,6 +109,234 @@ pub fn measure_print_modes(queries: &[PrintModeQuery]) -> Vec<PrintModeAnswer> {
         .collect()
 }
 
+/// The read of the harnesses' launch that holds the slot, in this process. A
+/// command line or a descriptor read can wait on the process it reads (Linux
+/// takes the target's memory lock), and no caller waits past its bound: the
+/// standalone core stops waiting after its tick's bound, the core on the app
+/// path stops waiting for the helper's answer. The read left behind ends on
+/// its own blocking thread, and while it holds the slot no other read
+/// starts: the caller answers every harness unmeasured at once (which never
+/// narrows), so one stuck read never becomes one more blocked thread per
+/// tick. A read that has not ended [`LAUNCH_READ_DEADLINE_SECS`] after it
+/// took the slot is abandoned: the next read takes the slot, and the
+/// abandoned read's answers are discarded when it ends. At most
+/// [`MAX_ABANDONED_LAUNCH_READS`] abandoned reads run at once; beyond that
+/// reads are held back again, so the blocked threads stay bounded. The
+/// standalone core and the helper's `harness_print_mode` order both read
+/// through [`read_launches_in_slot`].
+///
+/// One word holds the reader's generation (high half; `0`: no read) and the
+/// second, on a monotonic clock, it took the slot (low half), so a take and
+/// a takeover are one compare-and-swap.
+static LAUNCH_READ_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAUNCH_READ_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAUNCH_READS_ABANDONED_RUNNING: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static LAUNCH_READS_HELD_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAUNCH_READS_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAUNCH_READS_LATE_DISCARDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How long a read may hold the slot before the next read takes it over. A
+/// healthy read of a few processes ends well under a second, and its callers
+/// stop waiting after three seconds; a read still running a minute later is
+/// waiting on a process that does not let go.
+pub const LAUNCH_READ_DEADLINE_SECS: u64 = 60;
+
+/// How many abandoned reads may still be running before reads are held
+/// back again: each holds a blocking thread until it ends.
+pub const MAX_ABANDONED_LAUNCH_READS: u32 = 2;
+
+/// What became of this process's launch reads since it started (the
+/// session binding's status reports them): reads held back while another
+/// held the slot, reads abandoned past the deadline (and how many of them
+/// still run), and the answers of abandoned reads discarded when they ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchReadCounters {
+    pub held_back: u64,
+    pub abandoned: u64,
+    pub abandoned_running: u32,
+    pub late_answers_discarded: u64,
+}
+
+/// This process's [`LaunchReadCounters`].
+pub fn launch_read_counters() -> LaunchReadCounters {
+    use std::sync::atomic::Ordering::Acquire;
+    LaunchReadCounters {
+        held_back: LAUNCH_READS_HELD_BACK.load(Acquire),
+        abandoned: LAUNCH_READS_ABANDONED.load(Acquire),
+        abandoned_running: LAUNCH_READS_ABANDONED_RUNNING.load(Acquire),
+        late_answers_discarded: LAUNCH_READS_LATE_DISCARDED.load(Acquire),
+    }
+}
+
+fn slot_word(generation: u32, taken_at_secs: u32) -> u64 {
+    (u64::from(generation) << 32) | u64::from(taken_at_secs)
+}
+
+fn slot_generation(word: u64) -> u32 {
+    (word >> 32) as u32
+}
+
+fn slot_taken_at(word: u64) -> u32 {
+    word as u32
+}
+
+/// Seconds on a monotonic clock started with the first read.
+fn monotonic_secs() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+fn next_generation() -> u32 {
+    loop {
+        let generation = LAUNCH_READ_GENERATION
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        if generation != 0 {
+            return generation;
+        }
+    }
+}
+
+/// The slot of one read. Dropping it, where the read ends (on its blocking
+/// thread, or where it never started), lets the next read start, unless the
+/// read was abandoned and a later read holds the slot.
+#[must_use = "the slot is released when it is dropped"]
+pub struct LaunchReadSlot {
+    generation: u32,
+}
+
+impl LaunchReadSlot {
+    /// The read still holds the slot: it was not abandoned to a later one.
+    fn is_current(&self) -> bool {
+        slot_generation(LAUNCH_READ_SLOT.load(std::sync::atomic::Ordering::Acquire))
+            == self.generation
+    }
+}
+
+impl Drop for LaunchReadSlot {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut word = LAUNCH_READ_SLOT.load(Acquire);
+        loop {
+            if slot_generation(word) != self.generation {
+                // Abandoned: a later read holds the slot, or held and left it.
+                let _ = LAUNCH_READS_ABANDONED_RUNNING
+                    .fetch_update(AcqRel, Acquire, |running| Some(running.saturating_sub(1)));
+                return;
+            }
+            match LAUNCH_READ_SLOT.compare_exchange_weak(word, 0, AcqRel, Acquire) {
+                Ok(_) => return,
+                Err(seen) => word = seen,
+            }
+        }
+    }
+}
+
+/// The slot for one read; `None` while an earlier read holds it (counted as
+/// held back). A read past [`LAUNCH_READ_DEADLINE_SECS`] gives its slot to
+/// this one, while fewer than [`MAX_ABANDONED_LAUNCH_READS`] abandoned
+/// reads run. A slot is made only when one was taken: a slot made and
+/// dropped here would release the holder's.
+pub fn take_launch_read_slot() -> Option<LaunchReadSlot> {
+    take_launch_read_slot_at(monotonic_secs())
+}
+
+/// [`take_launch_read_slot`] at `now_secs` on the slot's clock.
+fn take_launch_read_slot_at(now_secs: u64) -> Option<LaunchReadSlot> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let now = u32::try_from(now_secs).unwrap_or(u32::MAX);
+    let deadline = u32::try_from(LAUNCH_READ_DEADLINE_SECS).unwrap_or(u32::MAX);
+    let mut word = LAUNCH_READ_SLOT.load(Acquire);
+    loop {
+        let takeover = word != 0;
+        if takeover
+            && (now.saturating_sub(slot_taken_at(word)) < deadline
+                || LAUNCH_READS_ABANDONED_RUNNING.load(Acquire) >= MAX_ABANDONED_LAUNCH_READS)
+        {
+            LAUNCH_READS_HELD_BACK.fetch_add(1, AcqRel);
+            return None;
+        }
+        if takeover {
+            // Counted before the swap: the abandoned read may end, and
+            // count itself out, the moment the swap is made.
+            LAUNCH_READS_ABANDONED_RUNNING.fetch_add(1, AcqRel);
+        }
+        let generation = next_generation();
+        match LAUNCH_READ_SLOT.compare_exchange(word, slot_word(generation, now), AcqRel, Acquire) {
+            Ok(_) => {
+                if takeover {
+                    LAUNCH_READS_ABANDONED.fetch_add(1, AcqRel);
+                }
+                return Some(LaunchReadSlot { generation });
+            }
+            Err(seen) => {
+                if takeover {
+                    let _ =
+                        LAUNCH_READS_ABANDONED_RUNNING.fetch_update(AcqRel, Acquire, |running| {
+                            Some(running.saturating_sub(1))
+                        });
+                }
+                word = seen;
+            }
+        }
+    }
+}
+
+/// [`measure_print_modes`], holding `slot` until the read has ended.
+pub fn measure_print_modes_in_slot(
+    slot: LaunchReadSlot,
+    queries: &[PrintModeQuery],
+) -> Vec<PrintModeAnswer> {
+    measure_in_slot_with(slot, queries, measure_print_modes)
+}
+
+/// `read` of `queries`, holding `slot` until it has ended. A read that was
+/// abandoned meanwhile (a later read holds the slot) answers no process:
+/// its answers, read past the deadline, are discarded and counted.
+fn measure_in_slot_with<R>(
+    slot: LaunchReadSlot,
+    queries: &[PrintModeQuery],
+    read: R,
+) -> Vec<PrintModeAnswer>
+where
+    R: FnOnce(&[PrintModeQuery]) -> Vec<PrintModeAnswer>,
+{
+    let answers = read(queries);
+    let answers = if slot.is_current() {
+        answers
+    } else {
+        LAUNCH_READS_LATE_DISCARDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Vec::new()
+    };
+    drop(slot);
+    answers
+}
+
+/// The harnesses' launch read with `read`, off the async workers, holding
+/// the slot until the read ends: `None` when the read is held back (an
+/// earlier read holds the slot), else the read's answers or the error of its
+/// blocking task. The standalone core (within its tick's bound) and the
+/// helper's `harness_print_mode` order both read this way, with
+/// [`measure_print_modes`].
+pub async fn read_launches_in_slot<R>(
+    queries: Vec<PrintModeQuery>,
+    read: R,
+) -> Option<anyhow::Result<Vec<PrintModeAnswer>>>
+where
+    R: FnOnce(&[PrintModeQuery]) -> Vec<PrintModeAnswer> + Send + 'static,
+{
+    let slot = take_launch_read_slot()?;
+    Some(
+        tokio::task::spawn_blocking(move || measure_in_slot_with(slot, &queries, read))
+            .await
+            .map_err(anyhow::Error::from),
+    )
+}
+
 /// The published markers of `agent_type`, when there is one to find.
 #[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn markers_for(agent_type: &str) -> Option<PrintModeMarkersJSON> {
@@ -464,6 +692,15 @@ mod tests {
     /// side is returned too (it stays open while the child is measured).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn child_on_its_own_terminal() -> (std::process::Child, libc::c_int) {
+        child_with_terminal_input(None)
+    }
+
+    /// [`child_on_its_own_terminal`], its standard output `output` instead
+    /// of the terminal when one is given.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn child_with_terminal_input(
+        output: Option<std::process::Stdio>,
+    ) -> (std::process::Child, libc::c_int) {
         use std::os::fd::FromRawFd;
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -483,7 +720,7 @@ mod tests {
         let (input, output) = unsafe {
             (
                 Stdio::from_raw_fd(libc::dup(terminal)),
-                Stdio::from_raw_fd(libc::dup(terminal)),
+                output.unwrap_or_else(|| Stdio::from_raw_fd(libc::dup(terminal))),
             )
         };
         let mut command = Command::new("sleep");
@@ -578,6 +815,174 @@ mod tests {
         let _ = nulled.kill();
         let _ = nulled.wait();
         assert_eq!(own, (Some(false), Some(false)));
+    }
+
+    /// A pipe or a socket on either
+    /// descriptor counts against the terminal, whatever the other one is: a
+    /// child whose standard input is its own controlling terminal and whose
+    /// output is a pipe is not on its terminal, nor one whose input and
+    /// output are both unix sockets (how an editor's extension runs the
+    /// harness). Both read as measured, never as unmeasured.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_pipe_or_a_socket_on_either_descriptor_is_no_terminal() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        let measure = |pid: u32| {
+            let start = flodbadd::process_events::process_start_ms(pid).expect("the child's start");
+            let answers = measure_print_modes(&[PrintModeQuery {
+                pid,
+                start_ms: start,
+                agent_type: "codex".to_string(),
+            }]);
+            (answers[0].print_mode, answers[0].terminal_stdio)
+        };
+        let (mut half, controller) = child_with_terminal_input(Some(Stdio::piped()));
+        let answer = measure(half.id());
+        let _ = half.kill();
+        let _ = half.wait();
+        // SAFETY: the descriptor openpty gave this test.
+        unsafe { libc::close(controller) };
+        assert_eq!(answer, (Some(false), Some(false)));
+        let (input, _input_peer) = UnixStream::pair().expect("a socket pair");
+        let (output, _output_peer) = UnixStream::pair().expect("a socket pair");
+        let mut sockets = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::from(OwnedFd::from(input)))
+            .stdout(Stdio::from(OwnedFd::from(output)))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a child on sockets");
+        let answer = measure(sockets.id());
+        let _ = sockets.kill();
+        let _ = sockets.wait();
+        assert_eq!(answer, (Some(false), Some(false)));
+    }
+
+    /// One read at a time. While a slot is held no
+    /// other is given; it is given again once the holder drops it, also when
+    /// the read that held it ends on another thread.
+    #[test]
+    #[serial_test::serial(launch_read_slot)]
+    fn one_launch_read_runs_at_a_time() {
+        let held = take_launch_read_slot().expect("no read in flight");
+        // Refused, and refused again: a refusal leaves the held slot held.
+        assert!(take_launch_read_slot().is_none());
+        assert!(take_launch_read_slot().is_none());
+        let reader = std::thread::spawn(move || measure_print_modes_in_slot(held, &[]));
+        assert!(reader.join().expect("the read ends").is_empty());
+        let again = take_launch_read_slot().expect("the read ended");
+        drop(again);
+        assert!(take_launch_read_slot().is_some());
+    }
+
+    /// The slot is held while
+    /// the read runs, on the async path both the standalone core and the
+    /// helper's order take: a read started meanwhile is held back.
+    #[tokio::test]
+    #[serial_test::serial(launch_read_slot)]
+    async fn a_read_holds_its_slot_until_it_ends() {
+        let held_during = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = held_during.clone();
+        let answers = read_launches_in_slot(Vec::new(), move |_| {
+            seen.store(
+                take_launch_read_slot().is_none(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Vec::new()
+        })
+        .await
+        .expect("no read in flight")
+        .expect("the read ran");
+        assert!(answers.is_empty());
+        assert!(held_during.load(std::sync::atomic::Ordering::SeqCst));
+        let slot = take_launch_read_slot().expect("released where the read ended");
+        let in_slot = measure_in_slot_with(slot, &[], |_| {
+            assert!(take_launch_read_slot().is_none(), "held during the read");
+            Vec::new()
+        });
+        assert!(in_slot.is_empty());
+        assert!(take_launch_read_slot().is_some());
+    }
+
+    /// A read that never returns does not hold the
+    /// slot for the life of the process. Past the deadline the next read
+    /// takes the slot over; the abandoned read's answers are discarded when
+    /// it ends, and its end does not release the slot its successor holds. At
+    /// most `MAX_ABANDONED_LAUNCH_READS` abandoned reads run at once; beyond
+    /// that reads are held back. Every outcome is counted.
+    #[test]
+    #[serial_test::serial(launch_read_slot)]
+    fn a_read_past_its_deadline_gives_its_slot_to_the_next() {
+        let before = launch_read_counters();
+        let t = monotonic_secs() + 100_000;
+        let d = LAUNCH_READ_DEADLINE_SECS;
+        let first = take_launch_read_slot_at(t).expect("no read in flight");
+        assert!(
+            take_launch_read_slot_at(t + d - 1).is_none(),
+            "before its deadline"
+        );
+        let second = take_launch_read_slot_at(t + d).expect("past its deadline");
+        let after = launch_read_counters();
+        assert_eq!(after.held_back, before.held_back + 1);
+        assert_eq!(after.abandoned, before.abandoned + 1);
+        assert_eq!(after.abandoned_running, 1);
+        // The abandoned read ends: its answers are discarded, and the slot
+        // stays its successor's.
+        let query = PrintModeQuery {
+            pid: std::process::id(),
+            start_ms: 0,
+            agent_type: "codex".to_string(),
+        };
+        let late = measure_in_slot_with(first, std::slice::from_ref(&query), |queries| {
+            queries
+                .iter()
+                .map(|q| PrintModeAnswer {
+                    pid: q.pid,
+                    start_ms: q.start_ms,
+                    print_mode: Some(false),
+                    terminal_stdio: Some(true),
+                })
+                .collect()
+        });
+        assert!(late.is_empty(), "a late answer is discarded");
+        assert_eq!(launch_read_counters().abandoned_running, 0);
+        assert_eq!(
+            launch_read_counters().late_answers_discarded,
+            before.late_answers_discarded + 1
+        );
+        assert!(
+            take_launch_read_slot_at(t + d).is_none(),
+            "still the successor's"
+        );
+        // The successor's own read answers.
+        let answered = measure_in_slot_with(second, std::slice::from_ref(&query), |queries| {
+            vec![PrintModeAnswer {
+                pid: queries[0].pid,
+                start_ms: queries[0].start_ms,
+                print_mode: Some(false),
+                terminal_stdio: Some(true),
+            }]
+        });
+        assert_eq!(answered.len(), 1);
+        // Bounded: two reads abandoned and still running, the third is held.
+        let a = take_launch_read_slot_at(t).expect("released");
+        let b = take_launch_read_slot_at(t + d).expect("past the first deadline");
+        let c = take_launch_read_slot_at(t + 2 * d).expect("past the second deadline");
+        assert_eq!(launch_read_counters().abandoned_running, 2);
+        assert!(
+            take_launch_read_slot_at(t + 3 * d).is_none(),
+            "two abandoned reads run"
+        );
+        drop(a);
+        assert_eq!(launch_read_counters().abandoned_running, 1);
+        let d4 = take_launch_read_slot_at(t + 3 * d).expect("one abandoned read runs");
+        drop(b);
+        drop(c);
+        drop(d4);
+        assert_eq!(launch_read_counters().abandoned_running, 0);
+        assert!(take_launch_read_slot().is_some(), "the slot is free again");
     }
 
     /// Windows reads no other process's standard handles (that needs a
