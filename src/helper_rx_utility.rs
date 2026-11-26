@@ -1625,6 +1625,21 @@ pub struct FimEventsPayload {
     pub incremental: bool,
 }
 
+/// The version tag before the encoded file-events payload:
+/// `<tag>base64(bincode(FimEventsPayload))`. bincode is positional, so a
+/// reader decodes only the `FimEvent` and `FimEventsPayload` layout of its
+/// own build, and the tag names the layout this one is. Builds before the
+/// tag (2.3.3 and earlier) send none. The tag ends with a character outside
+/// the base64 alphabet: a reader built before it fails at its base64 step on
+/// every tagged payload, where a payload of another layout could otherwise
+/// decode by chance and be misread. Change the version with every change of
+/// either layout; the core requires the tag of its own build.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+pub const FIM_EVENTS_PAYLOAD_TAG: &str = "fimev2:";
+
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
@@ -1694,7 +1709,7 @@ pub async fn utility_get_file_events(incremental: bool) -> Result<String> {
     }
 
     let (encoded, bincode_len) = match encoded {
-        Ok(encoded) => encoded,
+        Ok((encoded, bincode_len)) => (format!("{FIM_EVENTS_PAYLOAD_TAG}{encoded}"), bincode_len),
         Err(e) => {
             error!("Error serializing FIM events to bincode: {}", e);
             return order_error(
@@ -2425,6 +2440,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The file-events payload's version tag ends with a character outside
+    /// the base64 alphabet: an app built before the tag cannot decode a
+    /// tagged payload, and no untagged payload starts with it.
+    #[cfg(feature = "fim")]
+    #[test]
+    fn the_file_events_tag_ends_outside_the_base64_alphabet() {
+        let last = FIM_EVENTS_PAYLOAD_TAG.chars().last().expect("a tag");
+        assert!(
+            !last.is_ascii_alphanumeric() && !"+/=".contains(last),
+            "{FIM_EVENTS_PAYLOAD_TAG}"
+        );
+        let tagged = format!(
+            "{FIM_EVENTS_PAYLOAD_TAG}{}",
+            general_purpose::STANDARD.encode([0u8; 48])
+        );
+        assert!(general_purpose::STANDARD.decode(tagged).is_err());
+    }
+
     /// Without a watcher the file-event order still answers its empty
     /// payload, in the envelope the core decodes.
     #[cfg(feature = "fim")]
@@ -2435,9 +2468,14 @@ mod tests {
             return;
         }
         let encoded = utility_get_file_events(true).await.unwrap();
-        let bytes = general_purpose::STANDARD.decode(encoded).unwrap();
-        let (payload, _): (FimEventsPayload, usize) =
+        // The version tag first, then base64 of the whole bincode payload.
+        let body = encoded
+            .strip_prefix(FIM_EVENTS_PAYLOAD_TAG)
+            .expect("the payload carries its version tag");
+        let bytes = general_purpose::STANDARD.decode(body).unwrap();
+        let (payload, used): (FimEventsPayload, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
         assert!(payload.events.is_empty());
         assert!(!payload.is_monitoring);
         assert!(payload.watch_paths.is_empty());
@@ -2454,6 +2492,7 @@ mod tests {
                 "event_count": 0,
                 "last_event_time": null,
                 "delivery": null,
+                "attribution": null,
             })
         );
     }

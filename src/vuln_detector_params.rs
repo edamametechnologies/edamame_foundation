@@ -1079,11 +1079,24 @@ pub struct WindowsTempPowershellStubJSON {
     pub name_suffix: String,
 }
 
-/// The WiX Burn bundle layout. A bundle creates a per-invocation `{GUID}`
-/// directory under an OS temp root and keeps its own copies in the
-/// `staging_directories` below it (`.ba` bootstrapper application, `.be`
-/// elevated engine, `.cr` clean room; one path segment each). Its engine
-/// writes directly in an OS temp root:
+/// The WiX Burn bundle layout. A bundle creates a per-invocation folder
+/// directly in an OS temp root, named `<folder_prefix><GUID><folder_suffix>`
+/// (`{GUID}`), and keeps its own copies in the `staging_directories` below
+/// it (`.ba` bootstrapper application, `.be` elevated engine, `.cr` clean
+/// room; one path segment each). The `engine_directories` among them hold
+/// copies of the bundle's engine and nothing else; `executable_extensions`
+/// are the extensions of programs a layout could start (one written there is
+/// expected to be a copy of its writer). The file monitor hashes an
+/// executable written in an engine directory, and its writer's image, up to
+/// `executable_hash_max_bytes` each (`fim_support::burn_layout_hash_scope`):
+/// it looks at the write `executable_hash_looks` times,
+/// `executable_hash_look_interval_ms` apart, and a reader of the events
+/// waits `executable_hash_read_slack_ms` more before it reads a hash as
+/// missing. `os_program_roots` are the OS's own program directories, taken
+/// from the root of a drive (`/windows/`, lowercase, `/` separators): a
+/// program below one, outside the OS temp directories, ships with the OS and
+/// is never a bundle or its engine.
+/// Its engine writes directly in an OS temp root:
 /// - the bundle log `<prefix>_<timestamp><log_extension>` and the package
 ///   logs `<prefix>_<timestamp>_<index>_<package><log_extension>`, the
 ///   timestamp `log_timestamp_digits` digits, the index
@@ -1094,6 +1107,15 @@ pub struct WindowsTempPowershellStubJSON {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WixBurnLayoutJSON {
     pub staging_directories: Vec<String>,
+    pub engine_directories: Vec<String>,
+    pub folder_prefix: String,
+    pub folder_suffix: String,
+    pub executable_extensions: Vec<String>,
+    pub executable_hash_max_bytes: u64,
+    pub executable_hash_looks: u32,
+    pub executable_hash_look_interval_ms: u64,
+    pub executable_hash_read_slack_ms: u64,
+    pub os_program_roots: Vec<String>,
     pub log_extension: String,
     pub elevated_log_suffix: String,
     pub log_timestamp_digits: usize,
@@ -2612,19 +2634,44 @@ fn normalized_ownership_lock_store_bounds(
     }
 }
 
-/// The Burn layout loads lowercased and trimmed. A staging directory is one
-/// path segment: an empty entry, or one holding a separator, is dropped (it
-/// could never name the segment below the bundle's `{GUID}` directory).
+/// The Burn layout loads lowercased and trimmed. A staging or engine
+/// directory is one path segment: an empty entry, or one holding a
+/// separator, is dropped (it could never name the segment below the
+/// bundle's `{GUID}` directory). An empty executable extension, which every
+/// name would end with, is dropped too. An OS program root loads with `/`
+/// separators; one that does not start and end with `/`, or that is `/`
+/// alone (every program on the drive), is dropped.
 fn normalized_wix_burn_layout(layout: &WixBurnLayoutJSON) -> WixBurnLayoutJSON {
     let token = |value: &str| value.trim().to_ascii_lowercase();
-    WixBurnLayoutJSON {
-        staging_directories: layout
-            .staging_directories
+    let segments = |directories: &[String]| -> Vec<String> {
+        directories
             .iter()
             .map(|directory| token(directory))
             .filter(|directory| {
                 !directory.is_empty() && !directory.contains('/') && !directory.contains('\\')
             })
+            .collect()
+    };
+    WixBurnLayoutJSON {
+        staging_directories: segments(&layout.staging_directories),
+        engine_directories: segments(&layout.engine_directories),
+        folder_prefix: token(&layout.folder_prefix),
+        folder_suffix: token(&layout.folder_suffix),
+        executable_extensions: layout
+            .executable_extensions
+            .iter()
+            .map(|extension| token(extension))
+            .filter(|extension| !extension.is_empty())
+            .collect(),
+        executable_hash_max_bytes: layout.executable_hash_max_bytes,
+        executable_hash_looks: layout.executable_hash_looks,
+        executable_hash_look_interval_ms: layout.executable_hash_look_interval_ms,
+        executable_hash_read_slack_ms: layout.executable_hash_read_slack_ms,
+        os_program_roots: layout
+            .os_program_roots
+            .iter()
+            .map(|root| token(root).replace('\\', "/"))
+            .filter(|root| root.len() > 1 && root.starts_with('/') && root.ends_with('/'))
             .collect(),
         log_extension: token(&layout.log_extension),
         elevated_log_suffix: token(&layout.elevated_log_suffix),
@@ -9479,6 +9526,102 @@ mod tests {
         assert!(shipped.log_timestamp_digits > 0 && shipped.package_log_index_digits > 0);
         assert!(!shipped.delete_on_reboot_prefix.is_empty());
         assert!(!shipped.delete_on_reboot_suffix.is_empty());
+    }
+
+    /// FP-WIN-53: the layout folder's name wrapping, the engine directories
+    /// and the executable extensions load trimmed and lowercased, with empty
+    /// entries and multi-segment directories dropped. The shipped snapshot
+    /// wraps the GUID in braces, keeps the engine copies in `.be` and `.cr`
+    /// (both staging directories) and names `.exe` an executable.
+    #[test]
+    fn test_wix_burn_layout_folder_and_executables_are_normalized() {
+        let p = params_from_edited_snapshot(|value| {
+            value["wix_burn_layout"]["engine_directories"] =
+                serde_json::json!([" .CR ", "", "x/.be", ".BE"]);
+            value["wix_burn_layout"]["executable_extensions"] =
+                serde_json::json!([" .EXE ", "", ".Ps1"]);
+            value["wix_burn_layout"]["folder_prefix"] = serde_json::json!(" { ");
+        });
+        assert_eq!(p.wix_burn_layout.engine_directories, vec![".cr", ".be"]);
+        assert_eq!(
+            p.wix_burn_layout.executable_extensions,
+            vec![".exe", ".ps1"]
+        );
+        assert_eq!(p.wix_burn_layout.folder_prefix, "{");
+
+        let shipped = params_from_edited_snapshot(|_| {}).wix_burn_layout;
+        assert_eq!(
+            (
+                shipped.folder_prefix.as_str(),
+                shipped.folder_suffix.as_str()
+            ),
+            ("{", "}")
+        );
+        for directory in [".be", ".cr"] {
+            assert!(shipped.engine_directories.iter().any(|d| d == directory));
+        }
+        for directory in &shipped.engine_directories {
+            assert!(
+                shipped.staging_directories.contains(directory),
+                "engine directory {directory} is not a staging directory"
+            );
+        }
+        assert!(!shipped.engine_directories.iter().any(|d| d == ".ba"));
+        assert!(shipped.executable_extensions.iter().any(|e| e == ".exe"));
+        assert!(!shipped.executable_extensions.iter().any(|e| e == ".dll"));
+        // The bound covers a python.org bundle (about 25 MiB) and stays a
+        // bounded read.
+        assert!(shipped.executable_hash_max_bytes >= 32 * 1024 * 1024);
+        assert!(shipped.executable_hash_max_bytes <= 1024 * 1024 * 1024);
+        // The other file types Windows can start are programs too.
+        for extension in [".cpl", ".wsf", ".jse", ".lnk", ".psm1", ".msi", ".ps1"] {
+            assert!(
+                shipped.executable_extensions.iter().any(|e| e == extension),
+                "{extension}"
+            );
+        }
+        // The measurement's budget: within the validator's bounds, and well
+        // under the life of a layout with the reader's slack added.
+        assert!((1..=120).contains(&shipped.executable_hash_looks));
+        assert!((50..=10_000).contains(&shipped.executable_hash_look_interval_ms));
+        assert!(shipped.executable_hash_read_slack_ms <= 30_000);
+        assert!(
+            u64::from(shipped.executable_hash_looks) * shipped.executable_hash_look_interval_ms
+                + shipped.executable_hash_read_slack_ms
+                <= 20_000
+        );
+    }
+
+    /// FP-WIN-53: the OS's program directories load lowercased with `/`
+    /// separators; an entry that is not a directory below a drive's root, or
+    /// is that root itself, is dropped. The shipped snapshot names the
+    /// Windows directory as a whole, not only System32 and SysWOW64.
+    #[test]
+    fn test_wix_burn_layout_os_program_roots_are_normalized() {
+        let p = params_from_edited_snapshot(|value| {
+            value["wix_burn_layout"]["os_program_roots"] = serde_json::json!([
+                " \\Windows\\ ",
+                "/",
+                "",
+                "windows/",
+                "c:/windows/",
+                "/Apps/"
+            ]);
+        });
+        assert_eq!(
+            p.wix_burn_layout.os_program_roots,
+            vec!["/windows/", "/apps/"]
+        );
+
+        let shipped = params_from_edited_snapshot(|_| {}).wix_burn_layout;
+        assert!(
+            shipped
+                .os_program_roots
+                .iter()
+                .any(|root| root == "/windows/"),
+            "{:?}",
+            shipped.os_program_roots
+        );
     }
 
     /// The destination history's shipped values, and its normalization:

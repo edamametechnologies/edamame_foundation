@@ -9,8 +9,41 @@ use undeadlock::{CustomMutex, CustomRwLock};
 pub fn current_fim_config() -> FimConfig {
     FimConfig {
         hash_size_threshold: crate::vuln_detector_params::fim_hash_size_threshold(),
+        layout_hash_scope: Some(burn_layout_hash_scope()),
         delivery_probe_dir: delivery_probe_dir(),
         ..Default::default()
+    }
+}
+
+/// The writes outside the sensitive set that the file monitor hashes, with
+/// their writer's image: an executable in an engine directory of a WiX Burn
+/// layout directly in a Windows temp root
+/// (`vuln_detector_params::wix_burn_layout`, `os_temp_roots`' Windows
+/// markers), each read bounded by `executable_hash_max_bytes`, measured over
+/// `executable_hash_looks` looks `executable_hash_look_interval_ms` apart.
+/// The attack-pattern detector reads an executable whose content equals its
+/// writer's image as the bundle copying itself (FP-WIN-53). Both startup
+/// paths (standalone core, helper daemon) take it through
+/// [`current_fim_config`]; like the hash threshold, a published change
+/// applies at the next watcher start. The monitor uses it on Windows only.
+pub fn burn_layout_hash_scope() -> fim::FimLayoutHashScope {
+    let layout = crate::vuln_detector_params::wix_burn_layout();
+    let temp_roots = crate::vuln_detector_params::os_temp_roots();
+    fim::FimLayoutHashScope {
+        folder_prefix: layout.folder_prefix,
+        folder_suffix: layout.folder_suffix,
+        engine_directories: layout.engine_directories,
+        executable_extensions: layout.executable_extensions,
+        temp_root_markers: [
+            temp_roots.windows_user_temp_marker,
+            temp_roots.windows_system_temp_marker,
+        ]
+        .into_iter()
+        .filter(|marker| !marker.is_empty())
+        .collect(),
+        max_bytes: layout.executable_hash_max_bytes,
+        looks: layout.executable_hash_looks,
+        look_interval_ms: layout.executable_hash_look_interval_ms,
     }
 }
 
@@ -1190,6 +1223,33 @@ mod tests {
             crate::vuln_detector_params::fim_hash_size_threshold()
         );
         assert!(cfg.recursive, "default FIM config is recursive");
+        // FP-WIN-53: the Burn layout's engine copies are hashed, scoped by
+        // the params.
+        let scope = cfg.layout_hash_scope.expect("the Burn layout hash scope");
+        assert_eq!(scope, burn_layout_hash_scope());
+        assert!(scope.matches(
+            "C:\\Users\\u\\AppData\\Local\\Temp\\{76826394-CFF1-43D4-BFEE-E57D554D4E7A}\\.cr\\setup.exe"
+        ));
+        assert!(!scope.matches(
+            "C:\\Users\\u\\AppData\\Local\\Temp\\{76826394-CFF1-43D4-BFEE-E57D554D4E7A}\\.ba\\setup.exe"
+        ));
+        // The SYSTEM temp root too, and no temp root of another platform.
+        assert!(scope
+            .matches("C:\\Windows\\Temp\\{76826394-CFF1-43D4-BFEE-E57D554D4E7A}\\.be\\setup.exe"));
+        for posix in [
+            "/tmp/{76826394-CFF1-43D4-BFEE-E57D554D4E7A}/.cr/setup.exe",
+            "/private/var/folders/ab/cdef/T/{76826394-CFF1-43D4-BFEE-E57D554D4E7A}/.cr/setup.exe",
+        ] {
+            assert!(!scope.matches(posix), "{posix}");
+        }
+        // The measurement's budget is the params'.
+        let layout = crate::vuln_detector_params::wix_burn_layout();
+        assert_eq!(scope.looks, layout.executable_hash_looks);
+        assert_eq!(
+            scope.look_interval_ms,
+            layout.executable_hash_look_interval_ms
+        );
+        assert!(scope.looks > 0 && scope.look_interval_ms > 0);
     }
 
     /// The file monitor started while the capture is off: the process
