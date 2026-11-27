@@ -518,14 +518,12 @@ async fn adopt_known_models(how: Adoption<'_>) {
     )
     .await;
 
+    // The client parse, as the model's own downloads: an entry of a tolerant
+    // list this build cannot read is skipped and recorded, not a refusal of
+    // the kept copy (`threatmodels_rs::tolerant`).
     adopt(
         &flodbadd::sensitive_paths::SENSITIVE_PATHS,
-        |data| {
-            let json: flodbadd::sensitive_paths::SensitivePathsJSON = serde_json::from_str(data)?;
-            Ok(flodbadd::sensitive_paths::SensitivePathsDB::new_from_json(
-                &json,
-            ))
-        },
+        flodbadd::sensitive_paths::catalog_from_published_json,
         &how,
     )
     .await;
@@ -719,6 +717,37 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{later}` in start_in"));
             assert!(at < found, "the hold is armed before `{later}`");
         }
+    }
+
+    /// A kept copy is read as its model reads a download: the client parse of
+    /// each detection params file (`threatmodels_rs::tolerant`), so an entry
+    /// a download had skipped is skipped again at the next start, never a
+    /// refusal of the copy that sends the process back to its embedded
+    /// snapshot. Read from `adopt_known_models` in this file's source; that
+    /// each client parse skips an unreadable tolerant entry is tested beside
+    /// it.
+    #[test]
+    fn a_kept_copy_is_read_with_the_client_parse() {
+        let source = include_str!("model_copies.rs");
+        let start = source
+            .find("async fn adopt_known_models(")
+            .expect("adopt_known_models");
+        let end = source[start..]
+            .find("\n}\n")
+            .map(|end| start + end)
+            .expect("the end of adopt_known_models");
+        let body = &source[start..end];
+        for parser in [
+            "crate::vuln_detector_params::parse_params,",
+            "crate::agent_visibility_params::parse_params,",
+            "flodbadd::sensitive_paths::catalog_from_published_json,",
+        ] {
+            assert!(body.contains(parser), "`{parser}` reads its kept copy");
+        }
+        assert!(
+            !body.contains("serde_json::from_str"),
+            "no kept copy is read with a plain parse"
+        );
     }
 
     /// Every directory from the machine's ProgramData down to the copies'

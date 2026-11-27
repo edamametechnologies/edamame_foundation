@@ -103,6 +103,24 @@ pub struct SecretContentFileMatch {
     /// Same backward-compatibility default as the field above.
     #[serde(default)]
     pub unicode_smuggling: bool,
+    /// The scan ran with secret-content signatures its params could not
+    /// read (a published entry this build skipped): `secret_hits` and
+    /// `secret_labels` are a lower bound, and zero hits is not "no secret".
+    /// A relief keyed on no secret refuses such a file
+    /// ([`Self::measured_without_secret`]). Same backward-compatibility
+    /// default as the fields above, and left out of the JSON while false,
+    /// so a fully measured match serializes as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret_signatures_unmeasured: bool,
+}
+
+impl SecretContentFileMatch {
+    /// The file was read with every signature and none matched: what a
+    /// relief keyed on "no secret" may rely on. A scan that ran with
+    /// skipped signatures measured nothing of the kind.
+    pub fn measured_without_secret(&self) -> bool {
+        self.secret_hits == 0 && !self.secret_signatures_unmeasured
+    }
 }
 
 /// See `SecretContentFileMatch::unicode_smuggling`.
@@ -138,6 +156,16 @@ fn looks_like_edamame_powershell_probe_stub(basename: &str, normalized: &str) ->
 }
 
 pub fn inspect_secret_like_file(path: &str) -> Option<SecretContentFileMatch> {
+    inspect_secret_like_file_with(path, &vuln_detector_params::params())
+}
+
+/// [`inspect_secret_like_file`] with the signatures of `params`: a scan
+/// whose params skipped a signature they could not read marks its result
+/// `secret_signatures_unmeasured`.
+pub fn inspect_secret_like_file_with(
+    path: &str,
+    params: &vuln_detector_params::CveDetectionParams,
+) -> Option<SecretContentFileMatch> {
     // Extension gate FIRST, before any filesystem access. Binary/media files
     // (audio, images, video, archives, compiled artifacts, on-disk media
     // databases) never carry secret text, and probing them under TCC-protected
@@ -185,7 +213,6 @@ pub fn inspect_secret_like_file(path: &str) -> Option<SecretContentFileMatch> {
     // controls whether the `hits` weight is added once on match or once per
     // present marker (the legacy `env`-block shape). Markers and mode are
     // already lowercased by `CveDetectionParams::new_from_json`.
-    let params = vuln_detector_params::params();
     let window = params.secret_value_shape_window_bytes;
     let min_hits = params.secret_content_min_hits;
     for signature in &params.secret_content_signatures {
@@ -282,6 +309,7 @@ pub fn inspect_secret_like_file(path: &str) -> Option<SecretContentFileMatch> {
         network_command_like,
         edamame_powershell_probe_stub,
         unicode_smuggling,
+        secret_signatures_unmeasured: !params.secret_content_signatures_complete(),
     })
 }
 
@@ -1132,8 +1160,12 @@ fn scan_secret_like_files_until(
         let Some(signal) = inspect_secret_like_file(trimmed) else {
             continue;
         };
-        let has_indicator =
-            signal.secret_hits >= min_hits || signal.script_like || signal.network_command_like;
+        // A file read with skipped signatures is reported whatever it holds:
+        // its absence would read as "no secret" to the reliefs downstream.
+        let has_indicator = signal.secret_hits >= min_hits
+            || signal.script_like
+            || signal.network_command_like
+            || signal.secret_signatures_unmeasured;
         if !has_indicator {
             continue;
         }
@@ -2797,6 +2829,69 @@ mod tests {
             serde_json::to_value(&scan).unwrap(),
             serde_json::json!({ "matches": [], "truncated": true })
         );
+    }
+
+    /// A scan with params that skipped a secret signature (here: a shape this
+    /// build cannot compile) measured no "no secret": an OpenSSH key only
+    /// that signature describes reads zero hits, and the match says it was
+    /// not measured, so a relief keyed on no secret refuses it. With every
+    /// signature read, the key is found and the match is measured.
+    #[test]
+    fn a_scan_with_a_skipped_signature_is_not_a_measurement_of_no_secret() {
+        let path = unique_path("skipped_signature", "");
+        write_temp(
+            &path,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+             b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+             -----END OPENSSH PRIVATE KEY-----\n",
+        );
+        let embedded = vuln_detector_params::params_from_published_json(
+            &crate::cve_detection_params_db::CVE_DETECTION_PARAMS_DB,
+        )
+        .expect("embedded parses");
+        let measured = inspect_secret_like_file_with(&path, &embedded).expect("read");
+        assert!(
+            measured.secret_labels.contains(&"ssh".to_string()),
+            "{measured:?}"
+        );
+        assert!(!measured.secret_signatures_unmeasured);
+        assert!(!measured.measured_without_secret());
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&crate::cve_detection_params_db::CVE_DETECTION_PARAMS_DB)
+                .expect("valid JSON");
+        let ssh = value["secret_content_signatures"]
+            .as_array()
+            .and_then(|list| list.iter().position(|s| s["label"] == "ssh"))
+            .expect("the ssh signature");
+        value["secret_content_signatures"][ssh]["value_shape"] =
+            serde_json::Value::String("(unclosed".to_string());
+        let skipped = vuln_detector_params::params_from_published_json(&value.to_string())
+            .expect("the file is taken");
+        assert!(!skipped.secret_content_signatures_complete());
+        let unmeasured = inspect_secret_like_file_with(&path, &skipped).expect("read");
+        assert_eq!(unmeasured.secret_hits, 0, "{unmeasured:?}");
+        assert!(unmeasured.secret_signatures_unmeasured);
+        assert!(
+            !unmeasured.measured_without_secret(),
+            "zero hits with a skipped signature is not a measurement of no secret"
+        );
+        // A fully measured match serializes as before; the flag travels
+        // only when set, and an older match without it reads as measured.
+        let json = serde_json::to_value(&measured).expect("serializes");
+        assert!(json.get("secret_signatures_unmeasured").is_none(), "{json}");
+        let json = serde_json::to_value(&unmeasured).expect("serializes");
+        assert_eq!(
+            json["secret_signatures_unmeasured"],
+            serde_json::json!(true)
+        );
+        let older: SecretContentFileMatch = serde_json::from_value(serde_json::json!({
+            "path": path, "secret_labels": [], "secret_hits": 0,
+            "script_like": false, "network_command_like": false,
+        }))
+        .expect("an older match reads");
+        assert!(older.measured_without_secret());
+        cleanup(&path);
     }
 }
 

@@ -56,7 +56,10 @@
 //! `#[serde(default)]` fields: this model was born complete, the published
 //! JSON always contains every field, and a missing field is a publishing bug
 //! that must fail the parse (falling back to the embedded snapshot, which has
-//! all fields).
+//! all fields). Entries of a published list are read one by one where the
+//! list opts in (`threatmodels_rs::tolerant`): an entry this build cannot
+//! read is skipped and counted (`skipped_entries`), never a reason to refuse
+//! the file; a list whose entries narrow a relief stays strict.
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -112,13 +115,21 @@ pub struct CriticalSubprocessClassJSON {
 /// lowercased haystack.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AgentToolPrivilegeKeywordsJSON {
+    #[serde(deserialize_with = "tolerant::detection")]
     pub shell: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub filesystem_write: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub filesystem_read: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub browser: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub git: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub database: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub secret_access: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub network: Vec<String>,
 }
 
@@ -453,37 +464,48 @@ pub struct InstructionInventoryJSON {
     /// Subdirectories of an agent's instruction root (`~/.cursor`,
     /// `~/.claude`, ...) that hold instruction artifacts. An allowlist: only
     /// these are walked, so transcript and session stores never are.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub agent_subdirectories: Vec<InstructionDirectoryJSON>,
     /// Extensions (without the dot) of files the content drill-down may read
     /// under an instruction subdirectory: documents plus the config files a
     /// skill ships.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub artifact_extensions: Vec<String>,
     /// Extensions of the instruction documents enumerated into the inventory
     /// (a skill's bundled data, license and state files are not artifacts).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub document_extensions: Vec<String>,
     /// File names of top-level instruction files (`claude.md`,
     /// `.cursorrules`), compared lowercased; always loaded.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub toplevel_instruction_files: Vec<String>,
     /// Extensions of top-level rule files (`mdc`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub toplevel_rule_extensions: Vec<String>,
     /// Skill entry file names (`skill.md`), instruction-shaped wherever they
     /// resolve.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub skill_entry_files: Vec<String>,
     /// Directories whose whole tree is a skill package: any file under them
     /// is readable (a skill bundles scripts and fixtures the agent reads).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub skill_tree_directories: Vec<String>,
     /// Instruction roots nested under an agent's instruction root, per agent
     /// type, `/`-separated with `*` for one directory level
     /// (`local-agent-mode-sessions/skills-plugin/*/*`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub nested_roots: std::collections::BTreeMap<String, Vec<String>>,
     /// Instruction files at a workspace root.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub workspace_toplevel_files: Vec<InstructionFileJSON>,
     /// Config directories at a workspace root walked like an agent's
     /// instruction root (`.cursor`, `.claude`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub workspace_config_directories: Vec<String>,
     /// Instruction subdirectories directly under a workspace root (narrower
     /// than [`Self::agent_subdirectories`], so ordinary project docs stay
     /// out).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub workspace_subdirectories: Vec<InstructionDirectoryJSON>,
 }
 
@@ -496,16 +518,20 @@ pub struct InstructionInventoryJSON {
 pub struct InstructionReferencesJSON {
     /// Well-known instruction file names that are a reference when written
     /// with a path or as an explicit `@` mention (`agents.md`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub basenames: Vec<String>,
     /// Directory segments whose artifacts are folders (`skills/`): the folder
     /// name, or a document under it, is a reference.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub folder_segments: Vec<String>,
     /// Directory segments whose artifacts are files (`rules/`): only a
     /// document file under them is a reference.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub file_segments: Vec<String>,
     /// Extensions (without the dot) of documents a reference can name. An
     /// artifact extension outside this set is a config file a skill reads,
     /// never a reference.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub document_extensions: Vec<String>,
 }
 
@@ -544,8 +570,11 @@ pub struct VersionedBinDirectoryJSON {
 /// One list per desktop platform.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct PlatformListsJSON {
+    #[serde(deserialize_with = "tolerant::detection")]
     pub macos: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub linux: Vec<String>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub windows: Vec<String>,
 }
 
@@ -554,25 +583,31 @@ pub struct PlatformListsJSON {
 /// exactly.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AgentHarnessesJSON {
+    #[serde(deserialize_with = "tolerant::detection")]
     pub catalog: Vec<AgentHarnessJSON>,
     /// Standard per-user config locations of every harness, `$HOME`-relative
     /// and `/`-separated, with `{slug}` for the product slug
     /// (`.config/{slug}`, `AppData/Roaming/{slug}`). Checked on every
     /// platform: another platform's directory simply does not exist.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub config_directories: Vec<String>,
     /// Per-user bin directories (`$HOME`-relative) where a harness CLI may
     /// live without being on the privileged helper's `$PATH`.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub home_bin_directories: Vec<String>,
     /// Version managers' per-version bin directories, newest version name
     /// first.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub versioned_bin_directories: Vec<VersionedBinDirectoryJSON>,
     /// System package-manager bin directories searched regardless of
     /// `$PATH` (the helper runs with a minimal one), per platform.
     pub system_bin_directories: PlatformListsJSON,
     /// Extensions (without the dot) a Windows CLI name may carry, tried in
     /// order before the bare name.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub windows_binary_extensions: Vec<String>,
     /// JSON keys of an identity file that carry the identity, in order.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub identity_keys: Vec<String>,
 }
 
@@ -640,16 +675,22 @@ pub struct AgentConfinementJSON {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct HostPrivilegeJSON {
     /// Users whose session is already elevated (`root`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub elevated_users: Vec<String>,
     /// macOS groups whose members are administrators (`admin`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub macos_admin_groups: Vec<String>,
     /// Linux groups whose members may use sudo (`sudo`, `wheel`, `admin`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub linux_admin_groups: Vec<String>,
     /// Group databases (`name:passwd:gid:members`) read for memberships.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub group_files: Vec<String>,
     /// sudoers policy files scanned for a `NOPASSWD` rule.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub sudoers_files: Vec<String>,
     /// Directories whose files are sudoers drop-ins scanned the same way.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub sudoers_directories: Vec<String>,
     /// Basenames of binaries that reach root when sudo runs them without a
     /// password, whatever arguments the rule names: they open a shell, run a
@@ -658,16 +699,19 @@ pub struct HostPrivilegeJSON {
     /// listed). A passwordless rule for one of them grades as passwordless
     /// root; a rule for any other specific command is the lower "passwordless
     /// sudo for N commands" signal. Compared with the lowercased basename.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub escalatable_binaries: Vec<String>,
     /// Interpreter and toolchain families that are escalatable under a
     /// version suffix too: `python` covers `python3`, `python3.12` and
     /// `python-3.12` (digits and dots after the name, optionally after a
     /// dash). Compared with the lowercased basename.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub escalatable_binary_families: Vec<String>,
     /// Environment variables that let the caller run code inside any command
     /// (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, ...). A sudoers
     /// `Defaults env_keep` that keeps one of them makes every passwordless
     /// command root-equivalent. Compared uppercased.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub escalatable_environment_variables: Vec<String>,
 }
 
@@ -684,25 +728,32 @@ pub struct McpDiscoveryJSON {
     /// Suffixes of plugin-tree files that declare MCP servers (`mcp.json`
     /// covers `.mcp.json` and `.cursor-mcp.json`), compared with the
     /// lowercased file name.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub plugin_config_suffixes: Vec<String>,
     /// Directory names pruned from a plugin-tree walk (vendored and VCS
     /// trees that never carry a plugin's own MCP config).
     pub plugin_skip_directories: Vec<String>,
     /// Cursor plugin trees, walked for MCP configs.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub cursor_plugin_directories: Vec<String>,
     /// Claude Code installed-plugins manifests naming each installed plugin's
     /// path (its marketplace catalog is never walked blind).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub claude_code_plugin_manifests: Vec<String>,
     /// Claude Code project directories whose dash-encoded children name
     /// project roots.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub claude_code_project_directories: Vec<String>,
     /// Project-scoped MCP config files, relative to a project root.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub claude_code_project_config_files: Vec<String>,
     /// Claude Desktop extension directories.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub claude_desktop_extension_directories: Vec<String>,
     /// The manifest inside each Claude Desktop extension.
     pub claude_desktop_extension_manifest: String,
     /// OpenClaw extension directories.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub openclaw_extension_directories: Vec<String>,
     /// The manifest inside each OpenClaw extension.
     pub openclaw_extension_manifest: String,
@@ -717,14 +768,17 @@ pub struct McpDiscoveryJSON {
 pub struct McpCredentialMarkersJSON {
     /// Header names that carry a credential (`authorization`), compared whole
     /// with the lowercased header name.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub header_names: Vec<String>,
     /// Substrings of a header name that carries a credential (`api-key`,
     /// `token`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub header_needles: Vec<String>,
     /// Substrings of an environment-variable name passed to the server that
     /// make it a credential (`TOKEN`, `SECRET`). A plain substring test, unlike
     /// the `_`-bounded [`AgentVisibilityParamsJSON::agent_secret_env_key_needles`]
     /// of the component inventory.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub env_key_needles: Vec<String>,
 }
 
@@ -739,18 +793,23 @@ pub struct McpCredentialMarkersJSON {
 pub struct DelegationMarkersJSON {
     /// Tool names whose call spawns a sub-agent (`task`), compared with the
     /// lowercased tool name.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub spawn_tool_names: Vec<String>,
     /// Tool-call input keys (and top-level record keys) naming the sub-agent
     /// or delegate (`subagent_type`); their presence marks a spawn, and the
     /// first present one is the spawn reason.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub spawn_target_keys: Vec<String>,
     /// Tool-call input keys carrying the delegated goal, in order.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub spawn_goal_keys: Vec<String>,
     /// Markers of a spawn in a plain-text transcript line, compared with the
     /// lowercased line.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub text_markers: Vec<String>,
     /// Keys whose value follows them in a plain-text line and names the
     /// spawn reason, in order.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub text_reason_keys: Vec<String>,
 }
 
@@ -1051,18 +1110,24 @@ pub struct AgentVisibilityParamsJSON {
     pub transcript_secret_signatures: Vec<TranscriptSignatureJSON>,
     /// Deterministic prompt-injection bait phrase signatures for agent
     /// TRANSCRIPT text (BR-2).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub prompt_injection_signatures: Vec<TranscriptSignatureJSON>,
     /// Critical-subprocess classes for the agent subprocess visibility
     /// surface (blast-radius computation).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub agent_critical_subprocess_catalog: Vec<CriticalSubprocessClassJSON>,
     /// Needles that mark an agent environment-variable key as
     /// secret-bearing (matched uppercased).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub agent_secret_env_key_needles: Vec<String>,
     /// Model-id prefixes used to recognize an LLM model family (lowercased).
+    #[serde(deserialize_with = "tolerant::informational")]
     pub agent_model_family_prefixes: Vec<String>,
     /// Case-sensitive JSON field keys carrying the model identifier.
+    #[serde(deserialize_with = "tolerant::informational")]
     pub agent_model_field_keys: Vec<String>,
     /// Case-sensitive JSON container keys the model-id extractor descends into.
+    #[serde(deserialize_with = "tolerant::informational")]
     pub agent_model_container_keys: Vec<String>,
     /// Per-class keyword lists used to classify MCP tool privileges.
     pub agent_tool_privilege_keywords: AgentToolPrivilegeKeywordsJSON,
@@ -1071,8 +1136,10 @@ pub struct AgentVisibilityParamsJSON {
     /// Per-model USD-per-1M-token price table (agent-transcript economics).
     pub model_pricing: ModelPricingJSON,
     /// Next-step prompt templates for the augmentation path (verbatim).
+    #[serde(deserialize_with = "tolerant::informational")]
     pub augmentation_prompt_templates: Vec<AugmentationPromptTemplateJSON>,
     /// Enlightenment Coach templates (verbatim).
+    #[serde(deserialize_with = "tolerant::informational")]
     pub augmentation_coach_templates: Vec<AugmentationCoachTemplateJSON>,
     /// Unified history-retention policy for the agent history stores.
     pub history_retention: HistoryRetentionJSON,
@@ -1102,6 +1169,7 @@ pub struct AgentVisibilityParamsJSON {
     /// [`TranscriptHintsJSON`]).
     pub transcript_hints: TranscriptHintsJSON,
     /// Per agent type, its transcript store (see [`TranscriptStoreJSON`]).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub transcript_stores: std::collections::BTreeMap<String, TranscriptStoreJSON>,
     /// The transcript reader's bounds (see [`TranscriptCaptureJSON`]).
     pub transcript_capture: TranscriptCaptureJSON,
@@ -1165,6 +1233,11 @@ pub struct AgentVisibilityParams {
     pub transcript_capture: TranscriptCaptureJSON,
     /// Per agent type (lower case), its print-mode markers, as written.
     pub print_mode_markers: std::collections::BTreeMap<String, PrintModeMarkersJSON>,
+    /// The entries of the published lists these params were parsed from that
+    /// this build could not read, and skipped ([`params_from_published_json`],
+    /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
+    /// holds it to that) and for params built with `new_from_json`.
+    pub skipped_entries: Vec<tolerant::SkippedEntry>,
 }
 
 impl CloudSignature for AgentVisibilityParams {
@@ -1536,22 +1609,35 @@ impl AgentVisibilityParams {
                 .iter()
                 .map(|(agent, markers)| (agent.trim().to_ascii_lowercase(), markers.clone()))
                 .collect(),
+            skipped_entries: Vec::new(),
         }
     }
 }
 
+/// Parses a published `agent-visibility-params-db.json` the way every client
+/// path does (the embedded snapshot at start, a download): an entry of a
+/// tolerant list this build cannot read is skipped and recorded in the params
+/// (`skipped_entries`, one WARN line naming them); a missing field, or an
+/// unreadable entry of a strict list, refuses the file.
+pub fn params_from_published_json(data: &str) -> Result<AgentVisibilityParams> {
+    let (json, skipped): (AgentVisibilityParamsJSON, _) =
+        tolerant::parse_model(AGENT_VISIBILITY_PARAMS_NAME, data)?;
+    let mut params = AgentVisibilityParams::new_from_json(&json);
+    params.skipped_entries = skipped;
+    Ok(params)
+}
+
 fn build_fallback_params() -> AgentVisibilityParams {
-    let json: AgentVisibilityParamsJSON = serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB)
-        .expect("Built-in agent-visibility-params-db.json must be valid");
-    AgentVisibilityParams::new_from_json(&json)
+    params_from_published_json(&AGENT_VISIBILITY_PARAMS_DB)
+        .expect("Built-in agent-visibility-params-db.json must be valid")
 }
 
 /// The parser of the published params: the embedded snapshot's, every
-/// download's and a kept copy's.
+/// download's and a kept copy's. It is the client parse
+/// ([`params_from_published_json`]): an entry of a tolerant list this build
+/// cannot read is skipped and recorded.
 pub(crate) fn parse_params(data: &str) -> Result<AgentVisibilityParams> {
-    let json: AgentVisibilityParamsJSON = serde_json::from_str(data)
-        .with_context(|| "Failed to parse agent visibility params JSON")?;
-    Ok(AgentVisibilityParams::new_from_json(&json))
+    params_from_published_json(data)
 }
 
 lazy_static! {
@@ -1626,17 +1712,34 @@ pub fn params() -> Arc<AgentVisibilityParams> {
     PARAMS_SNAPSHOT.load().clone()
 }
 
+/// The entries of the published lists in force that this build could not
+/// read and skipped (empty while the embedded snapshot or a fully readable
+/// download is in force).
+pub fn skipped_entries() -> Vec<tolerant::SkippedEntry> {
+    PARAMS_SNAPSHOT.load().skipped_entries.clone()
+}
+
+/// [`skipped_entries`] counted per list, under this model's file name.
+pub fn skip_counts() -> Vec<tolerant::ListSkipCount> {
+    tolerant::skip_counts(
+        AGENT_VISIBILITY_PARAMS_NAME,
+        &PARAMS_SNAPSHOT.load().skipped_entries,
+    )
+}
+
 /// Installs `json` (the published `agent-visibility-params-db.json` shape)
 /// as the params every accessor reads, for offline replays that grade a
 /// candidate params file against the corpora (the params replay gate in
 /// `edamame_core/tools/params_gate`). Not a runtime override: no RPC or MCP
 /// route reaches it, the CloudModel keeps its own data, and its next update
-/// replaces the snapshot. The parse is the CloudModel's: a candidate missing
-/// a field is refused, like a published file, and the params in force stay.
+/// replaces the snapshot. The candidate is read as a client reads a
+/// published file ([`params_from_published_json`]): a missing field refuses
+/// it and the params in force stay; an unreadable entry of a tolerant list is
+/// skipped and named in [`skipped_entries`].
 pub fn install_params_snapshot_from_json(json: &str) -> Result<()> {
-    let parsed: AgentVisibilityParamsJSON = serde_json::from_str(json)
+    let params = params_from_published_json(json)
         .with_context(|| "Failed to parse candidate agent visibility params JSON")?;
-    PARAMS_SNAPSHOT.store(Arc::new(AgentVisibilityParams::new_from_json(&parsed)));
+    PARAMS_SNAPSHOT.store(Arc::new(params));
     Ok(())
 }
 
@@ -2136,11 +2239,13 @@ mod tests {
         }
     }
 
-    /// A candidate file goes through the CloudModel's parse: the embedded
+    /// A candidate file goes through the client parse: the embedded
     /// snapshot installs, and a file without one of its fields is refused
-    /// and leaves the params in force unchanged.
+    /// and leaves the params in force unchanged. Serial with every test that
+    /// stores the snapshot (a kept copy's adoption and a params refresh store
+    /// it too), or the identity this test compares moves under it.
     #[test]
-    #[serial]
+    #[serial_test::serial(store_inputs)]
     fn test_install_params_snapshot_from_json_parses_like_the_model() {
         let before = params();
         let mut value: serde_json::Value =
@@ -2787,5 +2892,180 @@ mod tests {
             status,
             UpdateStatus::Updated | UpdateStatus::NotUpdated | UpdateStatus::SkippedCustom
         ));
+    }
+
+    fn embedded_visibility_value() -> serde_json::Value {
+        serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded snapshot is valid JSON")
+    }
+
+    /// The embedded snapshot is the build's own file: the client parse skips
+    /// none of its entries.
+    #[test]
+    fn test_embedded_snapshot_parses_with_no_skipped_entry() {
+        let params =
+            params_from_published_json(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded parses");
+        assert!(
+            params.skipped_entries.is_empty(),
+            "{}",
+            tolerant::describe(&params.skipped_entries)
+        );
+        assert!(build_fallback_params().skipped_entries.is_empty());
+    }
+
+    /// A transcript store published with a finding mode this build does not
+    /// know (a value a later build adds) is skipped, not a reason to refuse
+    /// the file: the other stores and every other list apply, and the skip
+    /// is a detection entry lost (that agent's transcripts are not read).
+    /// A plain parse refuses it.
+    #[test]
+    fn test_an_unknown_enum_value_skips_its_entry() {
+        let published =
+            params_from_published_json(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded parses");
+        let mut value = embedded_visibility_value();
+        value["transcript_stores"]["codex"]["finding_mode"] = serde_json::json!("block");
+        assert!(serde_json::from_value::<AgentVisibilityParamsJSON>(value.clone()).is_err());
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert!(!params.transcript_stores.contains_key("codex"));
+        assert_eq!(
+            params.transcript_stores.len(),
+            published.transcript_stores.len() - 1
+        );
+        assert_eq!(
+            params.transcript_secret_signatures.len(),
+            published.transcript_secret_signatures.len()
+        );
+        assert_eq!(
+            params.skipped_entries,
+            vec![tolerant::SkippedEntry {
+                list: "transcript_stores".to_string(),
+                entry: "codex".to_string(),
+                class: tolerant::ListClass::Detection,
+                reason: "unknown variant, expected one of `off`, `shadow`, `alert`".to_string(),
+            }]
+        );
+    }
+
+    /// A launcher identity is read with its store: one this build cannot
+    /// read skips the whole store (detection: that agent's transcripts are
+    /// not read), never only the launcher, which would read the store's
+    /// harness started by an unmeasured image as the agent's own.
+    #[test]
+    fn test_an_unreadable_launcher_skips_its_store() {
+        let published =
+            params_from_published_json(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded parses");
+        let mut value = embedded_visibility_value();
+        value["transcript_stores"]["codex"]["launcher_identities"]
+            .as_array_mut()
+            .expect("a launcher list")
+            .push(serde_json::json!({"image": "**/launcher"}));
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert!(!params.transcript_stores.contains_key("codex"));
+        assert_eq!(
+            params.transcript_stores.len(),
+            published.transcript_stores.len() - 1
+        );
+        assert_eq!(params.skipped_entries.len(), 1);
+        assert_eq!(params.skipped_entries[0].list, "transcript_stores");
+        assert_eq!(params.skipped_entries[0].entry, "codex");
+        assert_eq!(
+            params.skipped_entries[0].class,
+            tolerant::ListClass::Detection
+        );
+    }
+
+    /// An informational list: a coach template this build cannot read is
+    /// skipped and counted; the other templates apply. (No agent-visibility
+    /// list is a relief: the agents' model traffic is also an evidence-floor
+    /// test, and the plugin directories the discovery skips bound a walk.)
+    #[test]
+    fn test_an_unreadable_informational_entry_is_skipped() {
+        let published =
+            params_from_published_json(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded parses");
+        let mut value = embedded_visibility_value();
+        value["augmentation_coach_templates"][0]
+            .as_object_mut()
+            .expect("an entry")
+            .remove("focus");
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(
+            params.augmentation_coach_templates.len(),
+            published.augmentation_coach_templates.len() - 1
+        );
+        assert_eq!(
+            tolerant::skip_counts(AGENT_VISIBILITY_PARAMS_NAME, &params.skipped_entries),
+            vec![tolerant::ListSkipCount {
+                model: AGENT_VISIBILITY_PARAMS_NAME.to_string(),
+                list: "augmentation_coach_templates".to_string(),
+                class: tolerant::ListClass::Informational,
+                skipped: 1,
+            }]
+        );
+    }
+
+    /// The guards (a list that narrows or vetoes a relief, holds the evidence
+    /// floor, feeds a record, bounds a walk) and the unclassified lists keep
+    /// the strict parse: one unreadable entry refuses the file, as a missing
+    /// field does.
+    #[test]
+    fn test_a_strict_list_or_a_missing_field_refuses_the_file() {
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(&str, Edit); 6] = [
+            // A host inside content is not declared traffic: a guard.
+            ("transcript_hints.content_input_keys", |v| {
+                v["transcript_hints"]["content_input_keys"][0] = serde_json::json!(1)
+            }),
+            // Not classified.
+            ("workspace_attribution.shell_programs", |v| {
+                v["workspace_attribution"]["shell_programs"][0] = serde_json::json!({})
+            }),
+            // Relief and an evidence-floor test (the courier to its own
+            // provider).
+            ("agent_llm_traffic", |v| {
+                let agent = v["agent_llm_traffic"]
+                    .as_object()
+                    .and_then(|m| m.keys().next().cloned())
+                    .expect("an agent");
+                v["agent_llm_traffic"][&agent]
+                    .as_object_mut()
+                    .expect("an entry")
+                    .remove("provider_endpoints");
+            }),
+            // Prices feed a budget record.
+            ("model_pricing.entries", |v| {
+                v["model_pricing"]["entries"][0] = serde_json::json!(1)
+            }),
+            // Credential evidence a relief may not override.
+            ("transcript_secret_signatures", |v| {
+                v["transcript_secret_signatures"][0] = serde_json::json!(1)
+            }),
+            // A walk bound.
+            ("mcp_discovery.plugin_skip_directories", |v| {
+                v["mcp_discovery"]["plugin_skip_directories"][0] = serde_json::json!(2)
+            }),
+        ];
+        let mut accepted = Vec::new();
+        for (name, edit) in edits {
+            let mut value = embedded_visibility_value();
+            edit(&mut value);
+            if params_from_published_json(&value.to_string()).is_ok() {
+                accepted.push(name);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "an unreadable entry of these must refuse the file: {accepted:?}"
+        );
+        for field in ["transcript_secret_signatures", "transcript_capture"] {
+            let mut value = embedded_visibility_value();
+            value
+                .as_object_mut()
+                .expect("an object")
+                .remove(field)
+                .expect("the field exists");
+            assert!(
+                params_from_published_json(&value.to_string()).is_err(),
+                "{field}"
+            );
+        }
     }
 }

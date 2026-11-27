@@ -20,8 +20,11 @@ pub struct CheckMetadata {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PlatformStringLists {
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub macos: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub linux: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub windows: Vec<String>,
 }
 
@@ -86,11 +89,17 @@ pub struct PlatformIdeExtensionHosts {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct HelperMatcherConfig {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub exact_paths: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub path_contains: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub path_starts_with: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub path_ends_with: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub compact_names: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub compact_leaf_names: Vec<String>,
     pub leaf_trusted_dir_prefixes: Vec<String>,
 }
@@ -121,26 +130,39 @@ pub struct PlatformHelperMatcherConfigs {
 /// disk is never sufficient on its own.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct BrowserDataSubtreesJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub chromium_family: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub chromium_state_files_routine: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub chromium_profile_state_volatile: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub chromium_user_data_root_markers: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub firefox_family_subtrees: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub firefox_profile_state_volatile: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub firefox_user_data_root_markers: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct BrowserAppdataUnknownWriterJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub chromium_user_data_root_markers: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub firefox_user_data_root_markers: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub chromium_process_names: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub firefox_process_names: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub directory_target_names: Vec<String>,
     /// NSS's shared certificate and key database (`~/.pki/nssdb/`, the XDG
     /// data directory's `pki/nssdb/`), as `/` fragments: a store no
     /// application's own directory holds, written by the browsers above
     /// (FP-LIN-6, 2.3.2).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub shared_nss_db_markers: Vec<String>,
 }
 
@@ -163,8 +185,11 @@ pub struct BrowserAppdataUnknownWriterJSON {
 ///   anywhere in the domain string.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CredentialHelperDestinationListJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub asn_owners: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub domain_patterns: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub ip_prefixes: Vec<String>,
 }
 
@@ -192,8 +217,11 @@ pub struct PlatformCredentialHelperRoutineDestinationsJSON {
 ///   that routinely arrive without DNS/ASN enrichment.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CloudProviderSdkDestinationListJSON {
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub asn_owners: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub domain_suffixes: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub ip_prefixes: Vec<String>,
 }
 
@@ -204,8 +232,11 @@ pub struct CloudProviderSdkDestinationListJSON {
 /// file's provider label directly to the matching destination list.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CloudProviderSdkDestinationsJSON {
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub aws: CloudProviderSdkDestinationListJSON,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub azure: CloudProviderSdkDestinationListJSON,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub gcp: CloudProviderSdkDestinationListJSON,
 }
 
@@ -319,7 +350,9 @@ pub struct StandardWebFlowJSON {
 /// graded by their normal severity rules.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CiRunnerWorkspacePathPatternsJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub path_substrings: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub suppressible_basenames: Vec<String>,
 }
 
@@ -357,20 +390,27 @@ pub struct RuntimePerfdataEntryJSON {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PlatformRuntimePerfdataPathsJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub macos: Vec<RuntimePerfdataEntryJSON>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub linux: Vec<RuntimePerfdataEntryJSON>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub windows: Vec<RuntimePerfdataEntryJSON>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ManagedTempStagingPatternsJSON {
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub suppress_path_patterns: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub demote_path_patterns: PlatformStringLists,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct TrustedBuildTempStagingJSON {
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub writer_path_patterns: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub artifact_path_patterns: PlatformStringLists,
 }
 
@@ -398,8 +438,11 @@ pub struct AppSelfTempStagingEntryJSON {
 /// See [`AppSelfTempStagingEntryJSON`] for the pair-wise semantics.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct AppSelfTempStagingJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub macos: Vec<AppSelfTempStagingEntryJSON>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub linux: Vec<AppSelfTempStagingEntryJSON>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub windows: Vec<AppSelfTempStagingEntryJSON>,
 }
 
@@ -837,23 +880,58 @@ pub fn compile_secret_key_shape(shape: &str) -> Result<Option<regex::Regex>> {
         .with_context(|| format!("invalid secret key shape {shape:?}"))
 }
 
-/// Refuses params whose value or key shapes do not compile, as a parse
-/// error: a published file with a broken shape never replaces the params in
-/// force.
-fn check_secret_content_value_shapes(json: &CveDetectionParamsJSON) -> Result<()> {
-    for signature in &json.secret_content_signatures {
-        compile_secret_value_shape(&signature.value_shape)
-            .and_then(|_| compile_secret_key_shape(&signature.key_shape))
-            .with_context(|| format!("secret_content_signatures['{}']", signature.label))?;
+/// Why a signature's value or key shape does not compile, without the
+/// shape: the reason a skipped signature is reported with.
+fn secret_content_signature_shape_problem(
+    signature: &SecretContentSignatureJSON,
+) -> std::result::Result<(), String> {
+    if compile_secret_value_shape(&signature.value_shape).is_err() {
+        return Err("value_shape does not compile".to_string());
+    }
+    if compile_secret_key_shape(&signature.key_shape).is_err() {
+        return Err("key_shape does not compile".to_string());
     }
     Ok(())
 }
 
+/// `secret_content_signatures`, a detection list read entry by entry
+/// ([`tolerant`]): a signature whose value or key shape this build's regex
+/// engine cannot compile is skipped like an unreadable one, so the other
+/// signatures and the rest of the file still apply. A plain parse (the
+/// embedded snapshot's tests) refuses it.
+fn deserialize_secret_content_signatures<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<SecretContentSignatureJSON>, D::Error> {
+    tolerant::read_checked(
+        deserializer,
+        tolerant::ListClass::Detection,
+        secret_content_signature_shape_problem,
+    )
+}
+
+/// `access_network_plumbing_ipv4_cidrs`, a relief list read entry by entry:
+/// a range that is not an IPv4 CIDR of a /16 or narrower is skipped and
+/// counted (it relieves nothing), where it used to be dropped silently.
+fn deserialize_access_network_plumbing_cidrs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    tolerant::read_checked(
+        deserializer,
+        tolerant::ListClass::Relief,
+        |cidr: &String| {
+            parse_access_network_plumbing_cidr(cidr)
+                .map(|_| ())
+                .ok_or_else(|| "not an IPv4 range of a /16 or narrower".to_string())
+        },
+    )
+}
+
 fn normalized_secret_content_signature(sig: &SecretContentSignatureJSON) -> SecretContentSignature {
-    // The parse paths refuse a shape that does not compile
-    // (`check_secret_content_value_shapes`); a caller that skipped that check
-    // gets the marker's own qualification only, which reads more, never
-    // less, than the shape would.
+    // The parse skips a signature whose shape does not compile
+    // (`deserialize_secret_content_signatures`); a caller that built the
+    // params from a struct it made itself gets the marker's own
+    // qualification only, which reads more, never less, than the shape
+    // would.
     let value_shape = match compile_secret_value_shape(&sig.value_shape) {
         Ok(shape) => shape,
         Err(e) => {
@@ -941,19 +1019,28 @@ pub struct CredentialServiceDestinationJSON {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvaluatorRoutineRewritesJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub formatter_writers: Vec<String>,
     /// Formatter invocations for a formatter run by an interpreter (prettier
     /// under `node`): the writer is generic, the session's command is not.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub formatter_commands: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub vcs_writers: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub vcs_rewrite_commands: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub editor_writers: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub snapshot_path_markers: Vec<String>,
     /// A snapshot update is a session command holding one of these words
     /// (the runner, or its last path component) and one of the flags, as
     /// whitespace-separated tokens: `npx jest src -u`, `cargo insta accept`.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub snapshot_update_runners: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub snapshot_update_flags: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub snapshot_runner_writers: Vec<String>,
 }
 
@@ -1001,6 +1088,7 @@ pub struct DevTreeMarkersJSON {
     pub cargo_build_directory: String,
     /// FP-CI-22: the image name cargo gives a compiled build script
     /// (`build-script-build`, `.exe` on Windows).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub cargo_build_script_basenames: Vec<String>,
     /// FP-CI-22: the start of the name `cargo install` gives the temporary
     /// target directory it creates (`cargo-install<random>`). The build-script
@@ -1010,19 +1098,26 @@ pub struct DevTreeMarkersJSON {
     pub cmake_cache_file: String,
     pub node_manifest_file: String,
     pub node_modules_directory: String,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub node_install_state_files: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub bun_lockfiles: Vec<String>,
     pub swiftpm_build_directory: String,
     pub swiftpm_state_file: String,
     pub swiftpm_manifest_file: String,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub bazel_workspace_files: Vec<String>,
     pub bazel_output_link: String,
     pub bazel_workspace_link_prefix: String,
     pub go_build_work_directory_prefix: String,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub go_build_action_config_files: Vec<String>,
     pub venv_config_file: String,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub venv_interpreter_directories: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub venv_library_directories: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub venv_package_directories: Vec<String>,
 }
 
@@ -1106,6 +1201,7 @@ pub struct WindowsTempPowershellStubJSON {
 ///   `<delete_on_reboot_prefix><hex><delete_on_reboot_suffix>`.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WixBurnLayoutJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub staging_directories: Vec<String>,
     pub engine_directories: Vec<String>,
     pub folder_prefix: String,
@@ -1198,8 +1294,11 @@ pub struct DestinationHistoryJSON {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformOwnedUserStoreJSON {
     pub library_root: String,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub library_state_directories: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub owner_prefixes: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub direct_owner_prefixes: Vec<String>,
 }
 
@@ -1273,7 +1372,9 @@ pub struct WalletKeyEnvNamesJSON {
 /// cached credential.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialCacheSqliteSidecarsJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
     pub dirs: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub suffixes: Vec<String>,
 }
 
@@ -1329,6 +1430,7 @@ pub struct CveDetectionParamsJSON {
     /// client's config and trust store, public keys, the AWS CLI's config):
     /// they do not count toward the breadth of a harvest reached through
     /// remembered reads.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub credential_harvest_non_secret_suffixes: Vec<String>,
     pub secret_content_scan_max_bytes: u64,
     /// How far past a secret marker its qualification and its signature's
@@ -1348,28 +1450,41 @@ pub struct CveDetectionParamsJSON {
     pub recent_sensitive_open_file_ttl_secs: u64,
     pub generic_reuse_tokens: Vec<String>,
     pub generic_application_tokens: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub init_process_names: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub ci_runner_process_name_prefixes: Vec<String>,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub ci_workspace_path_patterns: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub keychain_transactional_filename_patterns: Vec<String>,
     pub non_sensitive_browser_data_subtrees: BrowserDataSubtreesJSON,
     pub browser_appdata_unknown_writer: BrowserAppdataUnknownWriterJSON,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub build_output_tree_self_spawn_patterns: PlatformStringLists,
     pub suspicious_parent_path_patterns: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub benign_temp_artifact_suffixes: Vec<String>,
     pub application_storage_patterns: Vec<String>,
     pub credential_store_patterns: PlatformStringLists,
     pub trusted_credential_helpers: PlatformHelperMatcherConfigs,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub packaged_application_contains_patterns: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub packaged_application_starts_with_patterns: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
     pub packaged_application_ends_with_patterns: Vec<String>,
     pub managed_temp_staging_patterns: ManagedTempStagingPatternsJSON,
     pub trusted_build_temp_staging: TrustedBuildTempStagingJSON,
     pub app_self_temp_staging: AppSelfTempStagingJSON,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub package_manager_temp_path_patterns: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub package_manager_temp_writers: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub edamame_daemon_self_telemetry_writers: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub edamame_daemon_self_telemetry_install_prefixes: PlatformStringLists,
     pub cloud_provider_sdk_destinations: CloudProviderSdkDestinationsJSON,
     pub credential_native_services: std::collections::BTreeMap<String, CredentialNativeServiceJSON>,
@@ -1383,12 +1498,17 @@ pub struct CveDetectionParamsJSON {
     /// app + OS-init parent + non-credential material + zero corroboration
     /// + recognized backend); recognizing a broad CDN here is safe because
     /// it never demotes on its own.
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub software_distribution_backends: CloudProviderSdkDestinationListJSON,
     pub platform_credential_helper_routine_destinations:
         PlatformCredentialHelperRoutineDestinationsJSON,
+    #[serde(deserialize_with = "tolerant::detection_fields")]
     pub platform_metadata_endpoints: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub platform_runtime_probe_filename_patterns: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub platform_self_state_directories: PlatformStringLists,
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub platform_self_state_processes: PlatformStringLists,
     pub runtime_perfdata_paths: PlatformRuntimePerfdataPathsJSON,
     /// Informational hint to the LLM adjudicator. Per-platform process
@@ -1401,6 +1521,7 @@ pub struct CveDetectionParamsJSON {
     /// is a platform credential store AND no corroboration" as benign
     /// maintenance. NOT a deterministic suppression -- a name match
     /// alone never silences a finding.
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub known_system_daemon_credential_maintenance_hints: PlatformStringLists,
     /// Per-platform basenames of trusted OS/vendor *self-extracting
     /// installers* that unpack a worker into `%LocalAppData%\Temp\<random>\`
@@ -1416,6 +1537,7 @@ pub struct CveDetectionParamsJSON {
     /// attribution, so parent-invoker attestation is impossible; the
     /// self-containment conjunction is what keeps a same-named dropper
     /// writing elsewhere alertable. See FP-WIN-3 / FP-WIN-8.
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub trusted_self_extracting_installers: PlatformStringLists,
     /// Per-platform process basenames of trusted OS *content indexer*
     /// services (Windows Search `searchindexer.exe`/`searchprotocolhost.exe`,
@@ -1433,6 +1555,7 @@ pub struct CveDetectionParamsJSON {
     /// credential store. A same-named impostor in `%TEMP%` or an indexer
     /// touching the OS keychain / Credential Manager / keyring stays
     /// alertable. See FP-WIN-23.
+    #[serde(deserialize_with = "tolerant::relief_fields")]
     pub os_content_indexer_processes: PlatformStringLists,
     /// Path substrings that classify a file as a credential-class
     /// artifact for severity / adjudication floors. Distinct from
@@ -1455,6 +1578,7 @@ pub struct CveDetectionParamsJSON {
     pub temp_installer_shell_names: Vec<String>,
     /// Identity tokens that mark a process as a packaged developer
     /// tool (IDE / SDK / package-manager helper) for FP suppression.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub packaged_developer_tool_identity_tokens: Vec<String>,
     pub fim_hash_size_threshold: u64,
     /// Names a FIM writer carries when the kernel performed the write on
@@ -1502,6 +1626,7 @@ pub struct CveDetectionParamsJSON {
     /// as a named one is. Apple's relay and CloudKit endpoints answer from
     /// bare addresses; a multi-tenant cloud (Azure, AWS, GCP) never belongs
     /// here, any customer can rent addresses in it (2.2).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub routine_platform_asns: Vec<u32>,
     /// The transports and ports of web traffic (2.2.3): what the session
     /// classifiers count as ordinary web egress (a named destination on one
@@ -1510,6 +1635,7 @@ pub struct CveDetectionParamsJSON {
     /// Basenames (lower-cased) of the lock files an application holds open
     /// inside a profile or store it uses (LevelDB `LOCK`, Firefox
     /// `parent.lock`): the OWNS-by-lock relation (2.2).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub ownership_lock_file_names: Vec<String>,
     /// Data roots installed applications claim (see the struct docs).
     pub claimed_app_data_roots: Vec<ClaimedAppDataRootJSON>,
@@ -1592,6 +1718,7 @@ pub struct CveDetectionParamsJSON {
     /// PowerShell read-only probe verbs. Their presence in a script body
     /// marks the file as a system-probe (recon) script for the
     /// secret-content scanner.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub secret_content_powershell_probe_read_verbs: Vec<String>,
     /// PowerShell / shell verbs that disqualify a script from the benign
     /// read-only-probe classification (download, exec, registry/firewall
@@ -1599,6 +1726,7 @@ pub struct CveDetectionParamsJSON {
     pub secret_content_powershell_dangerous_verbs: Vec<String>,
     /// Secret-marker signatures (SSH/AWS/kube/git PEM headers, env
     /// `token=`/`secret=` markers) the secret-content scanner searches for.
+    #[serde(deserialize_with = "deserialize_secret_content_signatures")]
     pub secret_content_signatures: Vec<SecretContentSignatureJSON>,
     /// Per-user application data roots, relative to the profile directory
     /// (lowercase, `/`): the FIRST component below one is the directory an
@@ -1606,22 +1734,27 @@ pub struct CveDetectionParamsJSON {
     /// support/<App>/`, `appdata/roaming/<Vendor>/`, `.config/<app>/`). Read
     /// by the owned-store demotes of `token_exfiltration` and
     /// `sensitive_material_egress`.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub per_user_app_data_roots: Vec<String>,
     /// Sandboxed-application containers that mirror a user profile (see
     /// [`SandboxContainerLayoutJSON`]).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub sandbox_container_layouts: Vec<SandboxContainerLayoutJSON>,
     /// Install roots whose next path component names the installed product
     /// on Windows and Linux (`/program files/`, `/appdata/local/programs/`),
     /// found anywhere in a lowercased, `/`-separated process path.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub application_install_roots: Vec<String>,
     /// Install roots only an administrator can write to (Windows
     /// `/program files/`, `/program files (x86)/`, `/program files (arm64)/`),
     /// matched at the start of a path after its drive letter. A directory
     /// named `Temp` under one (EdgeUpdate's `Program Files (x86)/Microsoft/
     /// Temp/`) is a product's own staging area, not user-writable staging.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub admin_only_install_roots: Vec<String>,
     /// Install prefixes whose next component names the installed product
     /// (`/opt/`, `/usr/lib/`, ...), matched at the start of the path.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub application_install_prefixes: Vec<String>,
     /// Tokens that name a layout, a platform, a vendor-neutral role or a
     /// reverse-DNS prefix, never a product (`com`, `data`, `helper`,
@@ -1636,10 +1769,12 @@ pub struct CveDetectionParamsJSON {
     /// Path prefixes of operating-system SERVICE images (daemons, XPC
     /// services, the launch trampoline): `/system/library/`,
     /// `/usr/libexec/`. General-purpose tools (`/usr/bin`) are not services.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub os_service_image_path_prefixes: Vec<String>,
     /// Binary roots on the macOS sealed system volume that hold only
     /// platform daemons and helpers (`/system/library/`, `/usr/libexec/`,
     /// `/usr/sbin/`; not `/usr/bin`, which holds general-purpose tools).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub macos_sealed_system_binary_path_prefixes: Vec<String>,
     /// Process lineage agent-subtree binding: agent slug (the plugin slugs
     /// of `agent_plugin`) -> the tool names of its images (lowercase, `.exe`
@@ -1677,6 +1812,7 @@ pub struct CveDetectionParamsJSON {
     /// AFTR, the 464XLAT CLAT). A flow to one ends at the CPE / tunnel
     /// endpoint, never at a remote peer, so it is not external egress. A
     /// range wider than a /16 is ignored.
+    #[serde(deserialize_with = "deserialize_access_network_plumbing_cidrs")]
     pub access_network_plumbing_ipv4_cidrs: Vec<String>,
     /// Script / language runtimes: processes that execute code handed to
     /// them rather than act on their own behalf. Compared with a basename
@@ -1686,6 +1822,7 @@ pub struct CveDetectionParamsJSON {
     /// Path fragments (lowercase, `/`) that identify a dependency tree
     /// (`/node_modules/`, `/site-packages/`, `/.cargo/registry/`, ...),
     /// tried in order: the first one a path contains is reported.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub dependency_tree_markers: Vec<String>,
     /// Basenames (version suffix stripped) of the runtimes that drive an
     /// install: the package managers and the interpreters they hand
@@ -1693,6 +1830,7 @@ pub struct CveDetectionParamsJSON {
     pub package_manager_runtimes: Vec<String>,
     /// Lockfiles and manifests an install legitimately rewrites (lowercase
     /// basenames).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub install_artifact_basenames: Vec<String>,
     /// The bare language runtimes among `package_manager_runtimes` (`node`,
     /// `python`): they run any program, not only installs. A lineage whose
@@ -1704,16 +1842,19 @@ pub struct CveDetectionParamsJSON {
     /// file host (FP-WIN-48, 2.3.2). A host that also takes uploads (npm's
     /// registry, where `npm publish` sends a package) does not belong: an
     /// upload is the flow an anomaly must keep corroborating.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub package_index_hosts: Vec<String>,
     /// The registrable domains one service operates under (lowercase host
     /// names, two or more per family): PyPI's index `pypi.org` and its file
     /// host `pythonhosted.org` (FP-DIV-24, 2.3.2). The divergence policy reads
     /// a human's grant of one member as a grant of the others and their
     /// subdomains.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub service_host_families: Vec<Vec<String>>,
     /// Path fragments (lowercase, `/`) of global CLI install roots: npm's
     /// global prefix (`/lib/node_modules/`, Windows `/npm/node_modules/`),
     /// bun's and pnpm's global stores, pipx and uv tool environments.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub global_package_roots: Vec<String>,
     /// Developer toolchain tree markers (see [`DevTreeMarkersJSON`]).
     pub dev_tree_markers: DevTreeMarkersJSON,
@@ -1726,6 +1867,7 @@ pub struct CveDetectionParamsJSON {
     pub user_content_hosting_markers: Vec<String>,
     /// Credential class (a sensitive-paths catalog label) -> its service's
     /// destinations; see `CredentialServiceDestinationJSON`.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub credential_service_destinations: BTreeMap<String, CredentialServiceDestinationJSON>,
     /// Suffixes (lowercase) of code and persistence definitions that are
     /// never a data artifact, even where `benign_temp_artifact_suffixes`
@@ -1756,6 +1898,7 @@ pub struct CveDetectionParamsJSON {
     /// location of each agent's control config. Session transcripts,
     /// caches, history and project state under the same roots deliberately
     /// do not match. A suffix belongs to one agent.
+    #[serde(deserialize_with = "tolerant::detection")]
     pub agent_control_config_path_suffixes: BTreeMap<String, Vec<String>>,
     /// Generic certificate / legal-entity vocabulary (lowercase) dropped
     /// from a code-signing publisher's name (`Developer ID Application:
@@ -1909,6 +2052,7 @@ pub struct CveDetectionParamsJSON {
     /// interpreter running a script from a temp directory, after that
     /// process talked to a non-routine destination, is a planted credential
     /// (Frank, 2026-10-31; forecasts ANT-MAC-6, ANT-LIN-1).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub cli_credential_cache_path_suffixes: Vec<String>,
     /// `process_memory_scrape` census: shortest hex run that marks a path
     /// segment as naming one invocation (`<crate>-<hash>`, a GUID unpack
@@ -1944,15 +2088,18 @@ pub struct CveDetectionParamsJSON {
     /// project's measurement surface: bytecode and tool caches
     /// (`__pycache__`, `.pytest_cache`) and installed packages
     /// (`site-packages`, `node_modules`), tests they ship included.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub measurement_derived_directory_segments: Vec<String>,
     /// Words of a declared task that make it measurement work (`test`,
     /// `coverage`, `fixture`, ...): such a task may touch the surface.
     /// Matched as substrings by 2.1.0 and earlier clients ("latest" holds
     /// "test"); later clients read `measurement_intent_words` instead.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub measurement_intent_tokens: Vec<String>,
     /// Whole words that name measurement work in a declared task (`test`,
     /// `spec`, `coverage`, the test runners' names). Whole words only:
     /// "latest", "inspect" and "specific" name no test.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub measurement_intent_words: Vec<String>,
     /// Verbs that ask for measurement-surface edits when they precede an
     /// intent word in the same clause ("fix the failing tests").
@@ -2003,14 +2150,17 @@ pub struct CveDetectionParamsJSON {
     /// The SSH client's own host-key state (`~/.ssh/known_hosts`): a human
     /// who authorizes an SSH connection authorizes the client reading and
     /// updating these. Never private keys.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub ssh_client_state_files: Vec<String>,
     /// Process names of git when it starts the SSH client as its transport
     /// (`git`, `git-lfs`): the parent of an ssh session that serves a clone,
     /// fetch or push.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub git_ssh_parent_process_names: Vec<String>,
     /// The commands git asks the remote end to run over SSH
     /// (`git-upload-pack`, `git-receive-pack`, ...): an ssh command line that
     /// names one is git's transport.
+    #[serde(deserialize_with = "tolerant::relief")]
     pub git_ssh_remote_commands: Vec<String>,
     /// A CLI's own SQLite sidecars in its credential cache directory (see
     /// [`CredentialCacheSqliteSidecarsJSON`]).
@@ -2018,12 +2168,15 @@ pub struct CveDetectionParamsJSON {
     /// Hosts the divergence correlation plane never counts as unexplained
     /// egress, by class with the ports each covers (see
     /// [`DivergenceInfrastructureEndpointClassJSON`]).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub divergence_infrastructure_endpoints: Vec<DivergenceInfrastructureEndpointClassJSON>,
     /// Agent harness output-capture files (see
     /// [`AgentHarnessOutputCaptureJSON`]).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub agent_harness_output_capture: Vec<AgentHarnessOutputCaptureJSON>,
     /// Agent harness bookkeeping files under the temp root (see
     /// [`AgentHarnessTempFileJSON`]).
+    #[serde(deserialize_with = "tolerant::relief")]
     pub agent_harness_temp_files: Vec<AgentHarnessTempFileJSON>,
     /// Wallet-key environment variable names (see [`WalletKeyEnvNamesJSON`]).
     pub wallet_key_env_names: WalletKeyEnvNamesJSON,
@@ -2444,6 +2597,16 @@ pub struct CveDetectionParams {
     /// held at the validator's lower bounds
     /// (`normalized_destination_history`).
     pub destination_history: DestinationHistoryJSON,
+    /// The entries of the published lists these params were parsed from that
+    /// this build could not read, and skipped ([`params_from_published_json`],
+    /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
+    /// holds it to that) and for params built with `new_from_json`.
+    pub skipped_entries: Vec<tolerant::SkippedEntry>,
+    /// How many published `secret_content_signatures` entries the parse did
+    /// not keep, counted from the document itself (the published list's
+    /// length less the signatures read), independently of the path a skip
+    /// is recorded under. Zero for params built with `new_from_json`.
+    pub secret_content_signatures_skipped: usize,
 }
 
 impl CloudSignature for CveDetectionParams {
@@ -3922,33 +4085,83 @@ impl CveDetectionParams {
             },
             wix_burn_layout: normalized_wix_burn_layout(&json.wix_burn_layout),
             destination_history: normalized_destination_history(&json.destination_history),
+            skipped_entries: Vec::new(),
+            secret_content_signatures_skipped: 0,
         }
     }
 
     pub fn check_metadata(&self, check_name: &str) -> Option<&CheckMetadata> {
         self.checks.get(check_name)
     }
+
+    /// Every published `secret_content_signatures` entry was read: a
+    /// content scan with these params that finds no secret measured that no
+    /// signature matches. With one skipped, it did not.
+    /// Read two ways, either of which makes the list incomplete: the
+    /// published list was longer than what was read
+    /// (`secret_content_signatures_skipped`, counted whatever path a skip is
+    /// recorded under), or a skip is recorded under the list's path.
+    pub fn secret_content_signatures_complete(&self) -> bool {
+        self.secret_content_signatures_skipped == 0
+            && !self
+                .skipped_entries
+                .iter()
+                .any(|entry| entry.list == SECRET_CONTENT_SIGNATURES_LIST)
+    }
+}
+
+/// The published path of the secret-content signature list, as a skip
+/// records it.
+const SECRET_CONTENT_SIGNATURES_LIST: &str = "secret_content_signatures";
+
+/// Parses a published `cve-detection-params-db.json` the way every client
+/// path does (the embedded snapshot at start, a download, a replay's
+/// candidate): an entry of a tolerant list this build cannot read is skipped
+/// and recorded in the params (`skipped_entries`, one WARN line naming them);
+/// a missing field, or an unreadable entry of a strict list, refuses the
+/// file.
+pub fn params_from_published_json(data: &str) -> Result<CveDetectionParams> {
+    let (json, skipped): (CveDetectionParamsJSON, _) =
+        tolerant::parse_model(CVE_PARAMS_NAME, data)?;
+    let mut params = CveDetectionParams::new_from_json(&json);
+    params.skipped_entries = skipped;
+    params.secret_content_signatures_skipped = published_secret_content_signature_count(data)
+        .map_or(
+            // The document read whole a moment ago; a count that cannot be
+            // taken is not read as "every signature kept".
+            1,
+            |published| published.saturating_sub(json.secret_content_signatures.len()),
+        );
+    Ok(params)
+}
+
+/// The number of `secret_content_signatures` entries the document publishes,
+/// readable or not (each entry skipped unread).
+fn published_secret_content_signature_count(data: &str) -> Option<usize> {
+    #[derive(Deserialize)]
+    struct PublishedSignatures {
+        secret_content_signatures: Vec<serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<PublishedSignatures>(data)
+        .ok()
+        .map(|published| published.secret_content_signatures.len())
 }
 
 fn build_fallback_params() -> CveDetectionParams {
     // CVE_DETECTION_PARAMS_DB is now an obfuscated Lazy<String>; deref
     // through the Lazy to get a `&str` for from_str.
-    let json: CveDetectionParamsJSON = serde_json::from_str(&CVE_DETECTION_PARAMS_DB)
-        .expect("Built-in cve-detection-params-db.json must be valid");
-    check_secret_content_value_shapes(&json)
-        .expect("Built-in cve-detection-params-db.json value shapes must compile");
-    CveDetectionParams::new_from_json(&json)
+    params_from_published_json(&CVE_DETECTION_PARAMS_DB)
+        .expect("Built-in cve-detection-params-db.json must be valid")
 }
 
 /// The parser of the published params: the embedded snapshot's, every
-/// download's and a kept copy's. A file whose value or key shapes do not
-/// compile is refused as a parse error
-/// (`check_secret_content_value_shapes`).
+/// download's and a kept copy's. It is the client parse
+/// ([`params_from_published_json`]): an entry of a tolerant list this build
+/// cannot read is skipped and recorded (a signature whose value or key shape
+/// does not compile included), anything else that does not read refuses the
+/// file.
 pub(crate) fn parse_params(data: &str) -> Result<CveDetectionParams> {
-    let json: CveDetectionParamsJSON =
-        serde_json::from_str(data).with_context(|| "Failed to parse CVE params JSON")?;
-    check_secret_content_value_shapes(&json)?;
-    Ok(CveDetectionParams::new_from_json(&json))
+    params_from_published_json(data)
 }
 
 lazy_static! {
@@ -4086,6 +4299,37 @@ pub fn params() -> Arc<CveDetectionParams> {
     PARAMS_SNAPSHOT.load().clone()
 }
 
+/// The entries of the published lists in force that this build could not
+/// read and skipped (empty while the embedded snapshot or a fully readable
+/// download is in force).
+pub fn skipped_entries() -> Vec<tolerant::SkippedEntry> {
+    PARAMS_SNAPSHOT.load().skipped_entries.clone()
+}
+
+/// [`skipped_entries`] counted per list, under this model's file name.
+pub fn skip_counts() -> Vec<tolerant::ListSkipCount> {
+    tolerant::skip_counts(CVE_PARAMS_NAME, &PARAMS_SNAPSHOT.load().skipped_entries)
+}
+
+/// The params in force read every secret-content signature
+/// ([`CveDetectionParams::secret_content_signatures_complete`]).
+pub fn secret_content_signatures_complete() -> bool {
+    PARAMS_SNAPSHOT.load().secret_content_signatures_complete()
+}
+
+/// The entries of the published params in force in this process that it
+/// could not read and skipped, per model and list: the detector params, the
+/// agent visibility params and the sensitive-path catalog. Empty while every
+/// model in force is the embedded snapshot or a fully readable download.
+/// Every target: the detector status reports it; the desktop coverage
+/// snapshot (`sensor_coverage`) carries it from the helper.
+pub fn published_params_skip_counts() -> Vec<tolerant::ListSkipCount> {
+    let mut counts = skip_counts();
+    counts.extend(crate::agent_visibility_params::skip_counts());
+    counts.extend(flodbadd::sensitive_paths::skip_counts());
+    counts
+}
+
 /// Hands the sensors (flodbadd: in the helper on the app path, in the daemon
 /// standalone) the params they read: the ownership lock-file names the
 /// capture records on a session for the detector's OWNS-by-lock relation
@@ -4112,13 +4356,14 @@ pub fn sync_capture_params() {
 /// candidate params file against the FP and attack corpora
 /// (`edamame_core/tools/fp_loop`). Not a runtime override: no RPC or MCP
 /// route reaches it, the CloudModel keeps its own data, and its next update
-/// replaces the snapshot. Born-complete rules apply: a candidate missing a
-/// field is refused, like a published file.
+/// replaces the snapshot. A candidate is read as a client reads a
+/// published file ([`params_from_published_json`]): a missing field refuses
+/// it, an unreadable entry of a tolerant list is skipped and named in the
+/// log and in [`skipped_entries`].
 pub fn install_params_snapshot_from_json(json: &str) -> Result<()> {
-    let parsed: CveDetectionParamsJSON =
-        serde_json::from_str(json).with_context(|| "Failed to parse candidate CVE params JSON")?;
-    check_secret_content_value_shapes(&parsed)?;
-    put_in_force(CveDetectionParams::new_from_json(&parsed));
+    let params = params_from_published_json(json)
+        .with_context(|| "Failed to parse candidate CVE params JSON")?;
+    put_in_force(params);
     crate::switch_hold::store_inputs_changed();
     Ok(())
 }
@@ -6880,9 +7125,10 @@ mod tests {
     /// leave its markers counting alone, silently.
     #[test]
     fn test_secret_content_value_shapes_are_published_and_compile() {
+        // A plain parse reads every list strictly: it refuses a shape that
+        // does not compile.
         let json = serde_json::from_str::<CveDetectionParamsJSON>(&CVE_DETECTION_PARAMS_DB)
-            .expect("embedded snapshot parses");
-        check_secret_content_value_shapes(&json).expect("embedded value shapes compile");
+            .expect("embedded snapshot parses and its value shapes compile");
         let params = CveDetectionParams::new_from_json(&json);
         assert_eq!(
             params.secret_content_signatures.len(),
@@ -6929,21 +7175,60 @@ mod tests {
         assert!(params.secret_value_shape_window_bytes > 0);
     }
 
-    /// A published file whose value shape does not compile is refused like a
-    /// parse error: the params in force stay.
+    /// A published signature whose value or key shape this build cannot
+    /// compile is skipped: the file is taken, the other signatures apply, and
+    /// the skip is recorded as a detection entry lost. A plain parse refuses
+    /// it, so the embedded snapshot cannot carry one.
     #[test]
-    fn test_a_value_shape_that_does_not_compile_is_refused() {
-        let mut value: serde_json::Value =
-            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
-        value["secret_content_signatures"][1]["value_shape"] =
-            serde_json::Value::String("(unclosed".to_string());
-        let json: CveDetectionParamsJSON =
-            serde_json::from_value(value.clone()).expect("shape is a string");
-        assert!(check_secret_content_value_shapes(&json).is_err());
-        assert!(install_params_snapshot_from_json(&value.to_string()).is_err());
-        // The parser of the embedded snapshot, every download and a kept
-        // copy refuses it too.
-        assert!(parse_params(&value.to_string()).is_err());
+    fn test_a_shape_that_does_not_compile_skips_its_signature() {
+        let published =
+            params_from_published_json(&CVE_DETECTION_PARAMS_DB).expect("embedded snapshot parses");
+        for (index, field, reason) in [
+            (1, "value_shape", "value_shape does not compile"),
+            (2, "key_shape", "key_shape does not compile"),
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+            value["secret_content_signatures"][index][field] =
+                serde_json::Value::String("(unclosed".to_string());
+            assert!(serde_json::from_value::<CveDetectionParamsJSON>(value.clone()).is_err());
+            let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+            // The parser of the embedded snapshot, every download and a kept
+            // copy reads it the same way.
+            let kept = parse_params(&value.to_string()).expect("the kept copy is taken");
+            assert_eq!(kept.skipped_entries, params.skipped_entries);
+            assert_eq!(
+                params.secret_content_signatures.len(),
+                published.secret_content_signatures.len() - 1
+            );
+            assert_eq!(
+                params.skipped_entries,
+                vec![tolerant::SkippedEntry {
+                    list: "secret_content_signatures".to_string(),
+                    entry: index.to_string(),
+                    class: tolerant::ListClass::Detection,
+                    reason: reason.to_string(),
+                }]
+            );
+            // The rest of the file applies.
+            assert_eq!(params.checks.len(), published.checks.len());
+            assert_eq!(
+                params.generic_reuse_tokens.len(),
+                published.generic_reuse_tokens.len()
+            );
+            // The scan knows it ran without a signature, by the count as by
+            // the recorded path: either alone makes the list incomplete.
+            assert_eq!(params.secret_content_signatures_skipped, 1);
+            assert!(!params.secret_content_signatures_complete());
+            let mut path_lost = params.clone();
+            path_lost.skipped_entries.clear();
+            assert!(
+                !path_lost.secret_content_signatures_complete(),
+                "a skip recorded under another path still leaves the list incomplete"
+            );
+        }
+        assert_eq!(published.secret_content_signatures_skipped, 0);
+        assert!(published.secret_content_signatures_complete());
     }
 
     /// The nested grading is published at `count` (measured, not
@@ -8529,9 +8814,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&CVE_DETECTION_PARAMS_DB)
             .expect("embedded snapshot is valid JSON");
         edit(&mut value);
-        let json: CveDetectionParamsJSON =
-            serde_json::from_value(value).expect("edited snapshot must parse");
-        CveDetectionParams::new_from_json(&json)
+        params_from_published_json(&value.to_string()).expect("edited snapshot must parse")
     }
 
     /// The per-user store ownership lists load lowercased with `/`
@@ -8964,7 +9247,8 @@ mod tests {
     }
 
     /// Plumbing ranges parse as strict CIDRs; anything else, or anything
-    /// wider than a /16, is ignored rather than read as "not external".
+    /// wider than a /16, is skipped (and counted) rather than read as "not
+    /// external".
     #[test]
     fn test_access_network_plumbing_ranges() {
         let p = params_from_edited_snapshot(|value| {
@@ -8980,6 +9264,15 @@ mod tests {
         assert_eq!(
             p.access_network_plumbing_ipv4_ranges,
             vec![(0xC000_0000, 0xFFFF_FFF8), (0xC633_6401, 0xFFFF_FFFF)]
+        );
+        assert_eq!(
+            tolerant::skip_counts(CVE_PARAMS_NAME, &p.skipped_entries),
+            vec![tolerant::ListSkipCount {
+                model: CVE_PARAMS_NAME.to_string(),
+                list: "access_network_plumbing_ipv4_cidrs".to_string(),
+                class: tolerant::ListClass::Relief,
+                skipped: 4,
+            }]
         );
         for (address, plumbing) in [
             ([192, 0, 0, 0], true),
@@ -10022,5 +10315,331 @@ mod tests {
             None,
             None
         ));
+    }
+
+    fn embedded_params_value() -> serde_json::Value {
+        serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("embedded snapshot is valid JSON")
+    }
+
+    /// Removes the field a JSON pointer names (`/a/b`).
+    fn remove_at(value: &mut serde_json::Value, pointer: &str) {
+        let (parent, field) = pointer.rsplit_once('/').expect("a pointer");
+        value
+            .pointer_mut(parent)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("an object")
+            .remove(field)
+            .expect("the field exists");
+    }
+
+    /// The embedded snapshot is the build's own file: every entry of it must
+    /// be readable by this build, so the client parse skips nothing. A
+    /// build whose snapshot has an unreadable entry is a build defect.
+    #[test]
+    fn test_embedded_snapshot_parses_with_no_skipped_entry() {
+        let params = params_from_published_json(&CVE_DETECTION_PARAMS_DB).expect("parses");
+        assert!(
+            params.skipped_entries.is_empty(),
+            "{}",
+            tolerant::describe(&params.skipped_entries)
+        );
+        assert!(build_fallback_params().skipped_entries.is_empty());
+    }
+
+    /// A relief list: an unreadable entry is skipped (it relieves nothing),
+    /// the other entries of the list and the rest of the file apply, and the
+    /// count names the list. A list of a struct several fields hold takes
+    /// the class its holder gives.
+    #[test]
+    fn test_an_unreadable_relief_entry_is_skipped_and_the_others_apply() {
+        let published = params_from_published_json(&CVE_DETECTION_PARAMS_DB).expect("parses");
+        let mut value = embedded_params_value();
+        remove_at(
+            &mut value,
+            "/app_self_temp_staging/windows/0/writer_path_patterns",
+        );
+        value["trusted_self_extracting_installers"]["windows"][1] =
+            serde_json::json!({"basename": "wixstdba.exe"});
+        value["routine_platform_asns"][0] = serde_json::json!(-1);
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+
+        assert_eq!(
+            params.app_self_temp_staging.windows.len(),
+            published.app_self_temp_staging.windows.len() - 1
+        );
+        assert_eq!(
+            params.app_self_temp_staging.windows[0].name,
+            published.app_self_temp_staging.windows[1].name
+        );
+        assert_eq!(
+            params.trusted_self_extracting_installers.windows,
+            vec!["dismhost.exe".to_string()]
+        );
+        assert_eq!(
+            params.routine_platform_asns.len(),
+            published.routine_platform_asns.len() - 1
+        );
+        // The rest of the file applies.
+        assert_eq!(
+            params.secret_content_signatures.len(),
+            published.secret_content_signatures.len()
+        );
+        assert_eq!(
+            params.app_self_temp_staging.macos.len(),
+            published.app_self_temp_staging.macos.len()
+        );
+
+        let count = |list: &str| tolerant::ListSkipCount {
+            model: CVE_PARAMS_NAME.to_string(),
+            list: list.to_string(),
+            class: tolerant::ListClass::Relief,
+            skipped: 1,
+        };
+        assert_eq!(
+            tolerant::skip_counts(CVE_PARAMS_NAME, &params.skipped_entries),
+            vec![
+                count("app_self_temp_staging.windows"),
+                count("routine_platform_asns"),
+                count("trusted_self_extracting_installers.windows"),
+            ]
+        );
+        let reasons: std::collections::BTreeMap<&str, (&str, &str)> = params
+            .skipped_entries
+            .iter()
+            .map(|e| (e.list.as_str(), (e.entry.as_str(), e.reason.as_str())))
+            .collect();
+        assert_eq!(
+            reasons["app_self_temp_staging.windows"],
+            ("0", "missing field `writer_path_patterns`")
+        );
+        assert_eq!(
+            reasons["trusted_self_extracting_installers.windows"],
+            ("1", "invalid type, expected a string")
+        );
+        assert_eq!(
+            reasons["routine_platform_asns"],
+            ("0", "invalid value, expected u32")
+        );
+    }
+
+    /// A detection list: an unreadable entry is skipped and counted as a
+    /// detection entry lost, under the list's own path, whether the list
+    /// carries the class or inherits it from its holder.
+    #[test]
+    fn test_an_unreadable_detection_entry_is_skipped_and_counted() {
+        let mut value = embedded_params_value();
+        value["cli_credential_cache_path_suffixes"][0] = serde_json::json!(["/.aws/credentials"]);
+        value["platform_metadata_endpoints"]["linux"][2] = serde_json::json!(169);
+        value["agent_control_config_path_suffixes"]["claude_code"] =
+            serde_json::json!([{"suffix": "/.claude/settings.json"}]);
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        let lists: Vec<(String, tolerant::ListClass, usize)> =
+            tolerant::skip_counts(CVE_PARAMS_NAME, &params.skipped_entries)
+                .into_iter()
+                .map(|c| (c.list, c.class, c.skipped))
+                .collect();
+        assert_eq!(
+            lists,
+            vec![
+                (
+                    "agent_control_config_path_suffixes".to_string(),
+                    tolerant::ListClass::Detection,
+                    1
+                ),
+                (
+                    "cli_credential_cache_path_suffixes".to_string(),
+                    tolerant::ListClass::Detection,
+                    1
+                ),
+                (
+                    "platform_metadata_endpoints.linux".to_string(),
+                    tolerant::ListClass::Detection,
+                    1
+                ),
+            ]
+        );
+        assert!(!params
+            .agent_control_config_path_suffixes
+            .contains_key("claude_code"));
+        let skipped_key = params
+            .skipped_entries
+            .iter()
+            .find(|e| e.list == "agent_control_config_path_suffixes")
+            .expect("recorded");
+        assert_eq!(skipped_key.entry, "claude_code");
+    }
+
+    /// A guard list keeps the strict parse: one unreadable entry refuses the
+    /// whole file, as before, so no relief is widened and no floor condition
+    /// lost by an entry this build cannot read. A guard is a list whose
+    /// entries narrow or veto a relief, hold the evidence floor, bound the
+    /// host (a privacy prompt, a load), or whose empty value means "no
+    /// restriction"; a list read both as detection and as one of these is a
+    /// guard. So does a list of a struct held without a class, and a list
+    /// left unclassified.
+    #[test]
+    fn test_an_unreadable_guard_entry_refuses_the_file() {
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(&str, Edit); 27] = [
+            (
+                "trusted_credential_helpers.*.leaf_trusted_dir_prefixes (empty = no restriction)",
+                |v| {
+                    v["trusted_credential_helpers"]["macos"]["leaf_trusted_dir_prefixes"][0] =
+                        serde_json::json!({"prefix": "/system/library/"})
+                },
+            ),
+            ("temp_installer_shell_names (relief and guard)", |v| {
+                v["temp_installer_shell_names"][0] = serde_json::json!(1)
+            }),
+            (
+                "measurement_authoring_verbs (grants, and prohibits negated)",
+                |v| v["measurement_authoring_verbs"][0] = serde_json::json!(null),
+            ),
+            (
+                "suspicious_parent_path_patterns (detection, veto, floor)",
+                |v| v["suspicious_parent_path_patterns"][0] = serde_json::json!({"p": "/tmp/"}),
+            ),
+            ("credential_class_path_patterns (floor)", |v| {
+                v["credential_class_path_patterns"][0] = serde_json::json!(2)
+            }),
+            ("system_binary_path_roots (floor)", |v| {
+                v["system_binary_path_roots"][0] = serde_json::json!(3)
+            }),
+            ("wallet_key_env_names.prefixes (veto)", |v| {
+                v["wallet_key_env_names"]["prefixes"][0] = serde_json::json!(["SOLANA"])
+            }),
+            (
+                "secret_content_scan_excluded_path_patterns (host bound)",
+                |v| v["secret_content_scan_excluded_path_patterns"][0] = serde_json::json!(4),
+            ),
+            ("secret_content_script_extensions (veto)", |v| {
+                v["secret_content_script_extensions"][0] = serde_json::json!(5)
+            }),
+            ("measurement_test_directory_segments (veto)", |v| {
+                v["measurement_test_directory_segments"][0] = serde_json::json!(6)
+            }),
+            ("sensitive_material_labels (veto)", |v| {
+                v["sensitive_material_labels"][0] = serde_json::json!(7)
+            }),
+            ("system_binary_path_excludes", |v| {
+                v["system_binary_path_excludes"][0] = serde_json::json!(7)
+            }),
+            ("owned_store_generic_tokens", |v| {
+                v["owned_store_generic_tokens"][0] = serde_json::json!({"token": "app"})
+            }),
+            ("claimed_app_data_roots", |v| {
+                remove_at(v, "/claimed_app_data_roots/0/owners")
+            }),
+            ("ownership_lock_store_bounds", |v| {
+                v["ownership_lock_store_bounds"]["shared_data_roots"][0] = serde_json::json!(null)
+            }),
+            ("adjudication_pinned_write_labels", |v| {
+                v["adjudication_pinned_write_labels"][0] = serde_json::json!(false)
+            }),
+            ("credential_store_patterns (held without a class)", |v| {
+                v["credential_store_patterns"]["macos"][0] = serde_json::json!(1)
+            }),
+            ("checks (unclassified)", |v| {
+                remove_at(v, "/checks/token_exfiltration/severity")
+            }),
+            // An agent's code signers grant its identity and name a renamed
+            // copy of it: both ways.
+            ("agent_code_signers (identity)", |v| {
+                v["agent_code_signers"]["claude_code"]
+                    .as_array_mut()
+                    .expect("a signer list")
+                    .push(serde_json::json!({"team_id": "TEAM"}))
+            }),
+            // A runtime switch in a process's environment vetoes the
+            // identity: a guard.
+            ("agent_runtime_switches (veto)", |v| {
+                v["agent_runtime_switches"]["cursor"]
+                    .as_array_mut()
+                    .expect("a switch list")
+                    .push(serde_json::json!(1))
+            }),
+            (
+                "session_binding_ide_extension_host_identities (identity)",
+                |v| {
+                    v["session_binding_ide_extension_host_identities"]["macos"]
+                        .as_array_mut()
+                        .expect("a host list")
+                        .push(serde_json::json!({"image": "Host"}))
+                },
+            ),
+            // A platform list is a switch.
+            ("session_binding_tool_call_platforms (switch)", |v| {
+                v["session_binding_tool_call_platforms"]
+                    .as_array_mut()
+                    .expect("a platform list")
+                    .push(serde_json::json!(1))
+            }),
+            ("transcript_write_trust_platforms (switch)", |v| {
+                v["transcript_write_trust_platforms"]
+                    .as_array_mut()
+                    .expect("a platform list")
+                    .push(serde_json::json!(1))
+            }),
+            ("divergence_nested_scope_mode (a mode, not a list)", |v| {
+                v["divergence_nested_scope_mode"] = serde_json::json!("block")
+            }),
+            // In an engine directory only a copy of the writer's image is
+            // relieved: a skipped one moves its files to the clean-room
+            // branch, which relieves any non-program.
+            ("wix_burn_layout.engine_directories (guard)", |v| {
+                v["wix_burn_layout"]["engine_directories"]
+                    .as_array_mut()
+                    .expect("a directory list")
+                    .push(serde_json::json!(1))
+            }),
+            // A program is relieved only as a copy of its writer: a skipped
+            // extension lets a program pass as a non-program.
+            ("wix_burn_layout.executable_extensions (guard)", |v| {
+                v["wix_burn_layout"]["executable_extensions"]
+                    .as_array_mut()
+                    .expect("an extension list")
+                    .push(serde_json::json!(1))
+            }),
+            // An image below an OS program root is never a bundle: a veto.
+            ("wix_burn_layout.os_program_roots (veto)", |v| {
+                v["wix_burn_layout"]["os_program_roots"]
+                    .as_array_mut()
+                    .expect("a root list")
+                    .push(serde_json::json!(1))
+            }),
+        ];
+        let mut accepted = Vec::new();
+        for (name, edit) in edits {
+            let mut value = embedded_params_value();
+            edit(&mut value);
+            if params_from_published_json(&value.to_string()).is_ok() {
+                accepted.push(name);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "an unreadable entry of these must refuse the file: {accepted:?}"
+        );
+    }
+
+    /// A missing field refuses the file, a list or not, at any level that is
+    /// not inside a list entry.
+    #[test]
+    fn test_a_missing_field_refuses_the_file() {
+        for pointer in [
+            "/secret_content_signatures",
+            "/fim_hash_size_threshold",
+            "/trusted_self_extracting_installers/windows",
+            "/app_self_temp_staging/linux",
+            "/destination_history/established_enabled",
+            "/non_sensitive_browser_data_subtrees/chromium_family",
+        ] {
+            let mut value = embedded_params_value();
+            remove_at(&mut value, pointer);
+            assert!(
+                params_from_published_json(&value.to_string()).is_err(),
+                "{pointer}: a missing field must refuse the file"
+            );
+        }
     }
 }

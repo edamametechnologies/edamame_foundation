@@ -293,16 +293,34 @@ impl TreeWalker {
         };
         result.git_index_stat_clean = entry.stat_matches(&metadata);
         if result.git_index_stat_clean {
-            result.tracked_content_secret_hits =
-                crate::secret_content_scan::inspect_secret_like_file(&path.to_string_lossy())
-                    .map(|m| m.secret_hits)
-                    .or_else(|| {
-                        // `inspect_secret_like_file` returns `None` both for
-                        // "unreadable / gated" and for a readable file with
-                        // nothing to report. Only the second is a measurement.
-                        scan_measured_clean(path).then_some(0)
-                    });
+            result.tracked_content_secret_hits = tracked_content_secret_hits(
+                crate::secret_content_scan::inspect_secret_like_file(&path.to_string_lossy()),
+                crate::vuln_detector_params::secret_content_signatures_complete(),
+                || scan_measured_clean(path),
+            );
         }
+    }
+}
+
+/// The secret-signature hits a tracked checkout's content was measured
+/// with, or `None` when it was not measured: the file was unreadable or
+/// gated, or the params in force skipped a secret signature they could not
+/// read, so zero hits would not mean no secret (the checkout exemption
+/// refuses unmeasured content). `inspect_secret_like_file` returns `None`
+/// both for "unreadable / gated" and for a readable file with nothing to
+/// report; `measured_clean` tells the second apart.
+fn tracked_content_secret_hits(
+    inspected: Option<crate::secret_content_scan::SecretContentFileMatch>,
+    signatures_complete: bool,
+    measured_clean: impl FnOnce() -> bool,
+) -> Option<usize> {
+    if !signatures_complete {
+        return None;
+    }
+    match inspected {
+        Some(found) if found.secret_signatures_unmeasured => None,
+        Some(found) => Some(found.secret_hits),
+        None => measured_clean().then_some(0),
     }
 }
 
@@ -1152,5 +1170,43 @@ mod tests {
             serde_json::to_value(&batch).unwrap(),
             serde_json::json!({ "attestations": [], "truncated": true })
         );
+    }
+
+    /// The tracked checkout's content is a measurement only when every
+    /// secret signature was read: with one skipped it is unmeasured (`None`),
+    /// whatever the scan found, and the checkout exemption refuses it.
+    #[test]
+    fn tracked_content_is_unmeasured_when_a_signature_was_skipped() {
+        let found =
+            |hits: usize, unmeasured: bool| crate::secret_content_scan::SecretContentFileMatch {
+                path: "/repo/.env".to_string(),
+                secret_labels: Vec::new(),
+                secret_hits: hits,
+                script_like: false,
+                network_command_like: false,
+                edamame_powershell_probe_stub: false,
+                unicode_smuggling: false,
+                secret_signatures_unmeasured: unmeasured,
+            };
+        assert_eq!(
+            tracked_content_secret_hits(Some(found(0, false)), true, || true),
+            Some(0)
+        );
+        assert_eq!(
+            tracked_content_secret_hits(Some(found(2, false)), true, || true),
+            Some(2)
+        );
+        assert_eq!(tracked_content_secret_hits(None, true, || true), Some(0));
+        assert_eq!(tracked_content_secret_hits(None, true, || false), None);
+        // A skipped signature: unmeasured, never zero.
+        assert_eq!(
+            tracked_content_secret_hits(Some(found(0, true)), true, || true),
+            None
+        );
+        assert_eq!(
+            tracked_content_secret_hits(Some(found(0, false)), false, || true),
+            None
+        );
+        assert_eq!(tracked_content_secret_hits(None, false, || true), None);
     }
 }
