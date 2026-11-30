@@ -16,7 +16,16 @@
 //!
 //! Both standalone core and the helper daemon converge on these functions per
 //! the Standalone vs Helper Dispatch Pattern.
+//!
+//! The CLI is a program the account chose (it is resolved from the account's
+//! own install locations), so both disciplines run it, and the terminal that
+//! hosts a fix run, as the account that owns the home, never as root or
+//! SYSTEM: [`crate::account_session`] names that account or refuses before
+//! anything is resolved, written or started, and every later step (the CLI's
+//! search, `HOME`, the run's files) takes the home the decision returned,
+//! never the path the caller gave.
 
+use crate::account_session::{launch_for_home, AccountLaunch, StartKind};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -306,37 +315,6 @@ fn ps_single_quote(s: &str) -> String {
     crate::runner_cli::pwsh_single_quoted(s)
 }
 
-/// When running as root (`uid == 0`, the helper daemon / a sudo'd standalone
-/// posture), return the uid that owns `home` -- i.e. the human operator whose
-/// GUI session we must cross back into to open a terminal. Returns `None` when
-/// we are already the (non-root) interactive user, in which case the launch
-/// happens directly in the current session.
-#[cfg(unix)]
-fn root_target_uid(home: Option<&Path>) -> Option<u32> {
-    root_target_ids(home).map(|(uid, _)| uid)
-}
-
-/// Root helper case: `(uid, gid)` of the operator that owns `home`. `None`
-/// when not root or home metadata is unavailable. Used by both the interactive
-/// terminal launcher and the non-interactive insight spawn (so Claude/Codex
-/// can read the user's keychain / config instead of failing as root).
-#[cfg(unix)]
-fn root_target_ids(home: Option<&Path>) -> Option<(u32, u32)> {
-    use std::os::unix::fs::MetadataExt;
-    if unsafe { libc::getuid() } != 0 {
-        return None;
-    }
-    let home = home?;
-    let meta = std::fs::metadata(home).ok()?;
-    Some((meta.uid(), meta.gid()))
-}
-
-/// Account name for `USER` / `LOGNAME` when dropping to the home owner.
-#[cfg(unix)]
-fn user_name_for_uid(uid: u32) -> Option<String> {
-    uzers::get_user_by_uid(uid).map(|u| u.name().to_string_lossy().to_string())
-}
-
 /// Format a failed insight CLI exit so operators see useful diagnostics.
 /// Many agent CLIs print auth/flag errors on stdout and leave stderr empty;
 /// always include both streams (truncated) plus the binary path.
@@ -374,13 +352,22 @@ fn format_insight_cli_failure(
 /// `User=root` systemd unit (Linux) are all OUTSIDE the operator's GUI session,
 /// so each platform crosses back into it:
 ///
-/// - **macOS**: `launchctl asuser <uid> /usr/bin/open -a Terminal <script>`
-///   (root daemon -> Aqua session); a direct `open` when already the user.
-/// - **Linux**: a detected terminal emulator, via `sudo -u <user> env
-///   DISPLAY=.. XAUTHORITY=..` when root; a direct launch when already the user.
-/// - **Windows**: `WTSQueryUserToken` + `CreateProcessAsUserW` into
-///   `winsta0\default` when running as SYSTEM; a `CREATE_NEW_CONSOLE` spawn when
-///   `WTSQueryUserToken` is denied (the standalone-user case).
+/// - **macOS**: `launchctl asuser <uid> sudo -H -u <account> open -a Terminal
+///   <script>` when root (the account's Aqua session, as the account); a
+///   direct `open` when the process is the account. An `open` that does not
+///   accept the request (no desktop session of the account) is an error.
+/// - **Linux**: a detected terminal emulator, via `sudo -u <account> env
+///   DISPLAY=.. XAUTHORITY=..` when root, every program by its absolute system
+///   path; a direct launch when the process is the account.
+/// - **Windows**: from a service, `CreateProcessAsUserW` with the logon token
+///   of a session the account is connected to, into that session's
+///   `winsta0\default`; no such session refuses the run. A
+///   `CREATE_NEW_CONSOLE` spawn when the process is the account itself and
+///   not elevated.
+///
+/// The account is the home's owner ([`crate::account_session`]); a home of
+/// root, of a system account or of no account is refused, and every later
+/// step uses the account's home from the decision.
 ///
 /// The prompt is written to a file and read back by the launcher script, so it
 /// never crosses a command line. Returns an [`AgentCliFixSpawn`] whose `pid` is
@@ -393,6 +380,12 @@ pub fn run_agent_cli_fix_interactive(
     prompt: &str,
     home: Option<&Path>,
 ) -> Result<AgentCliFixSpawn> {
+    // Decided first: who the terminal and the CLI run as, and the home every
+    // later step uses. Refused before anything is resolved, written or
+    // started; the caller's `home` is not read again.
+    let launch = launch_for_home(home, StartKind::Window)
+        .map_err(|e| anyhow!("Interactive fix run not started: {e}"))?;
+    let home = launch.home.as_deref();
     let binary = require_agent_cli_binary(agent_type, home)?;
     let workspace = Path::new(workspace_path);
     if !workspace.is_dir() {
@@ -441,6 +434,7 @@ pub fn run_agent_cli_fix_interactive(
         slug: &slug,
         ts,
         home,
+        run_as: &launch.run_as,
     })?;
 
     info!(
@@ -468,12 +462,11 @@ struct LaunchCtx<'a> {
     run_dir: &'a Path,
     slug: &'a str,
     ts: u64,
-    // Operator home: the macOS/Linux launchers read it to chown launch artifacts
-    // and resolve the target uid for root->session crossing. The Windows launcher
-    // crosses into the active console session via its user token (WTSQueryUserToken)
-    // rather than a home path, so it never reads this field.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    // The account's home: every launcher writes its launch script under it,
+    // created as the home's owner (`user_home_fs`).
     home: Option<&'a Path>,
+    /// Who the terminal and the CLI run as.
+    run_as: &'a crate::account_session::RunAs,
 }
 
 /// Write a POSIX `#!/bin/bash` launcher script that `cd`s into the workspace,
@@ -511,21 +504,25 @@ fn write_posix_launch_script(ctx: &LaunchCtx, ext: &str) -> Result<PathBuf> {
 fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
     let script = write_posix_launch_script(&ctx, "command")?;
     let script_str = script.to_string_lossy().to_string();
-    // Cross into the user's Aqua session when running as root (helper daemon).
-    let uid = root_target_uid(ctx.home);
-    let mut cmd = std::process::Command::new(if uid.is_some() {
-        "/bin/launchctl"
-    } else {
-        "/usr/bin/open"
-    });
-    if let Some(uid) = uid {
-        cmd.arg("asuser").arg(uid.to_string()).arg("/usr/bin/open");
-    }
+    // As the account, in its Aqua session.
+    let mut cmd = crate::account_session::macos_open_command(ctx.run_as);
     cmd.arg("-a").arg("Terminal").arg(&script_str);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| anyhow!("Failed to open Terminal: {}", e))?;
-    Ok(child.id())
+    let pid = child.id();
+    // `open` returns once LaunchServices accepted or refused the request; a
+    // refusal (no desktop session of the account) is an error, not a run.
+    let status = child
+        .wait()
+        .map_err(|e| anyhow!("Failed to open Terminal: {}", e))?;
+    if !status.success() {
+        return Err(anyhow!(
+            "Terminal not opened: {}",
+            crate::account_session::macos_open_failure(ctx.run_as, status)
+        ));
+    }
+    Ok(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -536,40 +533,45 @@ fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
         anyhow!("No terminal emulator found (tried x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, alacritty, xterm)")
     })?;
 
-    let mut cmd = if root_target_uid(ctx.home).is_some() {
-        // root -> user's graphical session: sudo -u <user> env DISPLAY/XAUTHORITY.
-        let user = ctx
-            .home
-            .and_then(user_name_from_home)
-            .ok_or_else(|| anyhow!("Cannot resolve target user for interactive launch"))?;
-        let display = detect_user_display().unwrap_or_else(|| ":0".to_string());
-        let mut c = std::process::Command::new("sudo");
-        c.arg("-u")
-            .arg(&user)
-            .arg("env")
-            .arg(format!("DISPLAY={}", display));
-        if let Some(home) = ctx.home {
-            let xauth = home.join(".Xauthority");
+    let mut cmd = match ctx.run_as {
+        crate::account_session::UnixRunAs::Account(account) => {
+            // root -> the account's graphical session, as the account:
+            // sudo -u <account> env DISPLAY/XAUTHORITY. Every program by its
+            // absolute system path: a root process may carry a user's PATH.
+            let system = |name: &str| {
+                crate::account_session::linux_system_binary(name)
+                    .ok_or_else(|| anyhow!("{name} not found in the system directories"))
+            };
+            let display = detect_user_display().unwrap_or_else(|| ":0".to_string());
+            let mut c = std::process::Command::new(system("sudo")?);
+            c.arg("-u")
+                .arg(&account.name)
+                .arg("--")
+                .arg(system("env")?)
+                .arg(format!("DISPLAY={}", display));
+            let xauth = account.home.join(".Xauthority");
             if xauth.is_file() {
                 c.arg(format!("XAUTHORITY={}", xauth.to_string_lossy()));
             }
+            c.arg(&term_bin).arg(exec_flag).arg(&script_str);
+            c
         }
-        c.arg(term_bin).arg(exec_flag).arg(&script_str);
-        c
-    } else {
-        let mut c = std::process::Command::new(term_bin);
-        c.arg(exec_flag).arg(&script_str);
-        c
+        crate::account_session::UnixRunAs::Process => {
+            let mut c = std::process::Command::new(&term_bin);
+            c.arg(exec_flag).arg(&script_str);
+            c
+        }
     };
     let child = cmd
         .spawn()
-        .map_err(|e| anyhow!("Failed to launch terminal '{}': {}", term_bin, e))?;
+        .map_err(|e| anyhow!("Failed to launch terminal '{}': {}", term_bin.display(), e))?;
     Ok(child.id())
 }
 
-/// First installed terminal emulator + its "run this command" flag.
+/// First installed terminal emulator (its absolute path in the system
+/// directories) and its "run this command" flag.
 #[cfg(target_os = "linux")]
-fn detect_linux_terminal() -> Option<(&'static str, &'static str)> {
+fn detect_linux_terminal() -> Option<(PathBuf, &'static str)> {
     const CANDIDATES: &[(&str, &str)] = &[
         ("x-terminal-emulator", "-e"),
         ("gnome-terminal", "--"),
@@ -578,31 +580,9 @@ fn detect_linux_terminal() -> Option<(&'static str, &'static str)> {
         ("alacritty", "-e"),
         ("xterm", "-e"),
     ];
-    CANDIDATES
-        .iter()
-        .find(|(bin, _)| which_in_path(bin).is_some())
-        .map(|(bin, flag)| (*bin, *flag))
-}
-
-/// Locate an executable on `$PATH` plus the usual absolute fallbacks a minimal
-/// root systemd `PATH` might omit.
-#[cfg(target_os = "linux")]
-fn which_in_path(bin: &str) -> Option<PathBuf> {
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let p = dir.join(bin);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    for fixed in ["/usr/bin", "/bin", "/usr/local/bin"] {
-        let p = Path::new(fixed).join(bin);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    CANDIDATES.iter().find_map(|(bin, flag)| {
+        crate::account_session::linux_system_binary(bin).map(|path| (path, *flag))
+    })
 }
 
 /// Best-effort DISPLAY for the active graphical session (via logind), so a root
@@ -620,12 +600,13 @@ fn detect_user_display() -> Option<String> {
     crate::console_user::pick_console_display(&crate::console_user::enumerate_sessions())
 }
 
-/// Resolve the account name that owns `home` (the target of `sudo -u`).
-#[cfg(target_os = "linux")]
-fn user_name_from_home(home: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata(home).ok()?.uid();
-    uzers::get_user_by_uid(uid).map(|u| u.name().to_string_lossy().to_string())
+/// The launch script's line that reads the seeded prompt back from its file
+/// (`quoted_path`, already quoted for PowerShell). The file is UTF-8 without a
+/// byte order mark, which Windows PowerShell 5.1 reads in the ANSI code page
+/// unless told otherwise.
+#[cfg(any(target_os = "windows", test))]
+fn prompt_read_line(quoted_path: &str) -> String {
+    format!("$EdamamePrompt = Get-Content -Raw -Encoding UTF8 -LiteralPath {quoted_path}")
 }
 
 #[cfg(target_os = "windows")]
@@ -638,10 +619,7 @@ fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
         invoke.push(' ');
         invoke.push_str(&ps_single_quote(a));
     }
-    let prompt_read = format!(
-        "$EdamamePrompt = Get-Content -Raw -LiteralPath {}",
-        ps_single_quote(&ctx.prompt_path.to_string_lossy())
-    );
+    let prompt_read = prompt_read_line(&ps_single_quote(&ctx.prompt_path.to_string_lossy()));
     let call = if ctx.prompt_via == "stdin" {
         format!("$EdamamePrompt | {}", invoke)
     } else {
@@ -661,25 +639,36 @@ fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
         0o755,
     )?;
     let script_str = script.to_string_lossy().to_string();
-    let workspace_str = ctx.workspace.to_string_lossy().to_string();
-    let cmdline = format!(
-        "powershell.exe -NoExit -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-        script_str
-    );
+    let powershell =
+        crate::account_session::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe");
 
-    // SYSTEM (helper service) -> active console session via a duplicated user
-    // token. When WTSQueryUserToken is denied we are already the interactive
-    // user (standalone posture), so fall back to a plain new-console spawn.
-    match launch_in_active_session_windows(&cmdline, &workspace_str) {
-        Ok(pid) => Ok(pid),
-        Err(e) => {
-            info!(
-                "Interactive launch: session-crossing unavailable ({}); spawning in current session",
-                e
+    match ctx.run_as {
+        // A service (the helper as SYSTEM): the account's own logon token, in
+        // the account's own session. Never the service's identity.
+        crate::account_session::RunAs::Session { account, token } => {
+            let cmdline = format!(
+                "powershell.exe -NoExit -NoProfile -ExecutionPolicy Bypass -File {}",
+                crate::account_session::quote_windows_arg(&script_str)
             );
+            let pid = crate::account_session::spawn_in_session(
+                token,
+                &powershell,
+                &cmdline,
+                ctx.workspace,
+                true,
+            )
+            .map_err(|e| anyhow!("Failed to open a PowerShell window for {}: {}", account, e))?;
+            info!(
+                "Interactive launch for {} in session {}",
+                account, token.session_id
+            );
+            Ok(pid)
+        }
+        // The process is the account itself (a posture run by the user).
+        crate::account_session::RunAs::Process => {
             use std::os::windows::process::CommandExt;
             const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            let child = std::process::Command::new("powershell.exe")
+            let child = std::process::Command::new(&powershell)
                 .args([
                     "-NoExit",
                     "-NoProfile",
@@ -697,105 +686,11 @@ fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
     }
 }
 
-/// Launch `cmdline` in the active console session's `winsta0\default` desktop
-/// using the console user's duplicated primary token. Only succeeds for a
-/// caller holding `SeTcbPrivilege` (SYSTEM); returns `Err` otherwise so the
-/// caller can fall back to a same-session spawn.
-#[cfg(target_os = "windows")]
-fn launch_in_active_session_windows(cmdline: &str, workdir: &str) -> Result<u32> {
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
-    };
-    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
-    use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
-        STARTUPINFOW,
-    };
-
-    unsafe {
-        let session_id = WTSGetActiveConsoleSessionId();
-        if session_id == 0xFFFF_FFFF {
-            return Err(anyhow!("No active console session"));
-        }
-        let mut user_token = HANDLE(std::ptr::null_mut());
-        WTSQueryUserToken(session_id, &mut user_token)
-            .map_err(|e| anyhow!("WTSQueryUserToken failed: {}", e))?;
-
-        // Duplicate into a primary token usable by CreateProcessAsUserW.
-        let mut primary = HANDLE(std::ptr::null_mut());
-        let dup = DuplicateTokenEx(
-            user_token,
-            TOKEN_ALL_ACCESS,
-            None,
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary,
-        );
-        let _ = CloseHandle(user_token);
-        dup.map_err(|e| anyhow!("DuplicateTokenEx failed: {}", e))?;
-
-        // User environment block so PATH etc. resolve for the launched agent.
-        let mut env_block: *mut core::ffi::c_void = std::ptr::null_mut();
-        let have_env = CreateEnvironmentBlock(&mut env_block, Some(primary), false).is_ok();
-
-        let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-        let workdir_wide: Vec<u16> = workdir.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut desktop: Vec<u16> = "winsta0\\default"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(desktop.as_mut_ptr()),
-            ..Default::default()
-        };
-        let mut pi = PROCESS_INFORMATION::default();
-
-        let mut flags = CREATE_NEW_CONSOLE;
-        if have_env {
-            flags |= CREATE_UNICODE_ENVIRONMENT;
-        }
-
-        let result = CreateProcessAsUserW(
-            Some(primary),
-            PCWSTR::null(),
-            Some(PWSTR(cmd_wide.as_mut_ptr())),
-            None,
-            None,
-            false,
-            flags,
-            if have_env {
-                Some(env_block as *const core::ffi::c_void)
-            } else {
-                None
-            },
-            PCWSTR(workdir_wide.as_ptr()),
-            &si,
-            &mut pi,
-        );
-
-        if have_env {
-            let _ = DestroyEnvironmentBlock(env_block);
-        }
-        let _ = CloseHandle(primary);
-
-        match result {
-            Ok(()) => {
-                let pid = pi.dwProcessId;
-                let _ = CloseHandle(pi.hThread);
-                let _ = CloseHandle(pi.hProcess);
-                Ok(pid)
-            }
-            Err(e) => Err(anyhow!("CreateProcessAsUserW failed: {}", e)),
-        }
-    }
-}
-
-fn configure_command(command: &mut Command, home: Option<&Path>) {
+fn configure_command(
+    command: &mut Command,
+    home: Option<&Path>,
+    run_as: &crate::account_session::RunAs,
+) {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -811,20 +706,24 @@ fn configure_command(command: &mut Command, home: Option<&Path>) {
             }
         }
     }
-    // Helper daemon runs as root/SYSTEM. Drop to the operator that owns
-    // `home` so the CLI can read user auth (keychain, ~/.claude, etc.).
-    // Without this, Claude/Codex often exit 1 with an empty stderr.
+    // A root process (the helper, a root posture) runs the CLI as the
+    // account that owns `home`, with that account's uid and primary group
+    // from the user database (supplementary groups are dropped with the
+    // uid). The CLI then reads the account's own auth (keychain, ~/.claude).
     #[cfg(unix)]
-    if let Some((uid, gid)) = root_target_ids(home) {
-        command.uid(uid);
-        command.gid(gid);
-        if let Some(name) = user_name_for_uid(uid) {
-            command.env("USER", &name);
-            command.env("LOGNAME", &name);
-        }
+    if let crate::account_session::UnixRunAs::Account(account) = run_as {
+        command.uid(account.uid);
+        command.gid(account.gid);
+        command.env("USER", &account.name);
+        command.env("LOGNAME", &account.name);
     }
+    // On Windows this path is the process running as the account itself;
+    // a service runs the CLI through `run_insight_in_session` instead.
     #[cfg(target_os = "windows")]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    {
+        let _ = run_as;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
 }
 
 /// Run a read-only, ephemeral insight generation through the detected agent
@@ -835,8 +734,39 @@ pub async fn run_agent_cli_insight(
     prompt: &str,
     home: Option<&Path>,
 ) -> Result<String> {
-    let binary = require_agent_cli_binary(agent_type, home)?;
-    run_agent_cli_insight_with_binary(agent_type, &binary, prompt, home).await
+    let prepared = prepare_agent_cli(agent_type, home, StartKind::Background)?;
+    run_prepared_agent_cli_insight(agent_type, prepared, prompt).await
+}
+
+/// A decided and resolved agent CLI run: who it runs as, the home every later
+/// step uses, and the CLI found from that home.
+pub struct PreparedCli {
+    pub launch: AccountLaunch,
+    pub binary: PathBuf,
+}
+
+/// Decide who runs the agent CLI for `home` ([`crate::account_session`]),
+/// then find the CLI from the home the decision returned, never from `home`
+/// itself. Blocking file probes: the helper calls it on its blocking pool.
+pub fn prepare_agent_cli(
+    agent_type: &str,
+    home: Option<&Path>,
+    kind: StartKind,
+) -> Result<PreparedCli> {
+    prepare_agent_cli_with(agent_type, home, kind, require_agent_cli_binary)
+}
+
+/// [`prepare_agent_cli`] with the CLI lookup given, so a test can see the
+/// home the lookup receives.
+fn prepare_agent_cli_with(
+    agent_type: &str,
+    home: Option<&Path>,
+    kind: StartKind,
+    resolve: impl FnOnce(&str, Option<&Path>) -> Result<PathBuf>,
+) -> Result<PreparedCli> {
+    let launch = launch_for_home(home, kind).map_err(|e| anyhow!("Agent CLI not started: {e}"))?;
+    let binary = resolve(agent_type, launch.home.as_deref())?;
+    Ok(PreparedCli { launch, binary })
 }
 
 /// [`resolve_agent_cli_binary`], or the error an insight or fix run gives
@@ -847,15 +777,14 @@ pub fn require_agent_cli_binary(agent_type: &str, home: Option<&Path>) -> Result
         .ok_or_else(|| anyhow!("No CLI detected for agent type '{}'", agent_type))
 }
 
-/// [`run_agent_cli_insight`] through a `binary` the caller already resolved
-/// ([`require_agent_cli_binary`]).
-pub async fn run_agent_cli_insight_with_binary(
+/// [`run_agent_cli_insight`] for a run [`prepare_agent_cli`] decided and
+/// resolved: the CLI runs as the decided account, with the decided home.
+pub async fn run_prepared_agent_cli_insight(
     agent_type: &str,
-    binary: &Path,
+    prepared: PreparedCli,
     prompt: &str,
-    home: Option<&Path>,
 ) -> Result<String> {
-    let binary = binary.to_path_buf();
+    let PreparedCli { launch, binary } = prepared;
     let args = insight_args(agent_type);
     if args.is_empty() {
         return Err(anyhow!(
@@ -863,15 +792,33 @@ pub async fn run_agent_cli_insight_with_binary(
             agent_type
         ));
     }
+    let home = launch.home;
+    let run_as = launch.run_as;
 
     info!(
         "Running agent-CLI insight via {} ({} bytes of prompt)",
         binary.display(),
         prompt.len()
     );
+    #[cfg(target_os = "windows")]
+    let run_as = match run_as {
+        crate::account_session::RunAs::Session { account, token } => {
+            info!(
+                "Agent-CLI insight for {} in session {}",
+                account, token.session_id
+            );
+            let workdir = home
+                .clone()
+                .unwrap_or_else(crate::account_session::windows_dir);
+            let (status, stdout, stderr) =
+                run_insight_in_session(token, &binary, &args, prompt, workdir).await?;
+            return insight_text(agent_type, &binary, &status, &stdout, &stderr);
+        }
+        process => process,
+    };
     let mut command = Command::new(&binary);
     command.args(&args);
-    configure_command(&mut command, home);
+    configure_command(&mut command, home.as_deref(), &run_as);
 
     let mut child = command
         .spawn()
@@ -899,17 +846,24 @@ pub async fn run_agent_cli_insight_with_binary(
     .map_err(|e| anyhow!("Agent CLI insight failed: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    insight_text(agent_type, &binary, &output.status, &stdout, &stderr)
+}
+
+/// The model's answer from a finished insight run, or the run's failure.
+fn insight_text(
+    agent_type: &str,
+    binary: &Path,
+    status: &std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String> {
+    if !status.success() {
         return Err(anyhow!(format_insight_cli_failure(
-            &binary,
-            &output.status,
-            &stdout,
-            &stderr,
+            binary, status, stdout, stderr,
         )));
     }
-
-    let text = parse_agent_cli_output(agent_type, &stdout);
+    let text = parse_agent_cli_output(agent_type, stdout);
     if text.trim().is_empty() {
         return Err(anyhow!(
             "Agent CLI {} produced no extractable output (stdout truncated): {}",
@@ -918,6 +872,53 @@ pub async fn run_agent_cli_insight_with_binary(
         ));
     }
     Ok(text)
+}
+
+/// Windows, from a service: the insight run with the account's session token,
+/// in its session, with no window; the prompt on stdin, both output streams
+/// captured.
+#[cfg(target_os = "windows")]
+async fn run_insight_in_session(
+    token: crate::account_session::SessionToken,
+    binary: &Path,
+    args: &[String],
+    prompt: &str,
+    workdir: PathBuf,
+) -> Result<(std::process::ExitStatus, String, String)> {
+    use std::os::windows::process::ExitStatusExt;
+    let (application, command_line) = crate::account_session::windows_command_line(
+        binary,
+        args,
+        &crate::account_session::system_dir(),
+    )
+    .map_err(|e| anyhow!("Agent CLI not started: {e}"))?;
+    let input = prompt.as_bytes().to_vec();
+    let captured = tokio::task::spawn_blocking(move || {
+        crate::account_session::run_in_session_captured(
+            &token,
+            &application,
+            &command_line,
+            &workdir,
+            input,
+            Duration::from_secs(INSIGHT_TIMEOUT_SECS),
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("Agent CLI insight failed: {}", e))?
+    .map_err(|e| match e {
+        crate::account_session::CaptureError::TimedOut => anyhow!(
+            "Agent CLI insight timed out after {}s",
+            INSIGHT_TIMEOUT_SECS
+        ),
+        crate::account_session::CaptureError::Failed(reason) => {
+            anyhow!("Agent CLI insight failed: {}", reason)
+        }
+    })?;
+    Ok((
+        std::process::ExitStatus::from_raw(captured.exit_code),
+        String::from_utf8_lossy(&captured.stdout).to_string(),
+        String::from_utf8_lossy(&captured.stderr).to_string(),
+    ))
 }
 
 /// Extract the model's text answer from the CLI's structured stdout.
@@ -1116,14 +1117,64 @@ mod tests {
 
     #[test]
     fn interactive_fix_rejects_undetected_agent() {
-        let err = run_agent_cli_fix_interactive(
-            "hermes",
-            "/tmp",
-            "fix it",
-            Some(Path::new("/nonexistent")),
+        // The process's own home passes the account check; the agent has no
+        // CLI. (As root, as some CI runs, the planted home is root's, and on
+        // Windows a temporary directory is no profile: the check refuses
+        // first.)
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_agent_cli_fix_interactive("hermes", "/tmp", "fix it", Some(dir.path()))
+            .unwrap_err()
+            .to_string();
+        if running_as_root() || cfg!(target_os = "windows") {
+            assert!(err.contains("not started"), "got: {err}");
+            return;
+        }
+        assert!(err.contains("No CLI detected"), "got: {err}");
+    }
+
+    fn running_as_root() -> bool {
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        return unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        return false;
+    }
+
+    #[test]
+    fn the_prompt_is_read_back_as_utf8() {
+        let line = prompt_read_line("'C:\\Users\\a\\p.prompt.txt'");
+        assert!(
+            line.contains("Get-Content -Raw -Encoding UTF8 -LiteralPath"),
+            "{line}"
+        );
+        assert!(line.ends_with("'C:\\Users\\a\\p.prompt.txt'"), "{line}");
+    }
+
+    /// Windows PowerShell 5.1 reads a UTF-8 file without a byte order mark in
+    /// the ANSI code page unless told otherwise: the launcher's line reads a
+    /// non-ASCII prompt back unchanged.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_non_ascii_prompt_reads_back_unchanged_in_windows_powershell() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt =
+            "R\u{e9}sum\u{e9}: \u{e9}t\u{e9} \u{fc} \u{6f22}\u{5b57} \u{2018}quoted\u{2019}";
+        let input = dir.path().join("p.prompt.txt");
+        let output = dir.path().join("out.txt");
+        std::fs::write(&input, prompt.as_bytes()).unwrap();
+        let script = format!(
+            "{}; [IO.File]::WriteAllText({}, $EdamamePrompt, (New-Object System.Text.UTF8Encoding $false))",
+            prompt_read_line(&ps_single_quote(&input.to_string_lossy())),
+            ps_single_quote(&output.to_string_lossy())
+        );
+        let status = std::process::Command::new(
+            crate::account_session::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"),
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("No CLI detected"), "got: {}", err);
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), prompt);
     }
 
     #[test]
@@ -1155,12 +1206,133 @@ mod tests {
         );
     }
 
+    /// A home root owns is refused before the CLI starts, whoever runs the
+    /// test (a developer, or CI as root).
     #[cfg(unix)]
-    #[test]
-    fn root_target_ids_none_when_not_root() {
-        // Unit tests do not run as uid 0; privilege drop must be a no-op.
-        if unsafe { libc::getuid() } != 0 {
-            assert!(root_target_ids(Some(Path::new("/tmp"))).is_none());
+    #[tokio::test]
+    async fn insight_refuses_a_root_home_before_the_cli_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let cli = dir.path().join("claude");
+        std::fs::write(
+            &cli,
+            format!("#!/bin/sh\ntouch '{}'\necho '{{}}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut looked_up = false;
+        let err = match prepare_agent_cli_with(
+            "claude_code",
+            Some(Path::new("/")),
+            StartKind::Background,
+            |_, _| {
+                looked_up = true;
+                Ok(cli.clone())
+            },
+        ) {
+            Ok(prepared) => run_prepared_agent_cli_insight("claude_code", prepared, "p")
+                .await
+                .unwrap_err(),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("Agent CLI not started"), "{err}");
+        assert!(err.to_string().contains("belongs to root"), "{err}");
+        assert!(!looked_up, "the CLI was looked up for a root home");
+        assert!(!marker.exists(), "the CLI started for a root home");
+    }
+
+    /// A link the caller names, resolved by the check: the CLI is looked up
+    /// in the directory the check resolved, and runs with it as `HOME`, even
+    /// when the link points elsewhere by the time the CLI starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_takes_the_home_the_check_resolved() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // As root a planted directory is root's: refused, covered above.
+            return;
         }
+        let dir = tempfile::tempdir().unwrap();
+        let (real, other, link) = (
+            dir.path().join("real"),
+            dir.path().join("other"),
+            dir.path().join("link"),
+        );
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let seen = dir.path().join("seen-home");
+        let cli = dir.path().join("claude");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$HOME\" > '{}'\necho '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut lookup_home = None;
+        let prepared = prepare_agent_cli_with(
+            "claude_code",
+            Some(&link),
+            StartKind::Background,
+            |_, home| {
+                lookup_home = home.map(Path::to_path_buf);
+                Ok(cli.clone())
+            },
+        )
+        .unwrap();
+        let resolved = real.canonicalize().unwrap();
+        assert_eq!(lookup_home.as_deref(), Some(resolved.as_path()));
+        assert!(candidate_bin_dirs(prepared.launch.home.as_deref())
+            .contains(&resolved.join(".local/bin")));
+
+        // The link changes between the check and the run.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let text = run_prepared_agent_cli_insight("claude_code", prepared, "p")
+            .await
+            .unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap(),
+            resolved.to_string_lossy()
+        );
+    }
+
+    /// The process's own home runs the CLI (as the process when it is not
+    /// root).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn insight_runs_for_the_process_own_home() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // As root a planted directory is root's: covered above.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("claude");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"result\",\"result\":\"ok\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prepared = prepare_agent_cli_with(
+            "claude_code",
+            Some(dir.path()),
+            StartKind::Background,
+            |_, _| Ok(cli.clone()),
+        )
+        .unwrap();
+        let text = run_prepared_agent_cli_insight("claude_code", prepared, "p")
+            .await
+            .unwrap();
+        assert_eq!(text, "ok");
     }
 }

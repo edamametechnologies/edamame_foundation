@@ -665,48 +665,55 @@ fn verify_platform_signature(path: &str) -> (Option<bool>, Option<String>) {
     // /usr/local, which is deliberately non-canonical, so `make
     // install` artifacts never reach this check). dpkg first, rpm as
     // the fallback; a host with neither manager is unmeasured (`None`).
+    // Each manager runs by its absolute path in the system directories,
+    // never through PATH: posture runs this as root, and a root process
+    // started with `sudo -E` keeps the caller's PATH.
     let candidates = package_query_paths(path);
 
     let mut dpkg_present = false;
-    for candidate in &candidates {
-        match Command::new("dpkg")
-            .args(["-S", candidate.as_str()])
-            .output()
-        {
-            Ok(output) => {
-                dpkg_present = true;
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    let package = text
-                        .split(':')
-                        .next()
-                        .map(|name| name.trim().to_string())
-                        .filter(|name| !name.is_empty());
-                    return (Some(true), package);
+    if let Some(dpkg) = crate::account_session::linux_system_binary("dpkg") {
+        for candidate in &candidates {
+            match Command::new(&dpkg)
+                .args(["-S", candidate.as_str()])
+                .output()
+            {
+                Ok(output) => {
+                    dpkg_present = true;
+                    if output.status.success() {
+                        let text = String::from_utf8_lossy(&output.stdout);
+                        let package = text
+                            .split(':')
+                            .next()
+                            .map(|name| name.trim().to_string())
+                            .filter(|name| !name.is_empty());
+                        return (Some(true), package);
+                    }
+                    // dpkg exists and says "not owned" for this spelling of
+                    // the path: try the next candidate, then rpm below.
                 }
-                // dpkg exists and says "not owned" for this spelling of the
-                // path: try the next candidate, then rpm below.
+                // dpkg could not run: the remaining candidates would fail
+                // the same way, so stop asking it.
+                Err(_) => break,
             }
-            // No dpkg on this host: the remaining candidates would fail the
-            // same way, so stop asking it.
-            Err(_) => break,
         }
     }
 
     let mut rpm_present = false;
-    for candidate in &candidates {
-        match Command::new("rpm")
-            .args(["-qf", candidate.as_str()])
-            .output()
-        {
-            Ok(output) => {
-                rpm_present = true;
-                if output.status.success() {
-                    let package = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    return (Some(true), (!package.is_empty()).then_some(package));
+    if let Some(rpm) = crate::account_session::linux_system_binary("rpm") {
+        for candidate in &candidates {
+            match Command::new(&rpm)
+                .args(["-qf", candidate.as_str()])
+                .output()
+            {
+                Ok(output) => {
+                    rpm_present = true;
+                    if output.status.success() {
+                        let package = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        return (Some(true), (!package.is_empty()).then_some(package));
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
     }
 
@@ -1061,6 +1068,47 @@ mod tests {
             assert!(signed, "/bin/ls must be package-owned on dpkg/rpm systems");
             assert!(attestation.publisher.is_some(), "package name expected");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(process_path)]
+    fn package_managers_never_come_from_path() {
+        // A directory first in PATH holding a dpkg and an rpm that leave a
+        // mark: the attestation runs the system's own, never these.
+        let dir =
+            std::env::temp_dir().join(format!("edamame_pubattest_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("planted directory");
+        let mark = dir.join("ran");
+        for name in ["dpkg", "rpm"] {
+            let program = dir.join(name);
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", mark.display()),
+            )
+            .expect("planted program");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("planted program mode");
+        }
+        let target = dir.join("subject");
+        std::fs::write(&target, b"#!/bin/sh\n").expect("subject");
+        let saved = std::env::var_os("PATH");
+        let mut path = std::ffi::OsString::from(dir.as_os_str());
+        if let Some(saved) = &saved {
+            path.push(":");
+            path.push(saved);
+        }
+        std::env::set_var("PATH", &path);
+        let (_, _) = verify_platform_signature(target.to_str().unwrap());
+        match &saved {
+            Some(saved) => std::env::set_var("PATH", saved),
+            None => std::env::remove_var("PATH"),
+        }
+        let ran = std::fs::read_to_string(&mark).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ran, "", "a package manager from PATH ran");
     }
 
     #[cfg(target_os = "linux")]

@@ -77,6 +77,11 @@ pub fn create_user_file(
 /// someone else. Returns whether it changed the owner. A root process that
 /// created the folder with the user's `HOME` (a `sudo` run that kept `HOME`)
 /// leaves it unwritable for the user's own EDAMAME.
+///
+/// The home is opened once and its owner read from that descriptor, so the
+/// folder goes to the owner of the directory it is in, even when the path
+/// names another directory a moment later. The helper passes the home the
+/// account decision returned (`account_session`), never the caller's path.
 pub fn restore_edamame_dir_owner(home: &Path) -> io::Result<bool> {
     imp::restore_edamame_dir_owner(home)
 }
@@ -88,7 +93,7 @@ mod imp {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     fn c_name(name: &OsStr) -> io::Result<CString> {
         CString::new(name.as_bytes())
@@ -103,23 +108,29 @@ mod imp {
         }
     }
 
-    /// The home's owner, when this process is root and the home belongs to
-    /// someone else: what root creates there goes to that account.
-    fn new_owner(home: &Path) -> io::Result<Option<(u32, u32)>> {
-        if unsafe { libc::geteuid() } != 0 {
-            return Ok(None);
-        }
-        let meta = std::fs::metadata(home)?;
-        if !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a directory", home.display()),
-            ));
-        }
-        Ok((meta.uid() != 0).then_some((meta.uid(), meta.gid())))
+    /// A home opened once, and its owner read from that descriptor.
+    pub(super) struct OpenedHome {
+        pub(super) fd: OwnedFd,
+        /// The owner, when this process is root and the home belongs to
+        /// someone else: what root creates there goes to that account.
+        pub(super) owner: Option<(u32, u32)>,
     }
 
-    fn open_home(home: &Path) -> io::Result<OwnedFd> {
+    fn open_home(home: &Path) -> io::Result<OpenedHome> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        open_home_as(home, unsafe { libc::geteuid() }, || {})
+    }
+
+    /// Open `home` (a directory; a link to one is followed once, here) and
+    /// take its owner with `fstat` on the descriptor, never from another
+    /// lookup of the path: the path may name another directory by then.
+    /// `euid` and `between` (run between the open and the owner's read) are
+    /// the tests' seams.
+    pub(super) fn open_home_as(
+        home: &Path,
+        euid: u32,
+        between: impl FnOnce(),
+    ) -> io::Result<OpenedHome> {
         let path = c_name(home.as_os_str())?;
         let fd = check(unsafe {
             libc::open(
@@ -127,7 +138,16 @@ mod imp {
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         })?;
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        between();
+        if euid != 0 {
+            return Ok(OpenedHome { fd, owner: None });
+        }
+        let (uid, gid) = owner_of(&fd)?;
+        Ok(OpenedHome {
+            fd,
+            owner: (uid != 0).then_some((uid, gid)),
+        })
     }
 
     /// `O_NOFOLLOW`: a symlink where a folder belongs is ELOOP, a file ENOTDIR.
@@ -142,10 +162,14 @@ mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn uid_of(fd: &OwnedFd) -> io::Result<u32> {
+    fn owner_of(fd: &OwnedFd) -> io::Result<(u32, u32)> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         check(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
-        Ok(st.st_uid)
+        Ok((st.st_uid, st.st_gid))
+    }
+
+    fn uid_of(fd: &OwnedFd) -> io::Result<u32> {
+        owner_of(fd).map(|(uid, _)| uid)
     }
 
     fn give(fd: &OwnedFd, (uid, gid): (u32, u32)) -> io::Result<()> {
@@ -153,9 +177,13 @@ mod imp {
         Ok(())
     }
 
-    pub(super) fn open_user_dir(home: &Path, relative: &Path) -> io::Result<OwnedFd> {
-        let owner = new_owner(home)?;
-        let mut dir = open_home(home)?;
+    /// The folder `relative` in `home`, created as needed, and the owner what
+    /// is created there goes to (the opened home's).
+    pub(super) fn open_user_dir(
+        home: &Path,
+        relative: &Path,
+    ) -> io::Result<(OwnedFd, Option<(u32, u32)>)> {
+        let OpenedHome { fd: mut dir, owner } = open_home(home)?;
         for component in relative.components() {
             let name = c_name(component.as_os_str())?;
             let created = match check(unsafe {
@@ -173,7 +201,7 @@ mod imp {
             }
             dir = child;
         }
-        Ok(dir)
+        Ok((dir, owner))
     }
 
     pub(super) fn create_user_file(
@@ -183,8 +211,7 @@ mod imp {
         contents: &[u8],
         mode: u32,
     ) -> io::Result<PathBuf> {
-        let owner = new_owner(home)?;
-        let dir = open_user_dir(home, relative_dir)?;
+        let (dir, owner) = open_user_dir(home, relative_dir)?;
         let c = c_name(OsStr::new(name))?;
         let fd = check(unsafe {
             libc::openat(
@@ -206,10 +233,14 @@ mod imp {
     }
 
     pub(super) fn restore_edamame_dir_owner(home: &Path) -> io::Result<bool> {
-        let Some(owner) = new_owner(home)? else {
+        restore_edamame_dir_owner_in(open_home(home)?)
+    }
+
+    pub(super) fn restore_edamame_dir_owner_in(home: OpenedHome) -> io::Result<bool> {
+        let OpenedHome { fd: home_fd, owner } = home;
+        let Some(owner) = owner else {
             return Ok(false);
         };
-        let home_fd = open_home(home)?;
         let name = c_name(OsStr::new(EDAMAME_HOME_DIR))?;
         let dir = match open_child_dir(&home_fd, &name) {
             Ok(dir) => dir,
@@ -331,6 +362,57 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         std::fs::remove_dir_all(&home).ok();
         std::fs::remove_dir_all(&elsewhere).ok();
+    }
+
+    #[test]
+    fn the_owner_is_the_opened_directorys_even_when_the_path_changes() {
+        use std::os::unix::fs::MetadataExt;
+        // Root is simulated (euid 0); the test itself needs no privilege.
+        let home = temp_home("owner");
+        let mine = std::fs::metadata(&home).unwrap();
+        if mine.uid() == 0 {
+            // Run as root, both directories below are root's: the case needs
+            // two owners.
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        }
+        let link = home.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        // Between the open and the owner's read, the path becomes a link to
+        // a directory root owns.
+        let opened = imp::open_home_as(&link, 0, || {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("/", &link).unwrap();
+        })
+        .unwrap();
+        assert_eq!(opened.owner, Some((mine.uid(), mine.gid())));
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&opened.fd), &mut st) },
+            0
+        );
+        assert_eq!(st.st_ino, mine.ino(), "the directory opened first");
+        // And the other way round: opened while it names root's directory,
+        // the owner is root's (nothing is given), even if the path then names
+        // the account's directory.
+        let opened = imp::open_home_as(&link, 0, || {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+        })
+        .unwrap();
+        assert_eq!(opened.owner, None);
+        std::fs::remove_file(&link).ok();
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_home_root_owns_gets_nothing_given() {
+        // `/` is root's on every Unix: as root (simulated) there is no owner
+        // to give to, and nothing is changed.
+        let opened = imp::open_home_as(Path::new("/"), 0, || {}).unwrap();
+        assert_eq!(opened.owner, None);
+        assert!(!imp::restore_edamame_dir_owner_in(opened).unwrap());
     }
 
     #[test]

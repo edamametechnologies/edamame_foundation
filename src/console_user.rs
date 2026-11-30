@@ -133,7 +133,11 @@ pub fn explicit_home_wins(home_env: Option<&str>, root_home: &std::path::Path) -
 
 #[cfg(target_os = "linux")]
 pub fn enumerate_sessions() -> Vec<LogindSession> {
-    let Ok(list) = std::process::Command::new("loginctl")
+    // By its absolute system path: a root process may carry a user's PATH.
+    let Some(loginctl) = crate::account_session::linux_system_binary("loginctl") else {
+        return Vec::new();
+    };
+    let Ok(list) = std::process::Command::new(&loginctl)
         .args(["list-sessions", "--no-legend"])
         .output()
     else {
@@ -142,7 +146,7 @@ pub fn enumerate_sessions() -> Vec<LogindSession> {
     let ids = parse_list_sessions(&String::from_utf8_lossy(&list.stdout));
     ids.iter()
         .filter_map(|id| {
-            std::process::Command::new("loginctl")
+            std::process::Command::new(&loginctl)
                 .args([
                     "show-session",
                     id,

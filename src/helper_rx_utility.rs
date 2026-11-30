@@ -971,25 +971,57 @@ fn require_caller_home(home: &str, order: &str) -> Result<std::path::PathBuf> {
         ));
     }
     let home = std::path::PathBuf::from(home);
-    // A `~/.edamame` that a root process created with this user's HOME (a
-    // `sudo` run that kept HOME) belongs to root, and the user's own EDAMAME
-    // cannot write there (its secret store cannot be created). The helper is
-    // root and gives the folder back (`user_home_fs`).
-    match crate::user_home_fs::restore_edamame_dir_owner(&home) {
-        Ok(true) => tracing::info!(
-            "{}: gave the root-owned {} back to the home's owner",
-            order,
-            home.join(crate::user_home_fs::EDAMAME_HOME_DIR).display()
-        ),
-        Ok(false) => {}
-        Err(e) => tracing::debug!(
-            "{}: could not check the owner of {}: {}",
-            order,
-            home.join(crate::user_home_fs::EDAMAME_HOME_DIR).display(),
-            e
-        ),
-    }
+    restore_edamame_dir_owner_for(&home, order);
     Ok(home)
+}
+
+/// A `~/.edamame` that a root process created with this user's HOME (a
+/// `sudo` run that kept HOME) belongs to root, and the user's own EDAMAME
+/// cannot write there (its secret store cannot be created). The helper is
+/// root and gives the folder back (`user_home_fs`), after the account
+/// decision and in the home it returned (`account_session`: the home the user
+/// database records for the login account that owns the given directory),
+/// never in the caller's path: a path another account controls could name
+/// one home for the check and another for the change. A refused decision
+/// changes nothing; the order itself goes on as before.
+fn restore_edamame_dir_owner_for(home: &std::path::Path, order: &str) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let decided = match crate::account_session::unix_launch(Some(home)) {
+            Ok(launch) => launch.home,
+            Err(refusal) => {
+                tracing::debug!(
+                    "{}: {} owner not checked: {}",
+                    order,
+                    crate::user_home_fs::EDAMAME_HOME_DIR,
+                    refusal
+                );
+                None
+            }
+        };
+        let Some(decided) = decided else {
+            return;
+        };
+        let folder = decided.join(crate::user_home_fs::EDAMAME_HOME_DIR);
+        match crate::user_home_fs::restore_edamame_dir_owner(&decided) {
+            Ok(true) => tracing::info!(
+                "{}: gave the root-owned {} back to the home's owner",
+                order,
+                folder.display()
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::debug!(
+                "{}: could not check the owner of {}: {}",
+                order,
+                folder.display(),
+                e
+            ),
+        }
+    }
+    // Windows: what the helper creates in a profile inherits the profile's
+    // ACL, so there is nothing to give back (`user_home_fs`).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (home, order);
 }
 
 /// Helper-side transcript collection. `arg1` is the agent type, `arg2` is a
@@ -1046,7 +1078,8 @@ pub async fn utility_detect_agent_clis(agent_types_json: &str, args_json: &str) 
 /// Run a read-only, ephemeral Enlightenment Coach insight generation through
 /// a detected agent CLI. `arg1` is the agent type; `arg2` is a JSON object
 /// `{"prompt": "...", "home": "..."}`. Returns the extracted model text (the
-/// core-side envelope validator decides whether it is acceptable).
+/// core-side envelope validator decides whether it is acceptable). The CLI
+/// runs as the account that owns `home`, as for the interactive run below.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub async fn utility_run_agent_cli_insight(agent_type: &str, args_json: &str) -> Result<String> {
     #[derive(serde::Deserialize)]
@@ -1057,34 +1090,34 @@ pub async fn utility_run_agent_cli_insight(agent_type: &str, args_json: &str) ->
 
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse run_agent_cli_insight args: {}", e))?;
-    // The home check and the CLI's file probes (as `detect_agent_clis`) on
-    // the blocking pool; the CLI itself runs as an async child process.
+    // The account decision first, then the CLI's file probes from the home
+    // it returned (as `detect_agent_clis`), on the blocking pool; the CLI
+    // itself runs as an async child process.
     let home = args.home;
     let resolve_type = agent_type.to_string();
-    let (home_path, binary) = run_blocking("run_agent_cli_insight", move || {
+    let prepared = run_blocking("run_agent_cli_insight", move || {
         let home_path = require_caller_home(&home, "run_agent_cli_insight")?;
-        let binary =
-            crate::agent_cli_insight::require_agent_cli_binary(&resolve_type, Some(&home_path))?;
-        Ok::<_, anyhow::Error>((home_path, binary))
+        crate::agent_cli_insight::prepare_agent_cli(
+            &resolve_type,
+            Some(&home_path),
+            crate::account_session::StartKind::Background,
+        )
     })
     .await??;
 
-    crate::agent_cli_insight::run_agent_cli_insight_with_binary(
-        agent_type,
-        &binary,
-        &args.prompt,
-        Some(&home_path),
-    )
-    .await
+    crate::agent_cli_insight::run_prepared_agent_cli_insight(agent_type, prepared, &args.prompt)
+        .await
 }
 
 /// Launch an **interactive** fix run in a real terminal window through a
 /// detected agent CLI. This opens a user-visible terminal in the target user's
 /// desktop session, seeds the prompt, and lets the agent's native approval UI
-/// gate every tool call -- so the operator reads and confirms each step. On
-/// Windows the helper runs as SYSTEM and crosses into the active console
-/// session via `WTSQueryUserToken` + `CreateProcessAsUserW`; on macOS/Linux it
-/// drops from root into the target user's session.
+/// gate every tool call -- so the operator reads and confirms each step. The
+/// terminal and the CLI run as the account that owns `home`
+/// (`account_session`): on Windows the helper (SYSTEM) starts them with the
+/// logon token of a session that account has open, in that session, and
+/// refuses when it has none; on macOS/Linux the root helper switches to the
+/// account. A home of root, of a system account or of no account is refused.
 ///
 /// `arg1` is the agent type; `arg2` is a JSON object
 /// `{"workspace_path": "...", "prompt": "...", "home": "..."}`. Returns the

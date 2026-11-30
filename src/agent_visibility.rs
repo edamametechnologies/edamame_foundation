@@ -2166,9 +2166,9 @@ fn assess_host_privilege(home: &Path) -> HostPrivilege {
 /// when a value is absent, which leaves Windows' default.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct UacPolicy {
+pub(crate) struct UacPolicy {
     /// `EnableLUA` (default 1): 0 turns UAC off, administrators run elevated.
-    enable_lua: Option<u32>,
+    pub(crate) enable_lua: Option<u32>,
     /// `ConsentPromptBehaviorAdmin` (default 5): 0 elevates administrators
     /// without prompting.
     consent_prompt_behavior_admin: Option<u32>,
@@ -2240,7 +2240,7 @@ fn windows_elevation(
 /// The Windows account behind a profile, its local groups and the UAC policy
 /// (registry and account APIs; the key paths are Windows' own).
 #[cfg(target_os = "windows")]
-mod windows_account {
+pub(crate) mod windows_account {
     use super::UacPolicy;
     use std::path::Path;
     use windows::core::{PCWSTR, PWSTR};
@@ -2261,14 +2261,14 @@ mod windows_account {
     const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
     const UAC_POLICY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 
-    pub(super) struct WindowsAccount {
-        pub(super) sid: String,
-        pub(super) domain: String,
-        pub(super) name: String,
+    pub(crate) struct WindowsAccount {
+        pub(crate) sid: String,
+        pub(crate) domain: String,
+        pub(crate) name: String,
     }
 
     impl WindowsAccount {
-        pub(super) fn qualified_name(&self) -> String {
+        pub(crate) fn qualified_name(&self) -> String {
             if self.domain.is_empty() {
                 self.name.clone()
             } else {
@@ -2340,7 +2340,7 @@ mod windows_account {
     }
 
     /// The binary SID stored with a profile (`Sid`).
-    fn profile_sid_bytes(sid: &str) -> Option<Vec<u8>> {
+    pub(crate) fn profile_sid_bytes(sid: &str) -> Option<Vec<u8>> {
         let subkey = wide(&format!("{PROFILE_LIST}\\{sid}"));
         let value = wide("Sid");
         let mut size: u32 = 0;
@@ -2407,7 +2407,7 @@ mod windows_account {
     }
 
     /// The account whose profile directory is `home`.
-    pub(super) fn account_for_profile(home: &Path) -> Option<WindowsAccount> {
+    pub(crate) fn account_for_profile(home: &Path) -> Option<WindowsAccount> {
         for sid in profile_sids() {
             let Some(path) = crate::runner_cli::profile_path_from_sid(&sid) else {
                 continue;
@@ -2516,7 +2516,7 @@ mod windows_account {
         (status == ERROR_SUCCESS).then_some(data)
     }
 
-    pub(super) fn uac_policy() -> UacPolicy {
+    pub(crate) fn uac_policy() -> UacPolicy {
         UacPolicy {
             enable_lua: read_dword(UAC_POLICY, "EnableLUA"),
             consent_prompt_behavior_admin: read_dword(UAC_POLICY, "ConsentPromptBehaviorAdmin"),

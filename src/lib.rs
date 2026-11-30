@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod account_session;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod admin;
 pub mod advisor;
 pub mod agent_a2a;
