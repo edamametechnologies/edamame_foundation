@@ -1439,6 +1439,71 @@ impl NestedScopeMode {
     }
 }
 
+/// The mode of the check on the local RPC callers (the RPC server's check
+/// of who calls a method that degrades observation or acts on the host).
+/// `record`: every call of a refusable class is recorded with what is known
+/// of its caller, nothing is refused and nothing is raised. `enforce`: the
+/// calls the check's decision table refuses are refused and raised. There
+/// is no `off`: a published `off` does not parse, so a file carrying it
+/// keeps the snapshot in force. Ordered: `enforce` is the stricter, and a
+/// reading that combines two readings takes the stricter
+/// ([`CallerCheckMode::stricter`]). The mode is not one of the switches the
+/// start's hold serves off ([`held_view`]): it is served as it is.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerCheckMode {
+    Record,
+    Enforce,
+}
+
+impl CallerCheckMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CallerCheckMode::Record => "record",
+            CallerCheckMode::Enforce => "enforce",
+        }
+    }
+
+    /// The stricter of two readings of the mode.
+    pub fn stricter(self, other: CallerCheckMode) -> CallerCheckMode {
+        self.max(other)
+    }
+}
+
+/// The severity of the finding a refused call raises, per refused class of
+/// RPC method, when the caller descends from an observed agent (graded on
+/// the evidence floor).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CallerCheckRefusalSeverityJSON {
+    pub guarded_read: String,
+    pub degrading: String,
+    pub host_act: String,
+    pub human_act: String,
+}
+
+/// The caller check's cooldowns, in seconds: the notification of a refused
+/// call by an agent's process (per agent binding), the notification of a
+/// call by a caller that could not be identified (per caller image), and a
+/// new finding of refused calls (per agent binding).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallerCheckCooldownsJSON {
+    pub refused_agent_notification: u64,
+    pub unidentified_notification: u64,
+    pub refusal_finding: u64,
+}
+
+/// How an agent's harness is recognised when an interpreter runs it (an
+/// npm-installed CLI runs as `node <prefix>/node_modules/<package>/...`):
+/// the interpreters that can host it (tool names) and the fragments of the
+/// script path that identify the harness (lower case, `/` separators,
+/// relative, ending at a directory). Both empty: the agent's harness is a
+/// binary of its own.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct InterpreterScriptEntryJSON {
+    pub interpreters: Vec<String>,
+    pub script_path_fragments: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CveDetectionParamsJSON {
     pub date: String,
@@ -1816,6 +1881,34 @@ pub struct CveDetectionParamsJSON {
     /// agent. The sensor records which of these names a process's
     /// environment holds (names only, never a value).
     pub agent_runtime_switches: BTreeMap<String, Vec<String>>,
+    /// Per agent of `agent_process_names`, how its harness is recognised
+    /// when an interpreter runs it ([`InterpreterScriptEntryJSON`]).
+    pub agent_interpreter_script_entries: BTreeMap<String, InterpreterScriptEntryJSON>,
+    /// The caller check's mode ([`CallerCheckMode`]). Published `record`.
+    pub caller_check_mode: CallerCheckMode,
+    /// The severity of a refusal of an agent's process, per refused class.
+    pub caller_check_refusal_severity: CallerCheckRefusalSeverityJSON,
+    /// The severity of a call by a caller that could not be identified:
+    /// below alertable.
+    pub caller_check_unidentified_severity: String,
+    /// The severity of a degrading call that follows an agent's start of a
+    /// launcher or relay within the window below: below alertable.
+    pub caller_check_relay_correlation_severity: String,
+    pub caller_check_relay_correlation_window_secs: u64,
+    pub caller_check_cooldown_secs: CallerCheckCooldownsJSON,
+    /// Per platform, the tool names of the launchers and relays a degrading
+    /// call is correlated with.
+    pub caller_check_launchers_and_relays: PlatformStringLists,
+    /// The helper's own mode for its rule on the peers of its channel
+    /// (the helper reads the params in force).
+    pub caller_check_helper_mode: CallerCheckMode,
+    /// The oldest application version the helper's rule accepts, as
+    /// `major.minor.patch`; `0.0.0` gates nothing (the rule then checks the
+    /// identity alone).
+    pub caller_check_helper_minimum_peer_version: String,
+    /// Per platform, the tool names of the container runtimes a local
+    /// caller's process chain can pass through.
+    pub caller_check_container_runtimes: PlatformStringLists,
     /// Directory names that hold a tool's versioned releases rather than
     /// name it (`<tool>/versions/<ver>`, `<tool>/current/<ver>`): skipped
     /// when a version-named image takes its tool name from a directory.
@@ -2466,6 +2559,23 @@ pub struct CveDetectionParams {
     pub agent_process_names: BTreeMap<String, Vec<String>>,
     pub agent_code_signers: BTreeMap<String, Vec<CodeSignerJSON>>,
     pub agent_runtime_switches: BTreeMap<String, Vec<String>>,
+    /// Interpreter tool names and script path fragments per agent, lower
+    /// case, `.exe` stripped from the interpreters, `/` in the fragments.
+    pub agent_interpreter_script_entries: BTreeMap<String, InterpreterScriptEntryJSON>,
+    pub caller_check_mode: CallerCheckMode,
+    /// Severities upper case and trimmed.
+    pub caller_check_refusal_severity: CallerCheckRefusalSeverityJSON,
+    pub caller_check_unidentified_severity: String,
+    pub caller_check_relay_correlation_severity: String,
+    pub caller_check_relay_correlation_window_secs: u64,
+    pub caller_check_cooldown_secs: CallerCheckCooldownsJSON,
+    /// Tool names, lower case, `.exe` stripped.
+    pub caller_check_launchers_and_relays: PlatformStringLists,
+    pub caller_check_helper_mode: CallerCheckMode,
+    /// Trimmed, as published.
+    pub caller_check_helper_minimum_peer_version: String,
+    /// Tool names, lower case, `.exe` stripped.
+    pub caller_check_container_runtimes: PlatformStringLists,
     pub version_layout_directories: HashSet<String>,
     pub desktop_session_root_roles: HashSet<String>,
     /// `access_network_plumbing_ipv4_cidrs` parsed as (network, mask).
@@ -2732,6 +2842,39 @@ fn lowercase_token_set(list: &[String]) -> HashSet<String> {
         .map(|token| token.trim().to_ascii_lowercase())
         .filter(|token| !token.is_empty())
         .collect()
+}
+
+/// The tool name of an image path or name: its last component, lower case,
+/// without a trailing `.exe` (either separator: a Windows path is read on
+/// every platform the same way).
+pub fn image_tool_name(image: &str) -> String {
+    let base = image
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    match base.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => base,
+    }
+}
+
+/// Published tool names as [`image_tool_name`] reads them, in order, each
+/// once, empty entries dropped.
+fn tool_names(list: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(list.len());
+    for name in list.iter().map(|name| image_tool_name(name)) {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// A published severity, upper case and trimmed.
+fn severity_token(severity: &str) -> String {
+    severity.trim().to_ascii_uppercase()
 }
 
 /// Names, tokens and name prefixes lowercased, in order, empty entries
@@ -3127,6 +3270,86 @@ impl CveDetectionParams {
         platform: Option<crate::agent_visibility_params::DesktopPlatform>,
     ) -> bool {
         platform_listed(&self.transcript_write_trust_platforms, platform)
+    }
+
+    /// Whether the image (a path or a name) is one of `platform`'s
+    /// launchers and relays, by its tool name. Never off the desktop.
+    pub fn is_caller_check_launcher_or_relay(
+        &self,
+        platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+        image: &str,
+    ) -> bool {
+        use crate::agent_visibility_params::DesktopPlatform;
+        let Some(platform) = platform else {
+            return false;
+        };
+        let name = image_tool_name(image);
+        if name.is_empty() {
+            return false;
+        }
+        let relays = &self.caller_check_launchers_and_relays;
+        let list = match platform {
+            DesktopPlatform::Macos => &relays.macos,
+            DesktopPlatform::Linux => &relays.linux,
+            DesktopPlatform::Windows => &relays.windows,
+        };
+        list.contains(&name)
+    }
+
+    /// Whether any of `images` (paths or names, a caller's process chain) is
+    /// one of `platform`'s container runtimes, by its tool name. Never off
+    /// the desktop. A caller whose chain passes through one is not read as
+    /// a caller outside an agent's tree: the chain stops at the runtime.
+    pub fn chain_passes_through_container_runtime<'a>(
+        &self,
+        platform: Option<crate::agent_visibility_params::DesktopPlatform>,
+        images: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        use crate::agent_visibility_params::DesktopPlatform;
+        let Some(platform) = platform else {
+            return false;
+        };
+        let runtimes = &self.caller_check_container_runtimes;
+        let list = match platform {
+            DesktopPlatform::Macos => &runtimes.macos,
+            DesktopPlatform::Linux => &runtimes.linux,
+            DesktopPlatform::Windows => &runtimes.windows,
+        };
+        images.into_iter().any(|image| {
+            let name = image_tool_name(image);
+            !name.is_empty() && list.contains(&name)
+        })
+    }
+
+    /// The agent whose harness an interpreter runs: the agent whose
+    /// interpreters name `interpreter_image` (a path or a name, by its tool
+    /// name) and one of whose script path fragments starts a path component
+    /// of `script_path` (compared lower case, either separator read as
+    /// `/`). `None` when no entry matches: the process is read by its own
+    /// image.
+    pub fn interpreter_script_agent(
+        &self,
+        interpreter_image: &str,
+        script_path: &str,
+    ) -> Option<String> {
+        let interpreter = image_tool_name(interpreter_image);
+        if interpreter.is_empty() {
+            return None;
+        }
+        let script = script_path.trim().replace('\\', "/").to_lowercase();
+        if script.is_empty() {
+            return None;
+        }
+        self.agent_interpreter_script_entries
+            .iter()
+            .find(|(_, entry)| {
+                entry.interpreters.contains(&interpreter)
+                    && entry.script_path_fragments.iter().any(|fragment| {
+                        script.starts_with(fragment.as_str())
+                            || script.contains(&format!("/{fragment}"))
+                    })
+            })
+            .map(|(agent, _)| agent.clone())
     }
 
     pub fn new_from_json(json: &CveDetectionParamsJSON) -> Self {
@@ -3839,6 +4062,56 @@ impl CveDetectionParams {
                 })
                 .filter(|(slug, _)| !slug.is_empty())
                 .collect(),
+            agent_interpreter_script_entries: json
+                .agent_interpreter_script_entries
+                .iter()
+                .map(|(slug, entry)| {
+                    (
+                        slug.trim().to_string(),
+                        InterpreterScriptEntryJSON {
+                            interpreters: tool_names(&entry.interpreters),
+                            script_path_fragments: entry
+                                .script_path_fragments
+                                .iter()
+                                .map(|fragment| fragment.trim().replace('\\', "/").to_lowercase())
+                                .filter(|fragment| !fragment.is_empty())
+                                .collect(),
+                        },
+                    )
+                })
+                .filter(|(slug, _)| !slug.is_empty())
+                .collect(),
+            caller_check_mode: json.caller_check_mode,
+            caller_check_refusal_severity: CallerCheckRefusalSeverityJSON {
+                guarded_read: severity_token(&json.caller_check_refusal_severity.guarded_read),
+                degrading: severity_token(&json.caller_check_refusal_severity.degrading),
+                host_act: severity_token(&json.caller_check_refusal_severity.host_act),
+                human_act: severity_token(&json.caller_check_refusal_severity.human_act),
+            },
+            caller_check_unidentified_severity: severity_token(
+                &json.caller_check_unidentified_severity,
+            ),
+            caller_check_relay_correlation_severity: severity_token(
+                &json.caller_check_relay_correlation_severity,
+            ),
+            caller_check_relay_correlation_window_secs: json
+                .caller_check_relay_correlation_window_secs,
+            caller_check_cooldown_secs: json.caller_check_cooldown_secs,
+            caller_check_launchers_and_relays: PlatformStringLists {
+                macos: tool_names(&json.caller_check_launchers_and_relays.macos),
+                linux: tool_names(&json.caller_check_launchers_and_relays.linux),
+                windows: tool_names(&json.caller_check_launchers_and_relays.windows),
+            },
+            caller_check_helper_mode: json.caller_check_helper_mode,
+            caller_check_helper_minimum_peer_version: json
+                .caller_check_helper_minimum_peer_version
+                .trim()
+                .to_string(),
+            caller_check_container_runtimes: PlatformStringLists {
+                macos: tool_names(&json.caller_check_container_runtimes.macos),
+                linux: tool_names(&json.caller_check_container_runtimes.linux),
+                windows: tool_names(&json.caller_check_container_runtimes.windows),
+            },
             version_layout_directories: lowercase_token_set(&json.version_layout_directories),
             desktop_session_root_roles: lowercase_token_set(&json.desktop_session_root_roles),
             access_network_plumbing_ipv4_ranges: json
@@ -4324,7 +4597,12 @@ fn put_in_force(params: CveDetectionParams) {
 /// what the capture reads of them. A change of what the file monitor's
 /// transcript stores depend on wakes its follower (`switch_hold`).
 pub(crate) async fn refresh_params_snapshot() {
-    let db = CVE_PARAMS.data.read().await;
+    put_model_in_force(&CVE_PARAMS).await;
+}
+
+/// Put `model`'s params in force ([`refresh_params_snapshot`]).
+async fn put_model_in_force(model: &CloudModel<CveDetectionParams>) {
+    let db = model.data.read().await;
     let params = db.clone();
     drop(db);
     put_in_force(params);
@@ -4332,13 +4610,69 @@ pub(crate) async fn refresh_params_snapshot() {
     crate::switch_hold::store_inputs_changed();
 }
 
+/// A refresh of this run found the published params, and they are the
+/// params in force: set by [`update`] once it has put them in force (and,
+/// on a download, once the model kept its copy), never before. The
+/// caller check's start rule reads it ([`caller_check_mode_source`]); the
+/// model's own fact (`CloudModel::published_confirmed`) turns true inside
+/// the model's update, before the data is in force here.
+static PUBLISHED_IN_FORCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the published params of this run are the params in force.
+pub fn published_params_in_force() -> bool {
+    PUBLISHED_IN_FORCE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// After a refresh of `model`: when the refresh found the published file
+/// (downloaded and accepted, or the data the model holds carries its
+/// signature), put the model's data in force unless the params in force
+/// are that data already, then note them as published and in force.
+async fn note_published_in_force(model: &CloudModel<CveDetectionParams>, updated: bool) {
+    if !model.published_confirmed() {
+        return;
+    }
+    if !updated {
+        let held = model.data.read().await.get_signature();
+        if PARAMS_IN_FORCE.load().get_signature() != held {
+            put_model_in_force(model).await;
+        }
+    }
+    PUBLISHED_IN_FORCE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Refresh `model`, put what it then holds in force, and note the
+/// published params in force: [`update`]'s steps for any model of these
+/// params (a test's, served locally).
+async fn update_model(
+    model: &CloudModel<CveDetectionParams>,
+    branch: &str,
+    force: bool,
+) -> Result<UpdateStatus> {
+    let result = model.update(branch, force, parse_params).await;
+    let updated = matches!(result, Ok(UpdateStatus::Updated));
+    if updated {
+        put_model_in_force(model).await;
+    }
+    note_published_in_force(model, updated).await;
+    result
+}
+
+/// [`update`]'s steps on a model of the caller's (tests: a model served
+/// locally, its data put in force as the process's own would be).
+#[cfg(any(test, feature = "testing"))]
+pub async fn update_params_model_for_tests(
+    model: &CloudModel<CveDetectionParams>,
+    branch: &str,
+    force: bool,
+) -> Result<UpdateStatus> {
+    update_model(model, branch, force).await
+}
+
 pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
     info!("Starting CVE detection params update from backend");
 
-    let result = CVE_PARAMS.update(branch, force, parse_params).await;
-    if let Ok(UpdateStatus::Updated) = result {
-        refresh_params_snapshot().await;
-    }
+    let result = update_model(&CVE_PARAMS, branch, force).await;
     // The first refresh attempt ended, whatever its outcome: the held
     // switches read the params in force from now on, the download's or, on a
     // failure, the data the model holds (`switch_hold`). After the snapshot,
@@ -6495,6 +6829,158 @@ pub fn runtime_switch_names() -> Vec<String> {
     names
 }
 
+/// The caller check's mode in the params in force: the published value
+/// once a refresh succeeded, the snapshot's before. Served as published:
+/// the start's hold does not cover it ([`held_view`]).
+pub fn caller_check_mode() -> CallerCheckMode {
+    PARAMS_SNAPSHOT.load().caller_check_mode
+}
+
+/// The caller check's mode as the snapshot built into this binary carries
+/// it, whatever was downloaded or kept since.
+pub fn embedded_caller_check_mode() -> CallerCheckMode {
+    static EMBEDDED: std::sync::OnceLock<CallerCheckMode> = std::sync::OnceLock::new();
+    *EMBEDDED.get_or_init(|| build_fallback_params().caller_check_mode)
+}
+
+/// Where the params in force come from, as the caller check's start rule
+/// reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerCheckModeSource {
+    /// The snapshot built into this binary (or data set locally).
+    Embedded,
+    /// A verified copy kept from an earlier run, not yet confirmed by a
+    /// refresh of this run.
+    KeptCopy,
+    /// A refresh of this run found the published file: it downloaded it,
+    /// or found the data in force carrying the published signature.
+    PublishedThisRun,
+}
+
+/// Where the params in force come from now. Published only once a refresh
+/// of this run put the published params in force
+/// ([`published_params_in_force`]).
+pub fn caller_check_mode_source() -> CallerCheckModeSource {
+    if published_params_in_force() {
+        CallerCheckModeSource::PublishedThisRun
+    } else if CVE_PARAMS.provenance() == ModelProvenance::StoredVerified {
+        CallerCheckModeSource::KeptCopy
+    } else {
+        CallerCheckModeSource::Embedded
+    }
+}
+
+/// The mode the core's check runs in, by the start rule: until a refresh of
+/// this run found the published file, the stricter of the embedded mode and
+/// the mode in force (a kept copy can raise the mode, never lower it); once
+/// one did, the published mode, so a published `record` corrects a misfire.
+/// A managed pin, read by the core, stands above this.
+pub fn caller_check_mode_by_start_rule(
+    embedded: CallerCheckMode,
+    in_force: CallerCheckMode,
+    source: CallerCheckModeSource,
+) -> CallerCheckMode {
+    match source {
+        CallerCheckModeSource::PublishedThisRun => in_force,
+        CallerCheckModeSource::KeptCopy | CallerCheckModeSource::Embedded => {
+            embedded.stricter(in_force)
+        }
+    }
+}
+
+/// The core's caller-check mode now ([`caller_check_mode_by_start_rule`]).
+pub fn caller_check_core_mode() -> CallerCheckMode {
+    caller_check_mode_by_start_rule(
+        embedded_caller_check_mode(),
+        caller_check_mode(),
+        caller_check_mode_source(),
+    )
+}
+
+/// The helper's mode for its rule on the peers of its channel: the params
+/// in force, a kept copy included (the helper's copies sit where only the
+/// privileged account writes).
+pub fn caller_check_helper_mode() -> CallerCheckMode {
+    PARAMS_SNAPSHOT.load().caller_check_helper_mode
+}
+
+/// The oldest application version the helper's rule accepts, as published
+/// (`major.minor.patch`; `0.0.0` gates nothing).
+pub fn caller_check_helper_minimum_peer_version() -> String {
+    PARAMS_SNAPSHOT
+        .load()
+        .caller_check_helper_minimum_peer_version
+        .clone()
+}
+
+/// The severity of the finding a refused call of an agent's process raises,
+/// for a refused class (`guarded_read`, `degrading`, `host_act`,
+/// `human_act`); `None` for any other class.
+pub fn caller_check_refusal_severity(class: &str) -> Option<String> {
+    let params = PARAMS_SNAPSHOT.load();
+    let severities = &params.caller_check_refusal_severity;
+    match class.trim() {
+        "guarded_read" => Some(severities.guarded_read.clone()),
+        "degrading" => Some(severities.degrading.clone()),
+        "host_act" => Some(severities.host_act.clone()),
+        "human_act" => Some(severities.human_act.clone()),
+        _ => None,
+    }
+}
+
+/// The severity of a call by a caller that could not be identified.
+pub fn caller_check_unidentified_severity() -> String {
+    PARAMS_SNAPSHOT
+        .load()
+        .caller_check_unidentified_severity
+        .clone()
+}
+
+/// The severity of a degrading call that follows an agent's start of a
+/// launcher or relay, and the window, in seconds, the two are read together.
+pub fn caller_check_relay_correlation() -> (String, u64) {
+    let params = PARAMS_SNAPSHOT.load();
+    (
+        params.caller_check_relay_correlation_severity.clone(),
+        params.caller_check_relay_correlation_window_secs,
+    )
+}
+
+/// The caller check's cooldowns.
+pub fn caller_check_cooldowns() -> CallerCheckCooldownsJSON {
+    PARAMS_SNAPSHOT.load().caller_check_cooldown_secs
+}
+
+/// Whether the image (a path or a name) is one of this platform's
+/// published launchers and relays, by its tool name. Never off the desktop.
+pub fn is_caller_check_launcher_or_relay(image: &str) -> bool {
+    PARAMS_SNAPSHOT.load().is_caller_check_launcher_or_relay(
+        crate::agent_visibility_params::DesktopPlatform::current(),
+        image,
+    )
+}
+
+/// Whether a caller's process chain passes through one of this platform's
+/// container runtimes ([`CveDetectionParams::chain_passes_through_container_runtime`]).
+pub fn caller_chain_passes_through_container_runtime<'a>(
+    images: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    PARAMS_SNAPSHOT
+        .load()
+        .chain_passes_through_container_runtime(
+            crate::agent_visibility_params::DesktopPlatform::current(),
+            images,
+        )
+}
+
+/// The agent whose harness an interpreter runs
+/// ([`CveDetectionParams::interpreter_script_agent`]).
+pub fn interpreter_script_agent(interpreter_image: &str, script_path: &str) -> Option<String> {
+    PARAMS_SNAPSHOT
+        .load()
+        .interpreter_script_agent(interpreter_image, script_path)
+}
+
 /// True for a lowercase directory name that holds versioned releases.
 pub fn is_version_layout_directory(name: &str) -> bool {
     PARAMS_SNAPSHOT
@@ -7356,6 +7842,275 @@ mod tests {
         }
         assert_eq!(published.secret_content_signatures_skipped, 0);
         assert!(published.secret_content_signatures_complete());
+    }
+
+    /// The caller check's keys are published complete: the mode at
+    /// `record`, the refusal severities alerting, the unidentified and
+    /// correlation grades below alertable, the cooldowns, the launchers and
+    /// relays of every platform (the container runtimes and the Linux
+    /// subsystem among them), and an interpreter entry for every agent the
+    /// lineage knows. `record` and `enforce` parse; `off` and any other
+    /// spelling do not; a missing key fails the parse (born complete).
+    #[test]
+    fn test_caller_check_params_are_published_complete() {
+        let json = serde_json::from_str::<CveDetectionParamsJSON>(&CVE_DETECTION_PARAMS_DB)
+            .expect("embedded snapshot parses");
+        assert_eq!(json.caller_check_mode, CallerCheckMode::Record);
+        let params = CveDetectionParams::new_from_json(&json);
+        assert_eq!(params.caller_check_mode, CallerCheckMode::Record);
+        let severities = &params.caller_check_refusal_severity;
+        for severity in [
+            &severities.guarded_read,
+            &severities.degrading,
+            &severities.host_act,
+            &severities.human_act,
+        ] {
+            assert!(severity == "HIGH" || severity == "CRITICAL", "{severity}");
+        }
+        assert_eq!(params.caller_check_unidentified_severity, "LOW");
+        assert_eq!(params.caller_check_helper_mode, CallerCheckMode::Record);
+        assert_eq!(params.caller_check_helper_minimum_peer_version, "0.0.0");
+        assert!(params
+            .caller_check_container_runtimes
+            .linux
+            .contains(&"containerd-shim-runc-v2".to_string()));
+        assert_eq!(params.caller_check_relay_correlation_severity, "LOW");
+        assert!(params.caller_check_relay_correlation_window_secs > 0);
+        let cooldowns = params.caller_check_cooldown_secs;
+        assert!(cooldowns.refused_agent_notification > 0);
+        assert!(cooldowns.unidentified_notification > 0);
+        let relays = &params.caller_check_launchers_and_relays;
+        for list in [&relays.macos, &relays.linux, &relays.windows] {
+            assert!(list.contains(&"docker".to_string()), "{list:?}");
+            assert!(list.contains(&"podman".to_string()), "{list:?}");
+            assert!(list.contains(&"ssh".to_string()), "{list:?}");
+        }
+        assert!(relays.windows.contains(&"wsl".to_string()));
+        assert!(relays.windows.contains(&"schtasks".to_string()));
+        assert!(relays.linux.contains(&"systemd-run".to_string()));
+        assert!(relays.macos.contains(&"launchctl".to_string()));
+        assert_eq!(
+            params
+                .agent_interpreter_script_entries
+                .keys()
+                .collect::<Vec<_>>(),
+            params.agent_process_names.keys().collect::<Vec<_>>()
+        );
+
+        let complete: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        for (spelling, mode) in [
+            ("record", CallerCheckMode::Record),
+            ("enforce", CallerCheckMode::Enforce),
+        ] {
+            let mut value = complete.clone();
+            value["caller_check_mode"] = serde_json::json!(spelling);
+            let parsed = serde_json::from_value::<CveDetectionParamsJSON>(value)
+                .expect("a published mode parses");
+            assert_eq!(parsed.caller_check_mode, mode);
+            assert_eq!(mode.as_str(), spelling);
+        }
+        for bad in [
+            serde_json::json!("off"),
+            serde_json::json!("Enforce"),
+            serde_json::json!(""),
+            serde_json::json!(true),
+            serde_json::json!(1),
+        ] {
+            let mut value = complete.clone();
+            value["caller_check_mode"] = bad.clone();
+            assert!(
+                serde_json::from_value::<CveDetectionParamsJSON>(value.clone()).is_err(),
+                "{bad} parsed"
+            );
+            // Refused like any parse error: the params in force stay.
+            assert!(parse_params(&value.to_string()).is_err(), "{bad}");
+        }
+        for key in [
+            "caller_check_mode",
+            "caller_check_refusal_severity",
+            "caller_check_unidentified_severity",
+            "caller_check_relay_correlation_severity",
+            "caller_check_relay_correlation_window_secs",
+            "caller_check_cooldown_secs",
+            "caller_check_launchers_and_relays",
+            "caller_check_helper_mode",
+            "caller_check_helper_minimum_peer_version",
+            "caller_check_container_runtimes",
+            "agent_interpreter_script_entries",
+        ] {
+            let mut value = complete.clone();
+            assert!(
+                value.as_object_mut().unwrap().remove(key).is_some(),
+                "{key}"
+            );
+            assert!(
+                serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
+                "{key} missing parsed"
+            );
+        }
+        let mut value = complete;
+        value["caller_check_cooldown_secs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("refusal_finding");
+        assert!(serde_json::from_value::<CveDetectionParamsJSON>(value).is_err());
+    }
+
+    /// `enforce` is the stricter mode, whichever reading it comes from; the
+    /// start's hold does not serve the mode off (it is not a held switch);
+    /// the embedded reading is the snapshot's.
+    #[test]
+    fn test_caller_check_mode_order_and_hold() {
+        use CallerCheckMode::{Enforce, Record};
+        assert_eq!(Record.stricter(Enforce), Enforce);
+        assert_eq!(Enforce.stricter(Record), Enforce);
+        assert_eq!(Record.stricter(Record), Record);
+        let mut params = build_fallback_params();
+        for mode in [Record, Enforce] {
+            params.caller_check_mode = mode;
+            assert_eq!(held_view(&params).caller_check_mode, mode);
+        }
+        assert_eq!(embedded_caller_check_mode(), Record);
+    }
+
+    /// Neither mode is embedded as `enforce`: a build that embeds it refuses
+    /// callers (the core) or peers (the helper) before any published params
+    /// arrive, so it needs the evidence of the four-platform false-refusal
+    /// run first. A published `enforce` still turns either on without a
+    /// release.
+    #[test]
+    fn test_no_caller_check_mode_is_embedded_as_enforce() {
+        let embedded = build_fallback_params();
+        for (key, mode) in [
+            ("caller_check_mode", embedded.caller_check_mode),
+            (
+                "caller_check_helper_mode",
+                embedded.caller_check_helper_mode,
+            ),
+        ] {
+            assert_ne!(
+                mode,
+                CallerCheckMode::Enforce,
+                "{key} is embedded as `enforce`: embedding `enforce` needs a full period in \
+                 `record` with no would-refuse, and the release checklist line"
+            );
+        }
+    }
+
+    /// The start rule: before a refresh of this run found the published
+    /// file, a kept copy raises the embedded mode and never lowers it; once
+    /// one did, the published mode stands, `record` included.
+    #[test]
+    fn test_caller_check_mode_start_rule() {
+        use CallerCheckMode::{Enforce, Record};
+        use CallerCheckModeSource::{Embedded, KeptCopy, PublishedThisRun};
+        // No kept copy: the embedded mode.
+        assert_eq!(
+            caller_check_mode_by_start_rule(Enforce, Enforce, Embedded),
+            Enforce
+        );
+        assert_eq!(
+            caller_check_mode_by_start_rule(Record, Record, Embedded),
+            Record
+        );
+        // A kept `record` with `enforce` embedded: `enforce`.
+        assert_eq!(
+            caller_check_mode_by_start_rule(Enforce, Record, KeptCopy),
+            Enforce
+        );
+        // A refreshed `record` with `enforce` embedded: `record`.
+        assert_eq!(
+            caller_check_mode_by_start_rule(Enforce, Record, PublishedThisRun),
+            Record
+        );
+        // A kept `enforce` with `record` embedded: `enforce`.
+        assert_eq!(
+            caller_check_mode_by_start_rule(Record, Enforce, KeptCopy),
+            Enforce
+        );
+        assert_eq!(
+            caller_check_mode_by_start_rule(Record, Enforce, PublishedThisRun),
+            Enforce
+        );
+        // No refresh ran in this test process: nothing is confirmed.
+        assert_ne!(caller_check_mode_source(), PublishedThisRun);
+        assert_eq!(caller_check_core_mode(), Record);
+        assert_eq!(caller_check_helper_mode(), Record);
+    }
+
+    /// An interpreter running an agent's harness script is read as that
+    /// agent, on either separator and at a path component's start only; a
+    /// launcher or relay is matched by its tool name on its own platform.
+    #[test]
+    fn test_caller_check_interpreter_entries_and_relays() {
+        use crate::agent_visibility_params::DesktopPlatform;
+        let params = build_fallback_params();
+        assert_eq!(
+            params
+                .interpreter_script_agent(
+                    "/opt/homebrew/bin/node",
+                    "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                )
+                .as_deref(),
+            Some("claude_code")
+        );
+        assert_eq!(
+            params
+                .interpreter_script_agent(
+                    r"C:\Program Files\nodejs\node.exe",
+                    r"C:\Users\u\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js",
+                )
+                .as_deref(),
+            Some("codex")
+        );
+        // Another interpreter, another script, a fragment inside a longer
+        // component, an empty script: no agent.
+        assert!(params
+            .interpreter_script_agent(
+                "/usr/bin/python3",
+                "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+            )
+            .is_none());
+        assert!(params
+            .interpreter_script_agent("/usr/bin/node", "/home/u/app/server.js")
+            .is_none());
+        assert!(params
+            .interpreter_script_agent("/usr/bin/node", "/home/u/mynode_modules/openclaw/x.mjs")
+            .is_none());
+        assert!(params
+            .interpreter_script_agent("/usr/bin/node", "")
+            .is_none());
+
+        let linux = Some(DesktopPlatform::Linux);
+        let windows = Some(DesktopPlatform::Windows);
+        assert!(params.is_caller_check_launcher_or_relay(linux, "/usr/bin/systemd-run"));
+        assert!(params.is_caller_check_launcher_or_relay(windows, r"C:\Windows\System32\wsl.exe"));
+        assert!(params.is_caller_check_launcher_or_relay(windows, "SCHTASKS.EXE"));
+        assert!(!params.is_caller_check_launcher_or_relay(windows, "/usr/bin/systemd-run"));
+        assert!(!params.is_caller_check_launcher_or_relay(linux, "/bin/bash"));
+        assert!(!params.is_caller_check_launcher_or_relay(None, "ssh"));
+        assert!(!params.is_caller_check_launcher_or_relay(linux, ""));
+        assert_eq!(image_tool_name(r"C:\Tools\Docker.EXE"), "docker");
+        // A chain through a container runtime, by tool name, on its own
+        // platform only.
+        let container_chain = [
+            "/bin/busybox",
+            "/usr/bin/containerd-shim-runc-v2",
+            "/usr/lib/systemd/systemd",
+        ];
+        assert!(params.chain_passes_through_container_runtime(linux, container_chain));
+        assert!(!params.chain_passes_through_container_runtime(
+            linux,
+            [
+                "/usr/bin/bash",
+                "/usr/sbin/sshd",
+                "/usr/lib/systemd/systemd"
+            ]
+        ));
+        assert!(!params.chain_passes_through_container_runtime(windows, container_chain));
+        assert!(!params.chain_passes_through_container_runtime(None, container_chain));
+        assert_eq!(image_tool_name("/usr/bin/ssh"), "ssh");
     }
 
     /// The nested grading is published at `count` (measured, not

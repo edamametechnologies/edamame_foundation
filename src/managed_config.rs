@@ -67,6 +67,9 @@ pub const KEY_FILE_MONITOR_ENABLED: &str = "FileMonitorEnabled";
 pub const KEY_LAN_AUTO_SCAN: &str = "LanAutoScan";
 pub const KEY_LOCK_MONITORING: &str = "LockMonitoring";
 pub const KEY_HIDE_AI_SETTINGS: &str = "HideAISettings";
+/// The local RPC caller check's mode (`record` or `enforce`): above the
+/// params' mode and its start rule.
+pub const KEY_CALLER_CHECK_MODE: &str = "CallerCheckMode";
 
 /// Every key the app reads, in documentation order.
 pub const MANAGED_POLICY_KEYS: &[&str] = &[
@@ -88,6 +91,7 @@ pub const MANAGED_POLICY_KEYS: &[&str] = &[
     KEY_LAN_AUTO_SCAN,
     KEY_LOCK_MONITORING,
     KEY_HIDE_AI_SETTINGS,
+    KEY_CALLER_CHECK_MODE,
 ];
 
 /// A raw policy value as the OS store holds it.
@@ -186,6 +190,8 @@ pub struct ManagedPolicy {
     pub lan_auto_scan: Option<bool>,
     pub lock_monitoring: bool,
     pub hide_ai_settings: bool,
+    /// The local RPC caller check's mode, pinned.
+    pub caller_check_pin: Option<crate::vuln_detector_params::CallerCheckMode>,
     /// Keys the store held (valid or not), in [`MANAGED_POLICY_KEYS`] order.
     pub present_keys: Vec<String>,
     /// One line per rejected value or ignored lock.
@@ -381,6 +387,22 @@ impl ManagedPolicy {
 
         policy.hide_ai_settings =
             bool_value(values, KEY_HIDE_AI_SETTINGS, &mut errors).unwrap_or(false);
+
+        policy.caller_check_pin = match string_value(values, KEY_CALLER_CHECK_MODE, &mut errors)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            None => None,
+            Some("record") => Some(crate::vuln_detector_params::CallerCheckMode::Record),
+            Some("enforce") => Some(crate::vuln_detector_params::CallerCheckMode::Enforce),
+            Some(other) => {
+                errors.push(format!(
+                    "{}: '{}' is not one of record, enforce",
+                    KEY_CALLER_CHECK_MODE, other
+                ));
+                None
+            }
+        };
 
         policy.errors = errors;
         policy
@@ -947,6 +969,30 @@ mod tests {
         assert!(policy.lock_protection);
         assert_eq!(policy.network_monitoring_consent, Some(true));
         assert_eq!(policy.present_keys.len(), 11);
+    }
+
+    /// The caller check's pin: `record` or `enforce`, in any case; anything
+    /// else is an error and pins nothing.
+    #[test]
+    fn the_caller_check_pin_takes_record_or_enforce() {
+        use crate::vuln_detector_params::CallerCheckMode;
+        for (text, expected) in [
+            ("record", CallerCheckMode::Record),
+            ("Enforce", CallerCheckMode::Enforce),
+            (" enforce ", CallerCheckMode::Enforce),
+        ] {
+            let policy = ManagedPolicy::from_values(&values(&[(KEY_CALLER_CHECK_MODE, s(text))]));
+            assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+            assert_eq!(policy.caller_check_pin, Some(expected), "{text}");
+            assert!(policy.is_managed());
+        }
+        for wrong in [s("off"), ManagedValue::Bool(true)] {
+            let policy = ManagedPolicy::from_values(&values(&[(KEY_CALLER_CHECK_MODE, wrong)]));
+            assert_eq!(policy.caller_check_pin, None);
+            assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+        }
+        assert!(MANAGED_POLICY_KEYS.contains(&KEY_CALLER_CHECK_MODE));
+        assert_eq!(ManagedPolicy::default().caller_check_pin, None);
     }
 
     #[test]

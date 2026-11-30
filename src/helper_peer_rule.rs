@@ -1,0 +1,1324 @@
+//! The helper's rule on the peers of its channel.
+//!
+//! The helper runs privileged and acts on orders. Its one legitimate peer is
+//! the installed application (whose core sends the orders); any other local
+//! process that obtained the client certificate could otherwise drive it.
+//! The rule reads each connection when it is accepted, before the TLS
+//! handshake: every process the read names (the kernel's record of the
+//! client end and its holders, `flodbadd::local_peer`) must be the
+//! application:
+//!
+//! - macOS: its running code passes `anchor apple generic and identifier
+//!   "<the application's bundle id>"` with the leaf certificate of a
+//!   Developer ID or Mac App Store signature (a development signature does
+//!   not pass), its code directory carries the publisher's team identifier,
+//!   and its bundle lies under an install root. The process's start is read
+//!   again after the signature check, so a pid taken by another process
+//!   during the check is never accepted.
+//! - Windows: its image is signed by the publisher (Authenticode), and the
+//!   process belongs to one of the application's package families (its
+//!   package identity, read from the process); when the identity cannot be
+//!   read, its image lies in the application's package directory under the
+//!   system's own `WindowsApps` root.
+//! - The version (the sealed `Info.plist` on macOS, the version resource on
+//!   Windows) gates nothing while the published minimum
+//!   (`vuln_detector_params::caller_check_helper_minimum_peer_version`) is
+//!   `0.0.0`. A published minimum above it refuses an older application, or
+//!   one whose version could not be read: the application and its helper
+//!   update separately, so the minimum is raised only once the applications
+//!   in use have updated.
+//!
+//! The identity is compiled in. A connection the read cannot settle (no
+//! holder, no kernel record, a process gone or started after the accept),
+//! a peer whose identity could not be measured, and a connection whose check
+//! did not end within its deadline or found no room in the check queue
+//! (`unchecked`) are refused: never accepted by default.
+//!
+//! The rule is defence in depth on the image: it proves which signed program
+//! a peer's process was started from, not the code running in it. Code
+//! injected into the application's own process passes it.
+//!
+//! The mode is the helper's own (`vuln_detector_params::caller_check_helper_mode`):
+//! `enforce` drops a refused connection before TLS; `record` accepts it and
+//! logs the refusal `enforce` would have made. A helper built with the
+//! `caller-check-test-peers` feature (development and test machines only,
+//! never a shipping build) does the same as `record` whatever the mode.
+
+use crate::rpc_peer::LineBudget;
+use crate::vuln_detector_params::CallerCheckMode;
+use flodbadd::local_peer::{AcceptedPeer, Unresolved};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// The application's bundle identifier (macOS).
+pub const APPLICATION_BUNDLE_ID: &str = "com.edamametechnologies.edamame";
+/// The publisher's team identifier in the application's code directory
+/// (macOS): the same for the Developer ID and the App Store signatures.
+pub const APPLICATION_TEAM_ID: &str = "WSL782B48J";
+/// The leaf certificate markers of a distribution signature (macOS): a
+/// Developer ID application and the Mac App Store. A development signature
+/// carries neither.
+pub const MACOS_DISTRIBUTION_LEAF_MARKERS: &[&str] =
+    &["1.2.840.113635.100.6.1.13", "1.2.840.113635.100.6.1.9"];
+/// Where an installed application bundle lies (macOS).
+pub const MACOS_INSTALL_ROOTS: &[&str] = &["/Applications/"];
+/// The Authenticode signer of the application's executable (Windows).
+pub const WINDOWS_PUBLISHER: &str = "EDAMAME TECHNOLOGIES SAS";
+/// The application's package name (Windows).
+pub const WINDOWS_PACKAGE_NAME: &str = "EDAMAMETechnologies.EDAMAMESecurity";
+/// The publisher identifiers of the application's packages (Windows), as
+/// the system derives them from the package's publisher: the Store package
+/// and the package distributed outside the Store.
+pub const WINDOWS_PACKAGE_PUBLISHER_IDS: &[&str] = &["ydj36hqfg5erw", "rx2dyyqk4mc6r"];
+
+/// Whether this helper accepts the peers its rule refuses (and logs what it
+/// would have refused): the `caller-check-test-peers` feature, for the
+/// helpers of development and test machines. Never in a shipping build.
+pub const TEST_PEERS: bool = cfg!(feature = "caller-check-test-peers");
+
+/// A string present only in a build with the test feature, which a release
+/// check looks for in the artefact.
+#[cfg(feature = "caller-check-test-peers")]
+pub const TEST_PEERS_BUILD_MARKER: &str = "edamame-helper-caller-check-test-peers-build";
+
+/// At most this many checks run at once.
+pub const CHECK_CONCURRENCY: usize = 4;
+/// At most this many accepted connections wait for or run a check; past it
+/// a connection is `unchecked` at once.
+pub const CHECK_QUEUE_MAX: usize = 64;
+/// A check that has not ended this long after the accept is `unchecked`.
+pub const CHECK_DEADLINE: Duration = Duration::from_secs(2);
+/// The warn lines of one peer image per minute; past them the lines are
+/// counted and the count said with the next line written.
+pub const LOG_LINES_PER_IMAGE_PER_MINUTE: u32 = 20;
+
+/// What the rule did since the helper started.
+#[derive(Debug, Default)]
+struct RuleCounters {
+    checked: AtomicU64,
+    accepted: AtomicU64,
+    would_refuse: AtomicU64,
+    refused: AtomicU64,
+    unchecked: AtomicU64,
+}
+
+static COUNTERS: once_cell::sync::Lazy<RuleCounters> =
+    once_cell::sync::Lazy::new(RuleCounters::default);
+
+/// The rule's counters: connections checked, accepted, accepted although
+/// `enforce` would have refused them, refused, and unchecked (among the
+/// would-refuse or refused ones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCounts {
+    pub checked: u64,
+    pub accepted: u64,
+    pub would_refuse: u64,
+    pub refused: u64,
+    pub unchecked: u64,
+}
+
+pub fn rule_counts() -> RuleCounts {
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    RuleCounts {
+        checked: load(&COUNTERS.checked),
+        accepted: load(&COUNTERS.accepted),
+        would_refuse: load(&COUNTERS.would_refuse),
+        refused: load(&COUNTERS.refused),
+        unchecked: load(&COUNTERS.unchecked),
+    }
+}
+
+/// Count one action.
+fn note_action(action: &PeerAction) {
+    COUNTERS.checked.fetch_add(1, Ordering::Relaxed);
+    let refusal = match action {
+        PeerAction::Accept => {
+            COUNTERS.accepted.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        PeerAction::AcceptRecorded { would_refuse } => {
+            COUNTERS.accepted.fetch_add(1, Ordering::Relaxed);
+            COUNTERS.would_refuse.fetch_add(1, Ordering::Relaxed);
+            would_refuse
+        }
+        PeerAction::Refuse { refusal } => {
+            COUNTERS.refused.fetch_add(1, Ordering::Relaxed);
+            refusal
+        }
+    };
+    if matches!(refusal, PeerRefusal::Unchecked { .. }) {
+        COUNTERS.unchecked.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The `helper_flags` entries of the rule: the test feature, and the
+/// connections accepted although `enforce` would have refused them, refused,
+/// and unchecked since the helper started.
+pub fn helper_flag() -> String {
+    let counts = rule_counts();
+    format!(
+        "caller_check_test_peers={TEST_PEERS},caller_check_would_refuse={},caller_check_refused={},caller_check_unchecked={}",
+        counts.would_refuse, counts.refused, counts.unchecked
+    )
+}
+
+/// Say at the helper's start how its rule runs (its mode, the test
+/// feature, the minimum version).
+pub fn log_rule_at_start() {
+    info!(
+        "Helper peer rule: mode {}, caller_check_test_peers={}, minimum application version {}",
+        crate::vuln_detector_params::caller_check_helper_mode().as_str(),
+        TEST_PEERS,
+        minimum_peer_version()
+    );
+    #[cfg(feature = "caller-check-test-peers")]
+    warn!(
+        "Helper peer rule: test build ({}): refused peers are accepted and logged",
+        TEST_PEERS_BUILD_MARKER
+    );
+}
+
+/// A version as `major.minor.patch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PeerVersion(pub u32, pub u32, pub u32);
+
+impl std::fmt::Display for PeerVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+impl PeerVersion {
+    /// The version that gates nothing.
+    pub const NONE: PeerVersion = PeerVersion(0, 0, 0);
+
+    /// `major.minor.patch` at the start of `text` (`2.3.4`, `2.3.4.0`,
+    /// `2.3.4+56`); `None` when it does not start so.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text
+            .trim()
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse::<u32>().ok());
+        Some(PeerVersion(parts.next()??, parts.next()??, parts.next()??))
+    }
+
+    /// Exactly `major.minor.patch`, as the published minimum is written.
+    pub fn parse_exact(text: &str) -> Option<Self> {
+        let parts: Vec<&str> = text.trim().split('.').collect();
+        if parts.len() != 3
+            || parts
+                .iter()
+                .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        Some(PeerVersion(
+            parts[0].parse().ok()?,
+            parts[1].parse().ok()?,
+            parts[2].parse().ok()?,
+        ))
+    }
+}
+
+/// The oldest application version the rule accepts: the published minimum.
+/// One that does not read as a version gates nothing (said once): the
+/// gate's purpose is to keep the helper usable by applications that have
+/// not updated, and the publication's validator rejects such a value.
+pub fn minimum_peer_version() -> PeerVersion {
+    let text = crate::vuln_detector_params::caller_check_helper_minimum_peer_version();
+    PeerVersion::parse_exact(&text).unwrap_or_else(|| {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::AcqRel) {
+            warn!(
+                "Helper peer rule: the minimum application version '{}' does not read as a version; no version is required",
+                text
+            );
+        }
+        PeerVersion::NONE
+    })
+}
+
+/// What was measured of one process the read named. `None`: not measured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerFacts {
+    pub pid: u32,
+    pub start_ms: Option<u64>,
+    pub image: Option<String>,
+    /// The code is the application's (macOS: the requirement, a
+    /// distribution leaf and the team identifier; Windows: the publisher's
+    /// valid signature).
+    pub signed_as_application: Option<bool>,
+    /// The image lies under an install root (macOS), or the process belongs
+    /// to the application's package (Windows).
+    pub under_install_root: Option<bool>,
+    pub version: Option<PeerVersion>,
+    /// The pid still holds the process of `start_ms` after the measure.
+    pub same_process_after: Option<bool>,
+}
+
+/// Why a peer is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum PeerRefusal {
+    /// The read could not settle who is on the other end.
+    Unresolved { why: String },
+    /// The read named no process.
+    NoProcess,
+    /// A process's signature could not be measured.
+    SignatureUnmeasured { pid: u32 },
+    /// A process is not the application.
+    NotTheApplication { pid: u32 },
+    /// Where a process's image lies could not be read.
+    InstallRootUnmeasured { pid: u32 },
+    /// A process's image lies outside the install roots (outside the
+    /// application's package).
+    OutsideInstallRoot { pid: u32 },
+    /// A process's version could not be read, under a minimum.
+    VersionUnmeasured { pid: u32 },
+    /// A process is an application older than the minimum.
+    VersionBelowMinimum { pid: u32, version: PeerVersion },
+    /// The pid held another process after the measure (or none).
+    ProcessReplaced { pid: u32 },
+    /// The check did not end in time, or found no room in its queue.
+    Unchecked { why: String },
+}
+
+/// The rule: the read settled the caller, and every process named is the
+/// application (its signature, where it lies, the same process after the
+/// measure); under a published minimum, at that version or later. The first
+/// failure, in the order of `facts`, is the refusal.
+pub fn judge(
+    unresolved: Option<Unresolved>,
+    facts: &[PeerFacts],
+    minimum: PeerVersion,
+) -> Result<(), PeerRefusal> {
+    if let Some(why) = unresolved {
+        return Err(PeerRefusal::Unresolved {
+            why: why.as_str().to_string(),
+        });
+    }
+    if facts.is_empty() {
+        return Err(PeerRefusal::NoProcess);
+    }
+    for fact in facts {
+        let pid = fact.pid;
+        match fact.signed_as_application {
+            None => return Err(PeerRefusal::SignatureUnmeasured { pid }),
+            Some(false) => return Err(PeerRefusal::NotTheApplication { pid }),
+            Some(true) => {}
+        }
+        match fact.under_install_root {
+            None => return Err(PeerRefusal::InstallRootUnmeasured { pid }),
+            Some(false) => return Err(PeerRefusal::OutsideInstallRoot { pid }),
+            Some(true) => {}
+        }
+        if minimum > PeerVersion::NONE {
+            match fact.version {
+                None => return Err(PeerRefusal::VersionUnmeasured { pid }),
+                Some(version) if version < minimum => {
+                    return Err(PeerRefusal::VersionBelowMinimum { pid, version })
+                }
+                Some(_) => {}
+            }
+        }
+        if fact.same_process_after != Some(true) {
+            return Err(PeerRefusal::ProcessReplaced { pid });
+        }
+    }
+    Ok(())
+}
+
+/// What the helper does with a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PeerAction {
+    Accept,
+    /// Accepted although the rule refuses it (`record`, or a test build):
+    /// logged with the refusal `enforce` would have made.
+    AcceptRecorded {
+        would_refuse: PeerRefusal,
+    },
+    /// Dropped before TLS.
+    Refuse {
+        refusal: PeerRefusal,
+    },
+}
+
+/// The action for a judgement, by the mode and the test feature.
+pub fn act(
+    judgement: Result<(), PeerRefusal>,
+    mode: CallerCheckMode,
+    test_peers: bool,
+) -> PeerAction {
+    match judgement {
+        Ok(()) => PeerAction::Accept,
+        Err(refusal) if mode == CallerCheckMode::Enforce && !test_peers => {
+            PeerAction::Refuse { refusal }
+        }
+        Err(refusal) => PeerAction::AcceptRecorded {
+            would_refuse: refusal,
+        },
+    }
+}
+
+/// The action for a connection that could not be checked, in the helper's
+/// mode.
+pub fn unchecked_action(why: &str) -> PeerAction {
+    act(
+        Err(PeerRefusal::Unchecked {
+            why: why.to_string(),
+        }),
+        crate::vuln_detector_params::caller_check_helper_mode(),
+        TEST_PEERS,
+    )
+}
+
+/// Read and judge the connection accepted on `server_local` from `peer`,
+/// in the helper's mode. Blocking (a socket sweep, signature checks).
+pub fn check_accepted_peer(
+    server_local: SocketAddr,
+    peer: SocketAddr,
+) -> (PeerAction, AcceptedPeer, Vec<PeerFacts>) {
+    let accepted = AcceptedPeer::read_at_accept(server_local, peer);
+    let facts: Vec<PeerFacts> = accepted
+        .processes()
+        .into_iter()
+        .map(|(pid, start_ms, image)| measure_peer(pid, start_ms, image))
+        .collect();
+    let judgement = judge(accepted.unresolved(), &facts, minimum_peer_version());
+    let action = act(
+        judgement,
+        crate::vuln_detector_params::caller_check_helper_mode(),
+        TEST_PEERS,
+    );
+    (action, accepted, facts)
+}
+
+static LOG_BUDGET: once_cell::sync::Lazy<LineBudget> =
+    once_cell::sync::Lazy::new(|| LineBudget::new(LOG_LINES_PER_IMAGE_PER_MINUTE, 256));
+
+/// Count and log a connection's action: a refusal, or what `enforce` would
+/// have refused, at warn with the processes named (pids, images), within
+/// the lines of its first image per minute; an accepted peer at debug.
+pub async fn log_action(action: &PeerAction, facts: &[PeerFacts]) {
+    note_action(action);
+    let named: Vec<String> = facts
+        .iter()
+        .map(|fact| {
+            format!(
+                "{} {}",
+                fact.pid,
+                fact.image.as_deref().unwrap_or("<unread>")
+            )
+        })
+        .collect();
+    if let PeerAction::Accept = action {
+        tracing::debug!("Helper peer rule: accepted {:?}", named);
+        return;
+    }
+    let image = facts
+        .first()
+        .and_then(|fact| fact.image.as_deref())
+        .unwrap_or("<none>");
+    let Some(dropped) = LOG_BUDGET
+        .take(image, flodbadd::process_events::now_ms())
+        .await
+    else {
+        return;
+    };
+    let dropped = if dropped > 0 {
+        format!(" ({dropped} lines of this image dropped before)")
+    } else {
+        String::new()
+    };
+    match action {
+        PeerAction::Accept => {}
+        PeerAction::AcceptRecorded { would_refuse } => {
+            if let PeerRefusal::Unchecked { why } = would_refuse {
+                warn!(
+                    "Helper peer rule: would refuse (unchecked: {}) {:?}; accepted (mode record or test build){}",
+                    why, named, dropped
+                )
+            } else {
+                warn!(
+                    "Helper peer rule: would refuse {:?} ({:?}); accepted (mode record or test build){}",
+                    named, would_refuse, dropped
+                )
+            }
+        }
+        PeerAction::Refuse { refusal } => {
+            warn!(
+                "Helper peer rule: refused {:?} ({:?}){}",
+                named, refusal, dropped
+            )
+        }
+    }
+}
+
+/// Measure one process the read named.
+pub fn measure_peer(pid: u32, start_ms: Option<u64>, image: Option<String>) -> PeerFacts {
+    let measured = platform::measure(pid, image.as_deref());
+    let same_process_after = start_ms.map(|start| {
+        flodbadd::process_events::process_start_ms(pid)
+            .is_some_and(|now| !flodbadd::process_events::starts_differ(Some(start), Some(now)))
+    });
+    PeerFacts {
+        pid,
+        start_ms,
+        image: measured.image.or(image),
+        signed_as_application: measured.signed_as_application,
+        under_install_root: measured.under_install_root,
+        version: measured.version,
+        same_process_after,
+    }
+}
+
+/// What a platform measured of a process.
+#[derive(Debug, Default)]
+struct Measured {
+    image: Option<String>,
+    signed_as_application: Option<bool>,
+    under_install_root: Option<bool>,
+    version: Option<PeerVersion>,
+}
+
+/// Whether a macOS bundle path lies under an install root.
+pub fn macos_under_install_root(path: &str) -> bool {
+    !path.contains("/../")
+        && MACOS_INSTALL_ROOTS
+            .iter()
+            .any(|root| path.starts_with(root))
+}
+
+/// The code requirement a macOS peer's running code must pass.
+pub fn macos_requirement() -> String {
+    let leaves: Vec<String> = MACOS_DISTRIBUTION_LEAF_MARKERS
+        .iter()
+        .map(|marker| format!("certificate leaf[field.{marker}] exists"))
+        .collect();
+    format!(
+        "anchor apple generic and identifier \"{APPLICATION_BUNDLE_ID}\" and ({})",
+        leaves.join(" or ")
+    )
+}
+
+/// The publisher identifier the system derives from a package's publisher
+/// (Windows): the first 64 bits of the SHA-256 of the publisher in UTF-16LE,
+/// with a zero bit appended, in Crockford's base 32.
+pub fn windows_publisher_id(publisher: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let utf16: Vec<u8> = publisher
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let digest = Sha256::digest(&utf16);
+    let first: [u8; 8] = <[u8; 8]>::try_from(&digest[..8]).expect("eight bytes");
+    let mut bits = u128::from(u64::from_be_bytes(first));
+    bits <<= 1;
+    (0..13)
+        .rev()
+        .map(|index| ALPHABET[((bits >> (index * 5)) & 0x1f) as usize] as char)
+        .collect()
+}
+
+/// Whether a package family is one of the application's (Windows).
+pub fn windows_family_is_application(family: &str) -> bool {
+    let Some((name, publisher_id)) = family.rsplit_once('_') else {
+        return false;
+    };
+    name.eq_ignore_ascii_case(WINDOWS_PACKAGE_NAME)
+        && WINDOWS_PACKAGE_PUBLISHER_IDS
+            .iter()
+            .any(|id| publisher_id.eq_ignore_ascii_case(id))
+}
+
+/// Whether a Windows image lies in one of the application's package
+/// directories directly under `windows_apps_root` (the system's own
+/// `WindowsApps`): `<root>\<name>_<version>_<arch>_<resource>_<publisher id>\...`.
+pub fn windows_in_package_dir(path: &str, windows_apps_root: &str) -> bool {
+    let normalize = |text: &str| {
+        let text = text.replace('/', "\\");
+        let text = text
+            .strip_prefix("\\\\?\\")
+            .map(str::to_string)
+            .unwrap_or(text);
+        text.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    let path = normalize(path);
+    let root = normalize(windows_apps_root);
+    if root.is_empty() {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix(&format!("{root}\\")) else {
+        return false;
+    };
+    let mut components = rest.split('\\');
+    let Some(directory) = components.next() else {
+        return false;
+    };
+    let below: Vec<&str> = components.collect();
+    if below.is_empty()
+        || below
+            .iter()
+            .any(|component| component.is_empty() || *component == "." || *component == "..")
+    {
+        return false;
+    }
+    let prefix = format!("{}_", WINDOWS_PACKAGE_NAME.to_ascii_lowercase());
+    directory.starts_with(&prefix)
+        && WINDOWS_PACKAGE_PUBLISHER_IDS
+            .iter()
+            .any(|id| directory.ends_with(&format!("__{id}")))
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{Measured, PeerVersion, APPLICATION_TEAM_ID};
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::{CFString, CFStringRef};
+    use security_framework::os::macos::code_signing::{
+        Flags, GuestAttributes, SecCode, SecRequirement,
+    };
+    use std::str::FromStr;
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        fn SecCodeCopySigningInformation(
+            code: *const std::ffi::c_void,
+            flags: u32,
+            information: *mut CFDictionaryRef,
+        ) -> i32;
+        static kSecCodeInfoTeamIdentifier: CFStringRef;
+        static kSecCodeInfoPList: CFStringRef;
+    }
+
+    /// `kSecCSSigningInformation`.
+    const SIGNING_INFORMATION: u32 = 1 << 1;
+
+    /// The running code of `pid`: the requirement, the team identifier in
+    /// its signing information, its bundle path and the version its sealed
+    /// `Info.plist` carries.
+    pub(super) fn measure(pid: u32, _image: Option<&str>) -> Measured {
+        let mut attributes = GuestAttributes::new();
+        attributes.set_pid(pid as i32);
+        let Ok(code) = SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE) else {
+            return Measured::default();
+        };
+        let requirement = SecRequirement::from_str(&super::macos_requirement());
+        let requirement_met = requirement
+            .ok()
+            .map(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
+        let mut information: CFDictionaryRef = std::ptr::null();
+        // SAFETY: the code object outlives the call; the dictionary it
+        // returns is owned by this function (create rule).
+        let status = unsafe {
+            SecCodeCopySigningInformation(
+                code.as_concrete_TypeRef() as *const std::ffi::c_void,
+                SIGNING_INFORMATION,
+                &mut information,
+            )
+        };
+        let (team, version) = if status == 0 && !information.is_null() {
+            let information: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_create_rule(information) };
+            let team = information
+                .find(unsafe { CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier) })
+                .and_then(|value| value.downcast::<CFString>())
+                .map(|team| team.to_string());
+            let version = information
+                .find(unsafe { CFString::wrap_under_get_rule(kSecCodeInfoPList) })
+                .and_then(|value| value.downcast::<CFDictionary>())
+                .and_then(|plist| {
+                    let plist: CFDictionary<CFString, CFType> =
+                        unsafe { CFDictionary::wrap_under_get_rule(plist.as_concrete_TypeRef()) };
+                    plist
+                        .find(CFString::from_static_string("CFBundleShortVersionString"))
+                        .and_then(|value| value.downcast::<CFString>())
+                        .and_then(|text| PeerVersion::parse(&text.to_string()))
+                });
+            (Some(team), version)
+        } else {
+            (None, None)
+        };
+        let signed_as_application = match (requirement_met, team) {
+            (Some(true), Some(Some(team))) => Some(team == APPLICATION_TEAM_ID),
+            (Some(true), Some(None)) => Some(false),
+            (Some(false), _) => Some(false),
+            _ => None,
+        };
+        let image = code
+            .path(Flags::NONE)
+            .ok()
+            .and_then(|url| url.to_path())
+            .map(|path| path.to_string_lossy().to_string());
+        Measured {
+            under_install_root: image.as_deref().map(super::macos_under_install_root),
+            image,
+            signed_as_application,
+            version,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::{Measured, PeerVersion, WINDOWS_PUBLISHER};
+
+    /// The image's Authenticode signer and version resource; the process's
+    /// package family, else where its image lies.
+    pub(super) fn measure(pid: u32, image: Option<&str>) -> Measured {
+        let Some(image) = image.filter(|image| !image.is_empty()) else {
+            return Measured::default();
+        };
+        let attestation = crate::publisher_attestation::attest_binary(image);
+        let signed_as_application = match (&attestation.publisher, attestation.platform_signed) {
+            (Some(publisher), _) => Some(publisher.trim() == WINDOWS_PUBLISHER),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        };
+        let under_install_root = match package_family(pid) {
+            PackageFamily::Named(family) => Some(super::windows_family_is_application(&family)),
+            PackageFamily::NoPackage => Some(false),
+            PackageFamily::Unread => {
+                windows_apps_root().map(|root| super::windows_in_package_dir(image, &root))
+            }
+        };
+        Measured {
+            image: Some(image.to_string()),
+            signed_as_application,
+            under_install_root,
+            version: file_version(image),
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum PackageFamily {
+        Named(String),
+        /// The process has no package identity.
+        NoPackage,
+        /// The identity could not be read.
+        Unread,
+    }
+
+    /// The package family of the process `pid`, read on a limited-query
+    /// handle.
+    pub(super) fn package_family(pid: u32) -> PackageFamily {
+        use windows::Win32::Foundation::{
+            CloseHandle, APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
+            HANDLE, WIN32_ERROR,
+        };
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        windows::core::link!("kernel32.dll" "system" fn GetPackageFamilyName(hprocess: HANDLE, packagefamilynamelength: *mut u32, packagefamilyname: windows::core::PWSTR) -> WIN32_ERROR);
+        // SAFETY: the handle is closed before return; the buffer is sized
+        // by the first call and outlives the second.
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return PackageFamily::Unread;
+            };
+            let mut length: u32 = 0;
+            let first = GetPackageFamilyName(process, &mut length, windows::core::PWSTR::null());
+            let family = if first == APPMODEL_ERROR_NO_PACKAGE {
+                PackageFamily::NoPackage
+            } else if first == ERROR_INSUFFICIENT_BUFFER && length > 0 && length < 1024 {
+                let mut buffer = vec![0u16; length as usize];
+                let second = GetPackageFamilyName(
+                    process,
+                    &mut length,
+                    windows::core::PWSTR(buffer.as_mut_ptr()),
+                );
+                if second == ERROR_SUCCESS {
+                    let end = buffer
+                        .iter()
+                        .position(|unit| *unit == 0)
+                        .unwrap_or(buffer.len());
+                    PackageFamily::Named(String::from_utf16_lossy(&buffer[..end]))
+                } else {
+                    PackageFamily::Unread
+                }
+            } else {
+                PackageFamily::Unread
+            };
+            let _ = CloseHandle(process);
+            family
+        }
+    }
+
+    /// The system's own `WindowsApps` root: under the Program Files known
+    /// folder, resolved at run time.
+    pub(super) fn windows_apps_root() -> Option<String> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+        };
+        // SAFETY: the returned string is read, then freed as the call asks.
+        unsafe {
+            let path = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+            let text = path.to_string().ok();
+            CoTaskMemFree(Some(path.0 as *const std::ffi::c_void));
+            text.filter(|text| !text.is_empty())
+                .map(|text| format!("{}\\WindowsApps", text.trim_end_matches('\\')))
+        }
+    }
+
+    /// The fixed file version of the image's version resource.
+    fn file_version(path: &str) -> Option<PeerVersion> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+        };
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: the buffer is sized by the first call and outlives the
+        // query; the fixed info pointer points into it and is read while it
+        // lives.
+        unsafe {
+            let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None);
+            if size == 0 {
+                return None;
+            }
+            let mut buffer = vec![0u8; size as usize];
+            GetFileVersionInfoW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                size,
+                buffer.as_mut_ptr().cast(),
+            )
+            .ok()?;
+            let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut length: u32 = 0;
+            let root: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+            if !VerQueryValueW(
+                buffer.as_ptr().cast(),
+                PCWSTR(root.as_ptr()),
+                &mut info,
+                &mut length,
+            )
+            .as_bool()
+                || info.is_null()
+                || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+            {
+                return None;
+            }
+            let fixed = &*(info as *const VS_FIXEDFILEINFO);
+            Some(PeerVersion(
+                fixed.dwFileVersionMS >> 16,
+                fixed.dwFileVersionMS & 0xffff,
+                fixed.dwFileVersionLS >> 16,
+            ))
+        }
+    }
+}
+
+/// No application path here: nothing is measured, so every peer is
+/// refused in `enforce`.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    use super::Measured;
+
+    pub(super) fn measure(_pid: u32, _image: Option<&str>) -> Measured {
+        Measured::default()
+    }
+}
+
+/// The connections a listener accepts that the rule lets through, in the
+/// order their checks end. At most [`CHECK_CONCURRENCY`] checks run at once
+/// and at most [`CHECK_QUEUE_MAX`] connections wait for or run one; a
+/// connection past the queue, or whose check has not ended
+/// [`CHECK_DEADLINE`] after the accept, is `unchecked` (refused in
+/// `enforce`, accepted and logged in `record`). Each connection waits on
+/// its own task, so a slow check never holds the others. A refused
+/// connection is dropped before the TLS handshake.
+pub fn filtered_incoming(
+    listener: tokio::net::TcpListener,
+) -> impl futures::Stream<Item = Result<tokio::net::TcpStream, std::io::Error>> + Send + 'static {
+    let (sender, receiver) =
+        tokio::sync::mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(64);
+    let permits = Arc::new(tokio::sync::Semaphore::new(CHECK_CONCURRENCY));
+    let queued = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    // As the server's own listener did (`serve(addr)`): no
+                    // Nagle delay on the helper's side of an order.
+                    if let Err(e) = stream.set_nodelay(true) {
+                        tracing::debug!("Helper: TCP_NODELAY not set on a connection: {}", e);
+                    }
+                    let sender = sender.clone();
+                    if queued.fetch_add(1, Ordering::AcqRel) >= CHECK_QUEUE_MAX {
+                        queued.fetch_sub(1, Ordering::AcqRel);
+                        let action = unchecked_action("check queue full");
+                        tokio::spawn(async move {
+                            log_action(&action, &[]).await;
+                            if !matches!(action, PeerAction::Refuse { .. }) {
+                                let _ = sender.send(Ok(stream)).await;
+                            }
+                        });
+                        continue;
+                    }
+                    let permits = permits.clone();
+                    let queued = queued.clone();
+                    tokio::spawn(async move {
+                        let checked = match stream.local_addr() {
+                            Ok(local) => {
+                                tokio::time::timeout(CHECK_DEADLINE, async move {
+                                    let permit = permits.acquire_owned().await.ok()?;
+                                    tokio::task::spawn_blocking(move || {
+                                        // The permit is held while the check
+                                        // runs, a check past its deadline
+                                        // included.
+                                        let _permit = permit;
+                                        let (action, _, facts) = check_accepted_peer(local, peer);
+                                        (action, facts)
+                                    })
+                                    .await
+                                    .ok()
+                                })
+                                .await
+                            }
+                            Err(_) => Ok(None),
+                        };
+                        queued.fetch_sub(1, Ordering::AcqRel);
+                        let (action, facts) = match checked {
+                            Ok(Some(checked)) => checked,
+                            // The check itself failed (a panic), or the
+                            // accepted socket could not be read.
+                            Ok(None) => (unchecked_action("the check failed"), Vec::new()),
+                            Err(_) => (
+                                unchecked_action("the check missed its deadline"),
+                                Vec::new(),
+                            ),
+                        };
+                        log_action(&action, &facts).await;
+                        if !matches!(action, PeerAction::Refuse { .. }) {
+                            let _ = sender.send(Ok(stream)).await;
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("Helper: accepting a connection failed: {}", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            if sender.is_closed() {
+                return;
+            }
+        }
+    });
+    futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CallerCheckMode::{Enforce, Record};
+
+    fn application(pid: u32) -> PeerFacts {
+        PeerFacts {
+            pid,
+            start_ms: Some(1_000),
+            image: Some("/Applications/EDAMAME Security.app".to_string()),
+            signed_as_application: Some(true),
+            under_install_root: Some(true),
+            version: Some(PeerVersion(2, 3, 4)),
+            same_process_after: Some(true),
+        }
+    }
+
+    /// Every input of the rule: the read's settlement, each measured fact
+    /// measured true, false or not at all, the process kept or replaced,
+    /// several processes (the first failure counts). The version gates
+    /// nothing under the `0.0.0` minimum, an older or unread version
+    /// included.
+    #[test]
+    fn the_rule_accepts_the_application_alone() {
+        let none = PeerVersion::NONE;
+        assert_eq!(judge(None, &[application(10)], none), Ok(()));
+        assert_eq!(
+            judge(None, &[application(10), application(11)], none),
+            Ok(())
+        );
+        assert_eq!(judge(None, &[], none), Err(PeerRefusal::NoProcess));
+        for why in [
+            Unresolved::Holderless,
+            Unresolved::HoldersUnmeasured,
+            Unresolved::KernelRecordMissing,
+            Unresolved::StartedAfterAccept,
+            Unresolved::Gone,
+        ] {
+            assert_eq!(
+                judge(Some(why), &[application(10)], none),
+                Err(PeerRefusal::Unresolved {
+                    why: why.as_str().to_string()
+                })
+            );
+        }
+        let with = |edit: fn(&mut PeerFacts), minimum: PeerVersion| {
+            let mut facts = application(10);
+            edit(&mut facts);
+            judge(None, &[facts], minimum)
+        };
+        assert_eq!(
+            with(|f| f.signed_as_application = None, none),
+            Err(PeerRefusal::SignatureUnmeasured { pid: 10 })
+        );
+        assert_eq!(
+            with(|f| f.signed_as_application = Some(false), none),
+            Err(PeerRefusal::NotTheApplication { pid: 10 })
+        );
+        assert_eq!(
+            with(|f| f.under_install_root = None, none),
+            Err(PeerRefusal::InstallRootUnmeasured { pid: 10 })
+        );
+        assert_eq!(
+            with(|f| f.under_install_root = Some(false), none),
+            Err(PeerRefusal::OutsideInstallRoot { pid: 10 })
+        );
+        assert_eq!(
+            with(|f| f.same_process_after = Some(false), none),
+            Err(PeerRefusal::ProcessReplaced { pid: 10 })
+        );
+        assert_eq!(
+            with(|f| f.same_process_after = None, none),
+            Err(PeerRefusal::ProcessReplaced { pid: 10 })
+        );
+        // The version gates nothing under `0.0.0`.
+        assert_eq!(with(|f| f.version = None, none), Ok(()));
+        assert_eq!(
+            with(|f| f.version = Some(PeerVersion(1, 0, 0)), none),
+            Ok(())
+        );
+        // The application and another process: refused for the other.
+        let mut other = application(11);
+        other.signed_as_application = Some(false);
+        assert_eq!(
+            judge(None, &[application(10), other], none),
+            Err(PeerRefusal::NotTheApplication { pid: 11 })
+        );
+    }
+
+    /// A published minimum refuses an older application and one whose
+    /// version could not be read; the minimum itself and later pass.
+    #[test]
+    fn a_published_minimum_gates_the_version() {
+        let minimum = PeerVersion(2, 3, 4);
+        let with = |version: Option<PeerVersion>| {
+            let mut facts = application(10);
+            facts.version = version;
+            judge(None, &[facts], minimum)
+        };
+        assert_eq!(with(None), Err(PeerRefusal::VersionUnmeasured { pid: 10 }));
+        for older in [PeerVersion(2, 3, 3), PeerVersion(1, 99, 99)] {
+            assert_eq!(
+                with(Some(older)),
+                Err(PeerRefusal::VersionBelowMinimum {
+                    pid: 10,
+                    version: older
+                })
+            );
+        }
+        for newer in [
+            PeerVersion(2, 3, 4),
+            PeerVersion(2, 3, 5),
+            PeerVersion(3, 0, 0),
+        ] {
+            assert_eq!(with(Some(newer)), Ok(()));
+        }
+        // An identity failure comes before the version.
+        let mut other = application(10);
+        other.signed_as_application = Some(false);
+        other.version = Some(PeerVersion(1, 0, 0));
+        assert_eq!(
+            judge(None, &[other], minimum),
+            Err(PeerRefusal::NotTheApplication { pid: 10 })
+        );
+    }
+
+    /// The minimum in force is the published one: this build's embedded
+    /// `0.0.0`.
+    #[test]
+    fn the_embedded_minimum_gates_nothing() {
+        assert_eq!(minimum_peer_version(), PeerVersion::NONE);
+    }
+
+    /// The action: `enforce` drops what the rule refuses; `record` and a
+    /// test build accept it and log the refusal; an accepted peer is
+    /// accepted in every mode. An unchecked connection is a refusal like
+    /// any other.
+    #[test]
+    fn the_mode_and_the_test_build_decide_the_action() {
+        for refusal in [
+            PeerRefusal::NotTheApplication { pid: 10 },
+            PeerRefusal::Unchecked {
+                why: "the check missed its deadline".to_string(),
+            },
+        ] {
+            for mode in [Record, Enforce] {
+                for test_peers in [false, true] {
+                    assert_eq!(act(Ok(()), mode, test_peers), PeerAction::Accept);
+                    let action = act(Err(refusal.clone()), mode, test_peers);
+                    if mode == Enforce && !test_peers {
+                        assert_eq!(
+                            action,
+                            PeerAction::Refuse {
+                                refusal: refusal.clone()
+                            }
+                        );
+                    } else {
+                        assert_eq!(
+                            action,
+                            PeerAction::AcceptRecorded {
+                                would_refuse: refusal.clone()
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        // The helper's embedded mode is `record`: an unchecked connection
+        // is accepted and logged in this build.
+        assert!(!matches!(
+            unchecked_action("test"),
+            PeerAction::Refuse { .. }
+        ));
+        // The test feature is what turns `TEST_PEERS` on, and a build with
+        // it carries the marker the release check looks for.
+        assert_eq!(TEST_PEERS, cfg!(feature = "caller-check-test-peers"));
+        #[cfg(feature = "caller-check-test-peers")]
+        assert!(
+            helper_flag().starts_with("caller_check_test_peers=true,")
+                && TEST_PEERS_BUILD_MARKER.contains("test-peers")
+        );
+        #[cfg(not(feature = "caller-check-test-peers"))]
+        assert!(helper_flag().starts_with("caller_check_test_peers=false,"));
+    }
+
+    /// The helper's flags carry the rule's counts, each `key=value`, split
+    /// on commas as the core reads them.
+    #[tokio::test]
+    async fn the_flags_carry_the_counts() {
+        let before = rule_counts();
+        log_action(
+            &PeerAction::AcceptRecorded {
+                would_refuse: PeerRefusal::Unchecked {
+                    why: "test".to_string(),
+                },
+            },
+            &[],
+        )
+        .await;
+        let after = rule_counts();
+        assert!(after.would_refuse > before.would_refuse);
+        assert!(after.unchecked > before.unchecked);
+        let flags = helper_flag();
+        let pairs: Vec<(&str, &str)> = flags
+            .split(',')
+            .filter_map(|flag| flag.split_once('='))
+            .collect();
+        for key in [
+            "caller_check_test_peers",
+            "caller_check_would_refuse",
+            "caller_check_refused",
+            "caller_check_unchecked",
+        ] {
+            assert!(pairs.iter().any(|(name, _)| *name == key), "{flags}");
+        }
+    }
+
+    /// Versions as the platforms write them, and the published minimum as
+    /// it is written.
+    #[test]
+    fn versions_parse_as_written() {
+        assert_eq!(PeerVersion::parse("2.3.4"), Some(PeerVersion(2, 3, 4)));
+        assert_eq!(PeerVersion::parse("2.3.4.0"), Some(PeerVersion(2, 3, 4)));
+        assert_eq!(PeerVersion::parse("2.3.10+56"), Some(PeerVersion(2, 3, 10)));
+        assert_eq!(PeerVersion::parse("2.3"), None);
+        assert_eq!(PeerVersion::parse("beta"), None);
+        assert!(PeerVersion(2, 3, 10) > PeerVersion(2, 3, 4));
+        assert_eq!(PeerVersion::parse_exact("0.0.0"), Some(PeerVersion::NONE));
+        assert_eq!(
+            PeerVersion::parse_exact("2.3.4"),
+            Some(PeerVersion(2, 3, 4))
+        );
+        for wrong in ["2.3", "2.3.4.0", "2.3.4+1", "v2.3.4", "2..4", ""] {
+            assert_eq!(PeerVersion::parse_exact(wrong), None, "{wrong}");
+        }
+    }
+
+    /// The install roots: an application under `/Applications`, nothing
+    /// else, no climbing out, a user's own `~/Applications` not.
+    #[test]
+    fn the_macos_install_roots_hold_the_application_alone() {
+        assert!(macos_under_install_root(
+            "/Applications/EDAMAME Security.app"
+        ));
+        assert!(!macos_under_install_root(
+            "/Users/me/Downloads/EDAMAME Security.app"
+        ));
+        assert!(!macos_under_install_root(
+            "/Users/me/Applications/EDAMAME Security.app"
+        ));
+        assert!(!macos_under_install_root(
+            "/Applications/../tmp/EDAMAME Security.app"
+        ));
+    }
+
+    /// The requirement names the bundle and requires a distribution leaf
+    /// (Developer ID, Mac App Store), and compiles.
+    #[test]
+    fn the_macos_requirement_needs_a_distribution_leaf() {
+        let requirement = macos_requirement();
+        // Either distribution leaf, never both: no application carries both
+        // markers, so an "and" would refuse every peer.
+        assert_eq!(
+            requirement,
+            "anchor apple generic and identifier \"com.edamametechnologies.edamame\" and \
+             (certificate leaf[field.1.2.840.113635.100.6.1.13] exists or \
+             certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"
+        );
+        assert!(requirement.contains(APPLICATION_BUNDLE_ID));
+        for marker in MACOS_DISTRIBUTION_LEAF_MARKERS {
+            assert!(requirement.contains(marker), "{requirement}");
+        }
+        assert!(!requirement.contains("1.2.840.113635.100.6.1.12"));
+        #[cfg(target_os = "macos")]
+        {
+            use std::str::FromStr;
+            assert!(
+                security_framework::os::macos::code_signing::SecRequirement::from_str(&requirement)
+                    .is_ok(),
+                "{requirement}"
+            );
+        }
+    }
+
+    /// The package families: the name and one of the publisher
+    /// identifiers, which are the system's derivation of the packages'
+    /// publishers.
+    #[test]
+    fn the_windows_package_families_are_the_application_alone() {
+        // The derivation, on a publisher whose identifier is documented.
+        assert_eq!(
+            windows_publisher_id(
+                "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+            ),
+            "8wekyb3d8bbwe"
+        );
+        assert_eq!(
+            windows_publisher_id("CN=01FE767E-1522-4FF9-8ED1-FD8BFC270E37"),
+            WINDOWS_PACKAGE_PUBLISHER_IDS[0]
+        );
+        assert_eq!(
+            windows_publisher_id(
+                "CN=EDAMAME TECHNOLOGIES SAS, O=EDAMAME TECHNOLOGIES SAS, L=Châtenay-Malabry, S=Hauts-de-Seine, C=FR"
+            ),
+            WINDOWS_PACKAGE_PUBLISHER_IDS[1]
+        );
+        assert!(windows_family_is_application(
+            "EDAMAMETechnologies.EDAMAMESecurity_ydj36hqfg5erw"
+        ));
+        assert!(windows_family_is_application(
+            "EDAMAMETechnologies.EDAMAMESecurity_rx2dyyqk4mc6r"
+        ));
+        assert!(!windows_family_is_application(
+            "EDAMAMETechnologies.EDAMAMESecurity_8wekyb3d8bbwe"
+        ));
+        assert!(!windows_family_is_application("Other.App_ydj36hqfg5erw"));
+        assert!(!windows_family_is_application(
+            "EDAMAMETechnologies.EDAMAMESecurity"
+        ));
+    }
+
+    /// The package directory: directly under the system's `WindowsApps`
+    /// root, the application's name and one of its publisher identifiers;
+    /// no copy under another directory named like it, no climbing out.
+    #[test]
+    fn the_windows_package_directory_is_under_the_system_root() {
+        let root = "C:\\Program Files\\WindowsApps";
+        let installed = "C:\\Program Files\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__ydj36hqfg5erw\\edamame.exe";
+        assert!(windows_in_package_dir(installed, root));
+        assert!(windows_in_package_dir(
+            &format!("\\\\?\\{installed}"),
+            "C:\\Program Files\\WindowsApps\\"
+        ));
+        assert!(windows_in_package_dir(
+            &installed.to_ascii_lowercase(),
+            root
+        ));
+        for copied in [
+            "C:\\Users\\me\\AppData\\Local\\Temp\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_9.9.9.9_x64__ydj36hqfg5erw\\edamame.exe",
+            "D:\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__ydj36hqfg5erw\\edamame.exe",
+            "\\\\?\\C:\\Users\\me\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_\\edamame.exe",
+            "C:\\Program Files\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__8wekyb3d8bbwe\\edamame.exe",
+            "C:\\Program Files\\WindowsApps\\Other.App_1.0.0.0_x64__ydj36hqfg5erw\\edamame.exe",
+            "C:\\Program Files\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__ydj36hqfg5erw\\..\\..\\me\\edamame.exe",
+            "C:\\Program Files\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__ydj36hqfg5erw",
+            "C:\\Users\\me\\edamame.exe",
+        ] {
+            assert!(!windows_in_package_dir(copied, root), "{copied}");
+        }
+        assert!(!windows_in_package_dir(installed, ""));
+    }
+
+    /// A connection the rule hands on keeps no Nagle delay.
+    #[tokio::test]
+    async fn an_accepted_connection_is_handed_on_without_nagle() {
+        use futures::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = Box::pin(filtered_incoming(listener));
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(10), incoming.next())
+            .await
+            .expect("handed on (the embedded mode is record)")
+            .unwrap()
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+    }
+
+    /// A process that is not the application (this test binary) is not
+    /// measured as it, on the platforms that measure.
+    #[test]
+    fn this_test_process_is_not_the_application() {
+        let pid = std::process::id();
+        let facts = measure_peer(
+            pid,
+            flodbadd::process_events::process_start_ms(pid),
+            std::env::current_exe()
+                .ok()
+                .map(|path| path.to_string_lossy().to_string()),
+        );
+        println!("this test process measured as: {facts:?}");
+        assert_ne!(facts.signed_as_application, Some(true));
+        assert!(judge(None, &[facts], PeerVersion::NONE).is_err());
+    }
+
+    /// Windows: this process has no package identity (so it is not the
+    /// application's package), and the system's own `WindowsApps` root
+    /// resolves under the Program Files known folder.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_package_identity_and_the_system_root_read_on_this_host() {
+        let family = platform::package_family(std::process::id());
+        println!("this test process's package family: {family:?}");
+        assert_eq!(family, platform::PackageFamily::NoPackage);
+        let root = platform::windows_apps_root();
+        println!("the system's WindowsApps root: {root:?}");
+        let root = root.expect("the Program Files known folder");
+        assert!(
+            root.to_ascii_lowercase().ends_with("\\windowsapps"),
+            "{root}"
+        );
+        assert!(!windows_in_package_dir(
+            "C:\\Users\\me\\WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__ydj36hqfg5erw\\edamame.exe",
+            &root
+        ));
+    }
+}

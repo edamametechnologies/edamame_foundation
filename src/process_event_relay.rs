@@ -45,6 +45,16 @@ pub struct ProcessEventBatch {
     /// run in the helper, so the core reports the helper's slot. `None` from
     /// a sender that predates it.
     pub launch_reads: Option<crate::harness_launch::LaunchReadCounters>,
+    /// Whether a process sensor feeds the sender's stream
+    /// (`flodbadd::process_events::sensor_active`): what the consumer's
+    /// lineage table is fed by. `None` from a sender that predates it.
+    pub sensor_active: Option<bool>,
+    /// Up to when the sender's sensor has pushed every event
+    /// (`flodbadd::process_events::delivered_through_ms`), read before the
+    /// events: the consumer has every event up to it once it has drained
+    /// this batch. `None` from a sender that predates it, without a sensor,
+    /// and while a rundown is pending.
+    pub delivered_through_ms: Option<u64>,
 }
 
 /// Keep the live record of this process's event stream, for the consumer in
@@ -233,6 +243,9 @@ pub fn process_listing(pids: &[u32]) -> ProcessListing {
 /// after the ring turned over, or asks again after a long pause), and the
 /// listing of `listed_pids` when the consumer asked about any.
 pub fn process_events_since(since_ms: u64, listed_pids: &[u32]) -> ProcessEventBatch {
+    // Before the events: every event up to the mark is in what is read.
+    let delivered_through_ms = process_events::delivered_through_ms();
+    let sensor_active = Some(process_events::sensor_active());
     let counters = process_events::counters();
     let launch_reads = Some(crate::harness_launch::launch_read_counters());
     let listing = (!listed_pids.is_empty()).then(|| process_listing(listed_pids));
@@ -267,6 +280,8 @@ pub fn process_events_since(since_ms: u64, listed_pids: &[u32]) -> ProcessEventB
                 without(live, &gone)
             }),
             launch_reads,
+            sensor_active,
+            delivered_through_ms,
         },
         None => ProcessEventBatch {
             events: Vec::new(),
@@ -276,6 +291,9 @@ pub fn process_events_since(since_ms: u64, listed_pids: &[u32]) -> ProcessEventB
             listing,
             live: None,
             launch_reads,
+            sensor_active,
+            // Nothing was read: no mark is passed on.
+            delivered_through_ms: None,
         },
     }
 }
@@ -397,6 +415,8 @@ mod tests {
             net_dst: None,
             process_start_ms: start,
             creator_verified: None,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         };
         // This test's own process runs, with the start the listing reads;
@@ -485,6 +505,8 @@ mod tests {
             net_dst: None,
             process_start_ms: start,
             creator_verified: None,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         };
         let live = LiveProcessEvents {

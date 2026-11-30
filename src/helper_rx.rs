@@ -404,6 +404,15 @@ impl ServerControl {
             "EDAMAME Helper listening on {:?} - foundation version is {:?}",
             sock, CARGO_PKG_VERSION
         );
+        crate::helper_peer_rule::log_rule_at_start();
+        info!("helper_flags: {}", crate::helper_state::get_helper_flags());
+
+        // Every connection is read and judged by the peer rule when it is
+        // accepted, before the TLS handshake (`helper_peer_rule`).
+        let listener = tokio::net::TcpListener::bind(sock)
+            .await
+            .map_err(|e| anyhow::anyhow!("Unable to listen on {:?}: {}", sock, e))?;
+        let incoming = crate::helper_peer_rule::filtered_incoming(listener);
 
         // Check TLS configuration
         // Configure HTTP/2 keep-alive to prevent connection drops during long operations
@@ -422,7 +431,7 @@ impl ServerControl {
                         .max_decoding_message_size(1000 * 1024 * 1024)
                         .max_encoding_message_size(1000 * 1024 * 1024),
                 )
-                .serve(sock),
+                .serve_with_incoming(incoming),
             Err(e) => {
                 error!("TLS configuration error: {}", e);
                 return Err(anyhow!(e));
@@ -1003,6 +1012,7 @@ pub async fn rpc_run(
             "collect_agent_visibility" => utility_collect_agent_visibility(arg1, arg2).await,
             "collect_sensor_coverage" => utility_collect_sensor_coverage(arg1, arg2).await,
             "process_events_since" => utility_process_events_since(arg1, arg2).await,
+            "resolve_rpc_peer" => utility_resolve_rpc_peer(arg1).await,
             "store_writers_since" => utility_store_writers_since(arg1).await,
             "attest_binaries" => utility_attest_binaries(arg1).await,
             "read_instruction_content" => utility_read_instruction_content(arg1, arg2).await,

@@ -1174,6 +1174,25 @@ pub async fn utility_process_events_since(since_ms: &str, listed_pids: &str) -> 
     .await?
 }
 
+/// Who is on the other end of one of the core's RPC connections
+/// (`rpc_peer::resolve_rpc_peer`): the holders of the client end, the
+/// kernel's record of it, each process's live chain, the sensor's mark.
+/// `arg1` is an `rpc_peer::RpcPeerRequest` as JSON. Every resolution
+/// answered is logged where only the privileged account reads it
+/// (`rpc_peer::log_resolution`).
+pub async fn utility_resolve_rpc_peer(request: &str) -> Result<String> {
+    let request: crate::rpc_peer::RpcPeerRequest = serde_json::from_str(request)
+        .map_err(|e| anyhow::anyhow!("Invalid RPC peer request: {}", e))?;
+    let resolution = run_blocking("resolve_rpc_peer", {
+        let request = request.clone();
+        move || crate::rpc_peer::resolve_rpc_peer(&request)
+    })
+    .await?;
+    crate::rpc_peer::log_resolution(&request, &resolution).await;
+    serde_json::to_string(&resolution)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize the RPC peer resolution: {}", e))
+}
+
 /// The processes recorded per file of the agent transcript stores, and the
 /// shell calls read as transcripts grew, that changed since the cursor in
 /// `arg1` (a `store_writer_relay::StoreWritersCursor` as JSON; empty for

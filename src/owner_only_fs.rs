@@ -210,6 +210,62 @@ pub fn open_private_file(path: &Path, create_new: bool) -> io::Result<File> {
     options.open(path)
 }
 
+/// Open `path` for reading as a regular file of this account, never through
+/// a link and without waiting: a link, a named pipe, anything but a regular
+/// file, or a file another account owns is refused. The checks are made on
+/// the opened descriptor, so a path swapped after a check cannot slip past
+/// them.
+#[cfg(unix)]
+pub fn open_own_file_for_read(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(refused(format!("{} is not a regular file", path.display())));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(refused(format!(
+            "{} belongs to another account",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Open `path` for reading as itself, never through a reparse point: a link,
+/// a directory or anything but a regular file is refused (on the opened
+/// handle). The file's ACL is the profile's.
+#[cfg(windows)]
+pub fn open_own_file_for_read(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(win32::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes()
+        & (win32::FILE_ATTRIBUTE_REPARSE_POINT | win32::FILE_ATTRIBUTE_DIRECTORY)
+        != 0
+        || !meta.is_file()
+    {
+        return Err(refused(format!("{} is not a regular file", path.display())));
+    }
+    Ok(file)
+}
+
+/// Open `path` for reading when it is a regular file itself.
+#[cfg(not(any(unix, windows)))]
+pub fn open_own_file_for_read(path: &Path) -> io::Result<File> {
+    if !is_regular_file(path) {
+        return Err(refused(format!("{} is not a regular file", path.display())));
+    }
+    OpenOptions::new().read(true).open(path)
+}
+
 /// `path` is a regular file itself, not a link to one.
 pub fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
@@ -280,6 +336,46 @@ pub fn available_bytes(_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read side: an own regular file opens; a link to one, a named
+    /// pipe (at once, without waiting for a writer) and a directory are
+    /// refused.
+    #[test]
+    fn a_file_read_as_its_own_refuses_a_link_a_pipe_and_a_directory() {
+        use std::io::Read;
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("record.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let mut text = String::new();
+        open_own_file_for_read(&file)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "{}");
+        assert!(open_own_file_for_read(scratch.path()).is_err());
+        #[cfg(unix)]
+        {
+            let link = scratch.path().join("link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(open_own_file_for_read(&link).is_err());
+            let fifo = scratch.path().join("fifo.json");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let at = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(open_own_file_for_read(&at).is_err());
+            });
+            assert_eq!(
+                receiver.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(true),
+                "a named pipe is refused at once"
+            );
+        }
+    }
 
     #[test]
     fn a_private_dir_is_created_owner_only_with_its_parents() {

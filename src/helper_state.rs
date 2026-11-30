@@ -48,9 +48,20 @@ pub fn get_helper_flags() -> String {
                 false
             }
         };
-        format!("full_disk_access={}", full_disk_access)
+        format!(
+            "full_disk_access={},{}",
+            full_disk_access,
+            crate::helper_peer_rule::helper_flag()
+        )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    {
+        crate::helper_peer_rule::helper_flag()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         String::new()
     }

@@ -204,6 +204,17 @@ fn windows_program_data() -> Option<PathBuf> {
     }
 }
 
+/// A directory of `owner`'s named `name`, beside its copies and made
+/// private to its account as they are ([`prepare_copies_dir`]): another
+/// account (on Windows, anyone but SYSTEM and the Administrators for an
+/// elevated process) neither reads nor writes it.
+pub fn prepared_private_dir(owner: CopiesOwner, name: &str) -> std::io::Result<PathBuf> {
+    let dir = copies_dir(owner, name)
+        .ok_or_else(|| std::io::Error::other("no directory of this account is known"))?;
+    prepare_copies_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Make `dir` a directory the process may keep its copies in.
 fn prepare_copies_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]

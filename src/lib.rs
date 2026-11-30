@@ -43,6 +43,10 @@ pub mod harness_efficacy;
 /// line against the published markers (standalone + helper order).
 pub mod harness_launch;
 pub mod health;
+/// The helper's rule on the peers of its channel (the installed
+/// application alone).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod helper_peer_rule;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod helper_proto;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -89,6 +93,9 @@ mod prompt_injection_corpus;
 pub mod publisher_attestation;
 pub mod pwned;
 pub mod redaction;
+/// Who is on the other end of a local RPC connection (the
+/// `resolve_rpc_peer` order and its shared function).
+pub mod rpc_peer;
 pub mod runner_cli;
 pub mod runtime;
 pub mod score;
