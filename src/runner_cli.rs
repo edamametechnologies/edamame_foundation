@@ -249,7 +249,7 @@ fn windows_powershell_exe_from_system_root(system_root: impl AsRef<std::path::Pa
 /// The shell image this product launches its checks with: the file
 /// monitor's helper takes over a reported check only when its image is this
 /// (`fim_support::adopt_reported_own_checks`).
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "fim"))]
 pub(crate) fn own_check_shell_image() -> PathBuf {
     windows_powershell_exe()
 }
