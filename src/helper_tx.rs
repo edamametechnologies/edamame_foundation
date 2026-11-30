@@ -58,6 +58,7 @@ pub const UTILITY_ORDER_NAMES: &[&str] = &[
     "process_events_since",
     "process_open_files",
     "read_instruction_content",
+    "record_own_check_processes",
     "restart_capture",
     "reveal_path_in_file_manager",
     "run_agent_cli_fix_interactive",

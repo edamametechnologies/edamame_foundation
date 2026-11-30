@@ -981,6 +981,11 @@ pub async fn rpc_run(
                 feature = "fim"
             ))]
             "clear_file_events" => utility_clear_file_events().await,
+            #[cfg(all(
+                any(target_os = "macos", target_os = "linux", target_os = "windows"),
+                feature = "fim"
+            ))]
+            "record_own_check_processes" => utility_record_own_check_processes(arg1).await,
             "scan_secret_content" => utility_scan_secret_content(arg1, arg2).await,
             "attest_dev_trees" => utility_attest_dev_trees(arg1, arg2).await,
             "process_credential_signals" => utility_process_credential_signals(arg1).await,

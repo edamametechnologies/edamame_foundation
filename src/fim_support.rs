@@ -6,11 +6,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use undeadlock::{CustomMutex, CustomRwLock};
 
+/// The config both FIM startup paths (standalone core, helper daemon) take.
+/// The probe file prefixes are the runtime-probe filename patterns of every
+/// platform: such a file, written by a process this product launched for its
+/// own checks, stays out of the store (`flodbadd::own_checks`). That happens
+/// on Windows only, the one platform where those processes are recorded.
+/// Like the hash threshold, a published change applies at the next watcher
+/// start. The start adds the temp directories it resolved for its user
+/// ([`own_check_temp_dirs`]).
 pub fn current_fim_config() -> FimConfig {
     FimConfig {
         hash_size_threshold: crate::vuln_detector_params::fim_hash_size_threshold(),
         layout_hash_scope: Some(burn_layout_hash_scope()),
         delivery_probe_dir: delivery_probe_dir(),
+        own_check_file_prefixes: crate::vuln_detector_params::own_check_file_prefixes(),
         ..Default::default()
     }
 }
@@ -59,6 +68,219 @@ pub fn burn_layout_hash_scope() -> fim::FimLayoutHashScope {
 pub fn file_monitor_start_config() -> FimConfig {
     crate::vuln_detector_params::sync_capture_params();
     current_fim_config()
+}
+
+/// The temp directories the file monitor judges the probe files of this
+/// product's own checks in (`FimConfig::own_check_temp_dirs`): this
+/// process's own, the user profile's (`user_home` and the published Windows
+/// user temp marker) and the system's (the system drive and the published
+/// Windows system temp marker). A probe file directly in one of them, and
+/// in no other directory, can be kept out of the store. Both FIM startup
+/// paths (standalone core, helper daemon) and the application's copy of the
+/// store take them from here.
+pub fn own_check_temp_dirs(user_home: Option<&Path>) -> Vec<PathBuf> {
+    let markers = crate::vuln_detector_params::os_temp_roots();
+    let mut dirs = vec![std::env::temp_dir()];
+    let user_marker = markers.windows_user_temp_marker.trim_matches('/');
+    if let Some(home) = user_home.filter(|_| !user_marker.is_empty()) {
+        dirs.push(
+            user_marker
+                .split('/')
+                .fold(home.to_path_buf(), |dir, part| dir.join(part)),
+        );
+    }
+    let system_marker = markers.windows_system_temp_marker.trim_matches('/');
+    if let Ok(drive) = std::env::var("SystemDrive") {
+        let drive = drive.trim().trim_end_matches(['\\', '/']).to_string();
+        if !drive.is_empty() && !system_marker.is_empty() {
+            dirs.push(PathBuf::from(format!("{drive}/{system_marker}")));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Take over the checks the application launched and reports (the helper's
+/// `record_own_check_processes` order): each one only when this process
+/// measures it as the shell this product launches its checks with
+/// (`runner_cli`'s Windows PowerShell image), created, by the kernel's
+/// verified record, by this process or by the installed product: an image
+/// [`crate::vuln_detector_params::is_product_install_image`] names below the
+/// machine's Program Files directory (its known folder), signed
+/// (Authenticode, verified) by the signer of this process's own image. A
+/// creator, a signer or a Program Files directory that is not measured
+/// refuses; a creation record not delivered yet leaves the check pending.
+/// Refused off Windows.
+///
+/// A product image refused because this process's own image carries no
+/// verified signer is counted ([`own_check_adoption_status`]) and said once
+/// in the log: every check the application launches is then refused.
+pub fn adopt_reported_own_checks(
+    processes: &[flodbadd::own_checks::OwnCheckProcess],
+) -> flodbadd::own_checks::OwnCheckAdoption {
+    // Measured on Windows only: elsewhere nothing is taken over, and an
+    // empty shell and no signer refuse every report.
+    #[cfg(target_os = "windows")]
+    let (shell, own_signer, program_files) = (
+        crate::runner_cli::own_check_shell_image()
+            .to_string_lossy()
+            .to_string(),
+        own_signer(),
+        program_files_dir(),
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (shell, own_signer, program_files): (String, Option<String>, Option<String>) =
+        (String::new(), None, None);
+    flodbadd::own_checks::adopt_reported_with(processes, &shell, |creator_image| {
+        admit_product_creator(
+            creator_image,
+            program_files.as_deref(),
+            own_signer.as_deref(),
+            signer_of,
+        )
+    })
+}
+
+/// The admission [`adopt_reported_own_checks`] hands the adoption: whether a
+/// check's creator, measured as `creator_image`, is the installed product
+/// ([`product_creator_admission`]), with `program_files` and `own_signer`
+/// as this process measured them. A creator refused because `own_signer`
+/// is missing is counted ([`own_check_adoption_status`]).
+fn admit_product_creator(
+    creator_image: &str,
+    program_files: Option<&str>,
+    own_signer: Option<&str>,
+    signer_of: impl Fn(&str) -> Option<String>,
+) -> bool {
+    match product_creator_admission(creator_image, program_files, own_signer, signer_of) {
+        CreatorAdmission::Admitted => true,
+        CreatorAdmission::NotTheProduct => false,
+        CreatorAdmission::NoOwnSigner => {
+            note_refused_without_own_signer();
+            false
+        }
+    }
+}
+
+/// The verified Authenticode signer of this process's own image, the one a
+/// check's creator must carry ([`signer_of`], cached by
+/// `publisher_attestation` under the image's mtime and size).
+#[cfg(target_os = "windows")]
+fn own_signer() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| signer_of(&exe.to_string_lossy()))
+}
+
+/// The machine's Program Files directory, from the shell's known folder
+/// (the machine's registry), never from the environment: `None` when the
+/// shell does not answer.
+#[cfg(target_os = "windows")]
+fn program_files_dir() -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: a known folder id and the default flags; the returned buffer
+    // is the caller's to free with CoTaskMemFree, once read.
+    let path =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
+    // SAFETY: a NUL-terminated wide string the shell allocated.
+    let read = unsafe { path.to_string() };
+    // SAFETY: the shell's allocation, freed once.
+    unsafe { CoTaskMemFree(Some(path.0 as *const std::ffi::c_void)) };
+    read.ok().filter(|path| !path.trim().is_empty())
+}
+
+/// The reports of the product's checks refused because this process's own
+/// image carries no verified signer to compare their creator's with.
+static OWN_CHECK_REFUSED_WITHOUT_OWN_SIGNER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Count a report refused for want of an own signer; the first one is said
+/// in the log.
+fn note_refused_without_own_signer() {
+    use std::sync::atomic::Ordering;
+    if OWN_CHECK_REFUSED_WITHOUT_OWN_SIGNER.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "Own checks: this process's image carries no verified signer, so the product's \
+             checks it is asked to take over are refused (their probe files stay in the \
+             file monitor's store)"
+        );
+    }
+}
+
+/// How this process takes over the checks the application reports, for the
+/// file monitor's status (`get_file_monitor_status`, `own_check_adoption`):
+/// whether its own image carries a verified signer, without which every
+/// report from the application is refused, and how many reports were
+/// refused for that reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnCheckAdoptionStatus {
+    pub own_signer_measured: bool,
+    pub refused_without_own_signer: u64,
+}
+
+/// [`OwnCheckAdoptionStatus`] now; `None` off Windows, where nothing is
+/// taken over. Reads this process's own signer (a cached verification).
+pub fn own_check_adoption_status() -> Option<OwnCheckAdoptionStatus> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(OwnCheckAdoptionStatus {
+            own_signer_measured: own_signer().is_some(),
+            refused_without_own_signer: OWN_CHECK_REFUSED_WITHOUT_OWN_SIGNER
+                .load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// The verified Authenticode signer of `path` (`publisher_attestation`):
+/// `None` when unsigned, invalid or unmeasured.
+fn signer_of(path: &str) -> Option<String> {
+    crate::publisher_attestation::attest_binary(path)
+        .publisher
+        .filter(|signer| !signer.trim().is_empty())
+}
+
+/// What [`product_creator_admission`] made of a check's creator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreatorAdmission {
+    /// The installed product, signed by the judge's own signer.
+    Admitted,
+    /// Not an install image of the product, or not signed by the judge's
+    /// signer.
+    NotTheProduct,
+    /// An install image of the product, but the judge's own image carries no
+    /// verified signer to compare its signer with.
+    NoOwnSigner,
+}
+
+/// Whether a check's creator, measured as `creator_image`, is the installed
+/// product: an install image of the product below `program_files` (the
+/// machine's Program Files directory; `None` refuses) signed by `own_signer`
+/// (the signer of the process that judges, measured; `None` refuses).
+fn product_creator_admission(
+    creator_image: &str,
+    program_files: Option<&str>,
+    own_signer: Option<&str>,
+    signer_of: impl Fn(&str) -> Option<String>,
+) -> CreatorAdmission {
+    if !program_files.is_some_and(|program_files| {
+        crate::vuln_detector_params::is_product_install_image(creator_image, program_files)
+    }) {
+        return CreatorAdmission::NotTheProduct;
+    }
+    let Some(own_signer) = own_signer.filter(|signer| !signer.trim().is_empty()) else {
+        return CreatorAdmission::NoOwnSigner;
+    };
+    if signer_of(creator_image).is_some_and(|signer| signer == own_signer) {
+        CreatorAdmission::Admitted
+    } else {
+        CreatorAdmission::NotTheProduct
+    }
 }
 
 /// Where the file monitor's delivery probe writes (`flodbadd::fim_delivery`):
@@ -1215,12 +1437,183 @@ mod tests {
         }
     }
 
+    /// The own checks' temp directories: this process's own, the user
+    /// profile's from the published marker, the system's on the system
+    /// drive.
+    #[test]
+    fn the_own_check_temp_dirs_are_resolved_from_the_published_markers() {
+        let home = Path::new("/Users/u");
+        let dirs = own_check_temp_dirs(Some(home));
+        assert!(dirs.contains(&std::env::temp_dir()));
+        let marker = crate::vuln_detector_params::os_temp_roots().windows_user_temp_marker;
+        let user = marker
+            .trim_matches('/')
+            .split('/')
+            .fold(home.to_path_buf(), |dir, part| dir.join(part));
+        assert!(dirs.contains(&user), "{dirs:?}");
+        assert!(user
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("temp"));
+        if std::env::var("SystemDrive").is_ok() {
+            assert_eq!(dirs.len(), 3, "{dirs:?}");
+        }
+        let without_home = own_check_temp_dirs(None);
+        assert!(!without_home.contains(&user));
+    }
+
+    /// A check's creator is admitted as the product only when its image is
+    /// an install image of the product and it is signed by the judge's own
+    /// signer, both measured. A product image refused because the judge's
+    /// own image carries no signer is told apart (counted).
+    #[test]
+    fn a_creator_is_the_product_by_its_install_image_and_the_judges_signer() {
+        use CreatorAdmission::*;
+        let program_files = Some(r"C:\Program Files");
+        let product = r"C:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__rx2dyyqk4mc6r\edamame.exe";
+        let signed_as = |signer: Option<&'static str>| move |_: &str| signer.map(str::to_string);
+        let admission = |image: &str, program_files: Option<&str>, own: Option<&str>, signer| {
+            product_creator_admission(image, program_files, own, signed_as(signer))
+        };
+        assert_eq!(
+            admission(product, program_files, Some("EDAMAME"), Some("EDAMAME")),
+            Admitted
+        );
+        // Another signer, no signature.
+        assert_eq!(
+            admission(product, program_files, Some("EDAMAME"), Some("Other")),
+            NotTheProduct
+        );
+        assert_eq!(
+            admission(product, program_files, Some("EDAMAME"), None),
+            NotTheProduct
+        );
+        // No measured judge signer: refused for that reason.
+        assert_eq!(
+            admission(product, program_files, None, Some("EDAMAME")),
+            NoOwnSigner
+        );
+        assert_eq!(
+            admission(product, program_files, Some(" "), Some(" ")),
+            NoOwnSigner
+        );
+        // Signed by the product, but not an install image (a download, or
+        // Program Files not resolved), with or without a judge signer.
+        for own_signer in [Some("EDAMAME"), None] {
+            assert_eq!(
+                admission(
+                    r"C:\Users\u\Downloads\edamame.exe",
+                    program_files,
+                    own_signer,
+                    Some("EDAMAME")
+                ),
+                NotTheProduct,
+                "{own_signer:?}"
+            );
+            assert_eq!(
+                admission(product, None, own_signer, Some("EDAMAME")),
+                NotTheProduct,
+                "{own_signer:?}"
+            );
+        }
+    }
+
+    fn refused_without_own_signer() -> u64 {
+        OWN_CHECK_REFUSED_WITHOUT_OWN_SIGNER.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The admission the adoption is given counts a product creator refused
+    /// for want of an own signer, and nothing else: an admitted creator, or
+    /// one that is not the product, leaves the count as it was.
+    #[test]
+    #[serial_test::serial(own_check_refusal_count)]
+    fn the_adoption_counts_a_product_creator_refused_without_an_own_signer() {
+        let program_files = Some(r"C:\Program Files");
+        let product = r"C:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__rx2dyyqk4mc6r\edamame.exe";
+        let signed = |_: &str| Some("EDAMAME".to_string());
+        let before = refused_without_own_signer();
+        assert!(admit_product_creator(
+            product,
+            program_files,
+            Some("EDAMAME"),
+            signed
+        ));
+        assert!(!admit_product_creator(
+            r"C:\Users\u\Downloads\edamame.exe",
+            program_files,
+            None,
+            signed
+        ));
+        assert!(!admit_product_creator(product, None, None, signed));
+        assert!(!admit_product_creator(
+            product,
+            program_files,
+            Some("EDAMAME"),
+            |_: &str| None
+        ));
+        assert_eq!(
+            refused_without_own_signer(),
+            before,
+            "only a missing own signer counts"
+        );
+        assert!(!admit_product_creator(product, program_files, None, signed));
+        assert!(!admit_product_creator(
+            product,
+            program_files,
+            Some(" "),
+            signed
+        ));
+        assert_eq!(refused_without_own_signer(), before + 2);
+    }
+
+    /// The status serves the count on Windows, with whether this process's
+    /// own image is signed; off Windows there is no status.
+    #[test]
+    #[serial_test::serial(own_check_refusal_count)]
+    fn a_refusal_without_an_own_signer_is_counted() {
+        let before = refused_without_own_signer();
+        note_refused_without_own_signer();
+        note_refused_without_own_signer();
+        assert_eq!(refused_without_own_signer(), before + 2);
+        let status = own_check_adoption_status();
+        #[cfg(target_os = "windows")]
+        {
+            let status = status.expect("measured on Windows");
+            assert_eq!(status.refused_without_own_signer, before + 2);
+            // Measured independently: this test binary's own signer. A test
+            // build is not signed.
+            let measured = std::env::current_exe()
+                .ok()
+                .and_then(|exe| signer_of(&exe.to_string_lossy()));
+            assert_eq!(status.own_signer_measured, measured.is_some());
+            assert!(!status.own_signer_measured, "a test build is not signed");
+        }
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(status, None);
+    }
+
+    /// Off Windows nothing is taken over.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn no_check_is_adopted_off_windows() {
+        let adoption = adopt_reported_own_checks(&[flodbadd::own_checks::OwnCheckProcess {
+            pid: std::process::id(),
+            created: 1,
+        }]);
+        assert_eq!((adoption.adopted, adoption.refused), (0, 1));
+    }
+
     #[test]
     fn test_current_fim_config_uses_params_threshold() {
         let cfg = current_fim_config();
         assert_eq!(
             cfg.hash_size_threshold,
             crate::vuln_detector_params::fim_hash_size_threshold()
+        );
+        // The own checks' probe files: this platform's probe prefixes.
+        assert_eq!(
+            cfg.own_check_file_prefixes,
+            crate::vuln_detector_params::own_check_file_prefixes()
         );
         assert!(cfg.recursive, "default FIM config is recursive");
         // FP-WIN-53: the Burn layout's engine copies are hashed, scoped by
@@ -1323,16 +1716,23 @@ mod tests {
             .find("pub async fn utility_stop_file_monitor(")
             .expect("utility_stop_file_monitor")];
         // The order hands `file_monitor_start_config` to the start as its
-        // config maker, and the start calls it in the watcher's start
-        // arguments, so the params are handed over before the watcher runs.
+        // config maker, and the start calls it before it starts the watcher
+        // with that config (the own checks' temp directories added), so the
+        // params are handed over before the watcher runs.
         let config = body
             .find("crate::fim_support::file_monitor_start_config,")
             .expect("the order takes its config from file_monitor_start_config");
+        let made = body
+            .find("let mut config = make_config();")
+            .expect("the start makes its config with the maker");
+        let temp_dirs = body
+            .find("config.own_check_temp_dirs = crate::fim_support::own_check_temp_dirs(")
+            .expect("the start adds the own checks' temp directories");
         let watcher = body
-            .find("FimWatcher::start_with_roots(watch_roots, make_config())")
+            .find("FimWatcher::start_with_roots(watch_roots, config)")
             .expect("the order starts a watcher with that config");
         assert!(
-            config < watcher,
+            config < made && made < temp_dirs && temp_dirs < watcher,
             "the params are handed over after the start"
         );
         assert!(!body.contains("current_fim_config()"));

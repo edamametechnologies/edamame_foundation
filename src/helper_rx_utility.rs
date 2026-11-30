@@ -1526,10 +1526,13 @@ async fn start_file_monitor_detached(
             FimMode::Desktop,
         );
 
+        // The own checks' probe files are judged in the temp directories of
+        // the user this monitor watches.
+        let mut config = make_config();
+        config.own_check_temp_dirs = crate::fim_support::own_check_temp_dirs(user_home_path);
         // Held by a guard until the store: a watcher dropped before it (a
         // panic from here on, the task dropped at shutdown) is stopped.
-        let started =
-            FimWatcher::start_with_roots(watch_roots, make_config()).map(UnstoredWatcher::new);
+        let started = FimWatcher::start_with_roots(watch_roots, config).map(UnstoredWatcher::new);
         if started.is_ok() {
             #[cfg(test)]
             blocking_probe::enter("start_file_monitor.started");
@@ -1608,7 +1611,11 @@ async fn stop_file_monitor_detached() -> Result<String> {
 /// stored in `FimWatcher::last_get_file_events_fetch_timestamp`
 /// (`incremental == true`). The core merges incremental deltas into its own
 /// `app_fim_cache` (an `Arc<FimEventStore>`), mirroring how the capture pipeline
-/// merges incremental session deltas.
+/// merges incremental session deltas. `excluded_uids`: in an incremental
+/// reply, the events the store kept out since the cursor
+/// (`FimEventStore::exclude_own_check_files`: the probe files of this
+/// product's own checks, judged once their writer settled), which the core
+/// drops from its copy; empty in a full snapshot.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
@@ -1623,6 +1630,7 @@ pub struct FimEventsPayload {
     pub has_suspicious_events: bool,
     pub cursor_now: chrono::DateTime<chrono::Utc>,
     pub incremental: bool,
+    pub excluded_uids: Vec<String>,
 }
 
 /// The version tag before the encoded file-events payload:
@@ -1638,7 +1646,7 @@ pub struct FimEventsPayload {
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
 ))]
-pub const FIM_EVENTS_PAYLOAD_TAG: &str = "fimev2:";
+pub const FIM_EVENTS_PAYLOAD_TAG: &str = "fimev3:";
 
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -1802,6 +1810,7 @@ fn file_events_payload(
             has_suspicious_events: false,
             cursor_now: now,
             incremental,
+            excluded_uids: vec![],
         };
     };
 
@@ -1811,6 +1820,13 @@ fn file_events_payload(
         store.get_events_modified_since(prev_cursor)
     } else {
         store.get_all_events()
+    };
+    // Read after the events: an event excluded meanwhile is in both, and
+    // the reader drops the copy it just merged.
+    let excluded_uids = if incremental {
+        store.excluded_since(prev_cursor)
+    } else {
+        vec![]
     };
     let event_count = store.event_count() as u64;
     let last_event_time = events.first().map(|e| e.last_modified.to_rfc3339());
@@ -1825,6 +1841,7 @@ fn file_events_payload(
         has_suspicious_events: has_suspicious,
         cursor_now: now,
         incremental,
+        excluded_uids,
     }
 }
 
@@ -1857,10 +1874,17 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
     // probe); the core reads a status without it as unmeasured delivery.
     // `attribution`: what the monitor's writer attribution dropped (its
     // deferred lookups, the ETW access record's bound); a status without it
-    // comes from an older helper.
+    // comes from an older helper. `own_check_files_excluded`: the probe
+    // files of this product's own checks the store kept out
+    // (`FimEventStore::exclude_own_check_files`). `own_check_adoption`:
+    // whether this process can take over the checks the application
+    // reports (its own image's signer) and the reports refused without it
+    // (`fim_support::own_check_adoption_status`, null off Windows).
     // The newest timestamp is a pass over the whole store, whose shards the
-    // sensor threads write: on the blocking pool.
+    // sensor threads write, and the own signer a verification: on the
+    // blocking pool.
     run_blocking("get_file_monitor_status", move || {
+        let own_check_adoption = crate::fim_support::own_check_adoption_status();
         let status = match snapshot_inputs {
             Some((store, is_running, watch_paths, delivery)) => serde_json::json!({
                 "is_monitoring": is_running,
@@ -1869,6 +1893,8 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "last_event_time": store.latest_timestamp().map(|ts| ts.to_rfc3339()),
                 "delivery": delivery,
                 "attribution": flodbadd::fim::attribution_counters(),
+                "own_check_files_excluded": store.own_check_files_excluded(),
+                "own_check_adoption": own_check_adoption,
             }),
             None => serde_json::json!({
                 "is_monitoring": false,
@@ -1877,12 +1903,28 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "last_event_time": null,
                 "delivery": null,
                 "attribution": null,
+                "own_check_files_excluded": null,
+                "own_check_adoption": own_check_adoption,
             }),
         };
         serde_json::to_string(&status)
             .map_err(|e| anyhow::anyhow!("Failed to serialize FIM status: {}", e))
     })
     .await?
+}
+
+/// Take over the checks the application launched and reports, each on what
+/// this process measures of it (`fim_support::adopt_reported_own_checks`).
+/// `processes`: JSON `[{"pid", "created"}]`. Answers `{"adopted", "refused",
+/// "pending"}`.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "fim"
+))]
+pub async fn utility_record_own_check_processes(processes: &str) -> Result<String> {
+    let processes: Vec<flodbadd::own_checks::OwnCheckProcess> = serde_json::from_str(processes)?;
+    let adoption = crate::fim_support::adopt_reported_own_checks(&processes);
+    Ok(serde_json::to_string(&adoption)?)
 }
 
 #[cfg(all(
@@ -2481,9 +2523,21 @@ mod tests {
         assert!(payload.watch_paths.is_empty());
         assert_eq!(payload.event_count, 0);
         assert!(payload.incremental);
+        assert!(payload.excluded_uids.is_empty());
 
-        let status: serde_json::Value =
+        let mut status: serde_json::Value =
             serde_json::from_str(&utility_get_file_monitor_status().await.unwrap()).unwrap();
+        // How the checks the application reports are taken over: measured
+        // on Windows whether a watcher runs or not, null elsewhere.
+        let own_check_adoption = status
+            .as_object_mut()
+            .and_then(|status| status.remove("own_check_adoption"))
+            .expect("the own check adoption is in the status");
+        assert_eq!(
+            own_check_adoption.is_null(),
+            !cfg!(target_os = "windows"),
+            "{own_check_adoption}"
+        );
         assert_eq!(
             status,
             serde_json::json!({
@@ -2493,6 +2547,7 @@ mod tests {
                 "last_event_time": null,
                 "delivery": null,
                 "attribution": null,
+                "own_check_files_excluded": null,
             })
         );
     }

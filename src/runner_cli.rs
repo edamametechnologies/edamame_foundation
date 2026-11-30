@@ -77,7 +77,7 @@ async fn run_unix_command(
     }
 
     debug!("Executing shell command: {}", cmd);
-    run_command_with_timeout(command, cmd, timeout_opt).await
+    run_command_with_timeout(command, cmd, timeout_opt, false).await
 }
 
 async fn run_windows_ps(
@@ -175,7 +175,10 @@ async fn run_windows_ps(
         command.current_dir(env::temp_dir());
 
         debug!("Executing powershell command: {}", script);
-        let result = run_command_with_timeout(command, cmd, timeout_opt).await;
+        // Recorded as this product's own check (`flodbadd::own_checks`): the
+        // policy-test files the shell writes into its temp directory stay
+        // out of the file monitor's store, by their measured writer.
+        let result = run_command_with_timeout(command, cmd, timeout_opt, true).await;
         // tmp_path drop closes/removes the temp file (if any) after the command
         // has been waited on.
         drop(tmp_path_guard);
@@ -215,6 +218,14 @@ fn windows_powershell_exe_from_system_root(system_root: impl AsRef<std::path::Pa
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe")
+}
+
+/// The shell image this product launches its checks with: the file
+/// monitor's helper takes over a reported check only when its image is this
+/// (`fim_support::adopt_reported_own_checks`).
+#[cfg(target_os = "windows")]
+pub(crate) fn own_check_shell_image() -> PathBuf {
+    windows_powershell_exe()
 }
 
 #[cfg(target_os = "windows")]
@@ -292,10 +303,14 @@ async fn join_pipe_with_deadline(
     }
 }
 
+/// `own_check`: record the child as a process this product launched for
+/// its own checks (`flodbadd::own_checks::record_launched`, from the child's
+/// handle, Windows only).
 async fn run_command_with_timeout(
     mut command: Command,
     cmd_for_log: &str,
     timeout_opt: Option<u64>,
+    own_check: bool,
 ) -> Result<(i32, String, String)> {
     command
         .stdin(Stdio::null())
@@ -313,6 +328,19 @@ async fn run_command_with_timeout(
     let mut child = command
         .spawn()
         .map_err(|e| anyhow!("Failed to spawn command {:?}: {}", cmd_for_log, e))?;
+
+    // From the handle this process holds: the child is not reaped yet, so
+    // the handle names it and no other process.
+    #[cfg(target_os = "windows")]
+    if own_check {
+        if let Some(handle) = child.raw_handle() {
+            if flodbadd::own_checks::record_launched(handle).is_none() {
+                debug!("Child of {:?} not recorded as an own check", cmd_for_log);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = own_check;
 
     let pid = child.id();
     let deadline = timeout_opt.map(|secs| Instant::now() + Duration::from_secs(secs));

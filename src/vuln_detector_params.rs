@@ -1220,6 +1220,25 @@ pub struct WixBurnLayoutJSON {
     pub delete_on_reboot_suffix: String,
 }
 
+/// The images of the installed product that may launch the checks the
+/// file monitor's helper takes over from the application
+/// (`fim_support::adopt_reported_own_checks`), on Windows: an image whose
+/// file name is one of `windows_names`, below the machine's Program Files
+/// directory (its known folder, resolved at run time) at one of
+/// `windows_program_files_prefixes`. A prefix is relative to Program Files,
+/// lowercase with `/` separators: one or more whole directories, then the
+/// start of the next path component (`windowsapps/<package name>_`). So an
+/// entry can only name something below Program Files, which only an
+/// administrator writes. The helper still requires the image's verified
+/// signer to be its own.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnCheckCreatorImagesJSON {
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub windows_program_files_prefixes: Vec<String>,
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub windows_names: Vec<String>,
+}
+
 /// Parameters of the per-process destination history (core
 /// `agentic::destination_history`): the record of which destinations a
 /// program used, and when.
@@ -2195,6 +2214,9 @@ pub struct CveDetectionParamsJSON {
     pub wix_burn_layout: WixBurnLayoutJSON,
     /// The per-process destination history (see [`DestinationHistoryJSON`]).
     pub destination_history: DestinationHistoryJSON,
+    /// The product images that may launch the checks the helper takes over
+    /// (see [`OwnCheckCreatorImagesJSON`]).
+    pub own_check_creator_images: OwnCheckCreatorImagesJSON,
 }
 
 fn normalize_runtime_perfdata_entry(entry: &RuntimePerfdataEntryJSON) -> RuntimePerfdataEntryJSON {
@@ -2597,6 +2619,10 @@ pub struct CveDetectionParams {
     /// held at the validator's lower bounds
     /// (`normalized_destination_history`).
     pub destination_history: DestinationHistoryJSON,
+    /// `own_check_creator_images`, lowercase with `/` separators; an entry
+    /// that could name something outside Program Files, or that is not a
+    /// file name, is dropped (`normalized_own_check_creator_images`).
+    pub own_check_creator_images: OwnCheckCreatorImagesJSON,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -2795,6 +2821,47 @@ fn normalized_ownership_lock_store_bounds(
         volume_parent_directories: fragments(&bounds.volume_parent_directories),
         shared_data_roots: fragments(&bounds.shared_data_roots),
     }
+}
+
+/// The product images that launch the checks, lowercased and trimmed with
+/// `/` separators. A Program Files prefix is kept only when it names
+/// something below Program Files: relative (no leading separator, no
+/// drive), at least one whole directory first, and no empty, `.` or `..`
+/// component. A name is kept only when it is one file name.
+fn normalized_own_check_creator_images(
+    images: &OwnCheckCreatorImagesJSON,
+) -> OwnCheckCreatorImagesJSON {
+    OwnCheckCreatorImagesJSON {
+        windows_program_files_prefixes: images
+            .windows_program_files_prefixes
+            .iter()
+            .map(|prefix| normalized_match_path(prefix))
+            .filter(|prefix| is_program_files_prefix(prefix))
+            .collect(),
+        windows_names: images
+            .windows_names
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| {
+                !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+            })
+            .collect(),
+    }
+}
+
+/// Whether a normalized prefix (`/` separators, lowercase) can only name
+/// something below the directory it is joined to: no drive or stream, a
+/// whole directory first, no empty, `.` or `..` component (so no leading
+/// separator either: it would open with an empty component).
+fn is_program_files_prefix(prefix: &str) -> bool {
+    let Some((directories, _)) = prefix.rsplit_once('/') else {
+        return false;
+    };
+    !prefix.contains(':')
+        && directories
+            .split('/')
+            .all(|component| !component.is_empty() && component != "." && component != "..")
+        && !matches!(prefix.rsplit('/').next(), Some(".") | Some(".."))
 }
 
 /// The Burn layout loads lowercased and trimmed. A staging or engine
@@ -4085,6 +4152,9 @@ impl CveDetectionParams {
             },
             wix_burn_layout: normalized_wix_burn_layout(&json.wix_burn_layout),
             destination_history: normalized_destination_history(&json.destination_history),
+            own_check_creator_images: normalized_own_check_creator_images(
+                &json.own_check_creator_images,
+            ),
             skipped_entries: Vec::new(),
             secret_content_signatures_skipped: 0,
         }
@@ -5557,6 +5627,43 @@ pub fn is_edamame_daemon_self_telemetry_writer_for_path(name: &str, path: Option
     })
 }
 
+/// Whether `path` is an installed image of this product that may launch the
+/// checks the file monitor's helper takes over (Windows,
+/// `own_check_creator_images`): its file name one of `windows_names`, below
+/// `program_files` (the machine's Program Files directory, resolved by the
+/// caller) at one of `windows_program_files_prefixes`. A path with a `.` or
+/// `..` component, or an empty Program Files directory, is not. The helper
+/// reads it to admit the creator of a check it takes over
+/// (`fim_support::adopt_reported_own_checks`), with the creator's signer.
+pub fn is_product_install_image(path: &str, program_files: &str) -> bool {
+    let normalized = normalized_match_path(path);
+    let root = normalized_match_path(program_files);
+    let root = root.trim_end_matches('/');
+    if root.is_empty()
+        || normalized
+            .split('/')
+            .any(|component| component == "." || component == "..")
+    {
+        return false;
+    }
+    let Some(below) = normalized
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let Some(name) = below.rsplit('/').next().filter(|name| !name.is_empty()) else {
+        return false;
+    };
+    let snapshot = PARAMS_SNAPSHOT.load();
+    let images = &snapshot.own_check_creator_images;
+    images.windows_names.iter().any(|known| known == name)
+        && images
+            .windows_program_files_prefixes
+            .iter()
+            .any(|prefix| !prefix.is_empty() && below.starts_with(prefix.as_str()))
+}
+
 pub fn browser_appdata_unknown_writer_expected_processes(path: &str) -> Vec<String> {
     if path.is_empty() {
         return Vec::new();
@@ -5814,6 +5921,26 @@ pub fn is_platform_runtime_probe_filename(path: &str) -> bool {
         list.iter()
             .any(|prefix| !prefix.is_empty() && leaf.starts_with(prefix))
     })
+}
+
+/// The runtime-probe filename prefixes (lower case, empty entries dropped,
+/// every platform's list, as [`is_platform_runtime_probe_filename`] reads
+/// them): the file monitor keeps such a file out of its store when its
+/// measured writer is a process this product launched for its own checks
+/// (`flodbadd::own_checks`, `FimConfig::own_check_file_prefixes`). The
+/// prefix only narrows what such a process may keep out; the writer decides.
+pub fn own_check_file_prefixes() -> Vec<String> {
+    let snapshot = PARAMS_SNAPSHOT.load();
+    let probes = &snapshot.platform_runtime_probe_filename_patterns;
+    let mut prefixes: Vec<String> = [&probes.macos, &probes.linux, &probes.windows]
+        .into_iter()
+        .flatten()
+        .map(|prefix| prefix.trim().to_ascii_lowercase())
+        .filter(|prefix| !prefix.is_empty())
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
 }
 
 pub fn suspicious_parent_path_patterns() -> Vec<String> {
@@ -8596,6 +8723,109 @@ mod tests {
         ));
         assert!(!is_platform_runtime_probe_filename(""));
         assert!(!is_platform_runtime_probe_filename("foo.ps1"));
+    }
+
+    /// The product's images that may launch the checks the helper takes
+    /// over, on Windows (`own_check_creator_images`): the application's name
+    /// in its package directory below Program Files, however the path is
+    /// spelled. Not: a product name elsewhere (a download, the user's
+    /// profile, another drive's Program Files, a `..` way out), another name
+    /// in the package directory, another package, or an unresolved Program
+    /// Files.
+    #[test]
+    fn a_product_install_image_is_its_name_under_its_program_files_prefix() {
+        let program_files = r"C:\Program Files";
+        let app = r"C:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_2.3.3.0_x64__rx2dyyqk4mc6r\edamame.exe";
+        assert!(is_product_install_image(app, program_files));
+        assert!(is_product_install_image(app, r"c:/program files/"));
+        assert!(is_product_install_image(
+            r"c:/program files/windowsapps/EDAMAMETechnologies.EDAMAMESecurity_2.3.4.0_x64__ydj36hqfg5erw/EDAMAME.EXE",
+            program_files
+        ));
+        for elsewhere in [
+            r"C:\Users\u\Downloads\edamame.exe",
+            r"C:\Users\u\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\edamame.exe",
+            r"D:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\edamame.exe",
+            r"C:\Program Files\WindowsApps\..\..\Users\u\EDAMAMETechnologies.EDAMAMESecurity_1\edamame.exe",
+            r"C:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\..\..\edamame.exe",
+            r"C:\Program Files\EDAMAME\edamame.exe",
+            r"C:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\other.exe",
+            r"C:\Program Files\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\edamame_posture.exe",
+            r"C:\Program Files\WindowsApps\Other.Package_1\edamame.exe",
+            r"C:\Program Files\Vendor\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\edamame.exe",
+            r"C:\Program Files Evil\WindowsApps\EDAMAMETechnologies.EDAMAMESecurity_1\edamame.exe",
+            "",
+        ] {
+            assert!(
+                !is_product_install_image(elsewhere, program_files),
+                "{elsewhere}"
+            );
+        }
+        assert!(!is_product_install_image(app, ""));
+        assert!(!is_product_install_image(app, "/"));
+        assert!(!is_product_install_image(app, r"C:\Users\u"));
+    }
+
+    /// The product images load lowercased with `/` separators. A prefix
+    /// that could name something outside Program Files (absolute, a drive,
+    /// a `..` or `.` component, an empty component, a partial first
+    /// directory) and a name that is not one file name are dropped.
+    #[test]
+    fn test_own_check_creator_images_are_normalized() {
+        let p = params_from_edited_snapshot(|value| {
+            value["own_check_creator_images"] = serde_json::json!({
+                "windows_program_files_prefixes": [
+                    " WindowsApps\\EDAMAMETechnologies.EDAMAMESecurity_ ",
+                    "Vendor/Tool/",
+                    "/windowsapps/x_",
+                    "c:/program files/windowsapps/x_",
+                    "c:windowsapps/x_",
+                    "../users/u/x_",
+                    "windowsapps/../x_",
+                    "windowsapps/./x_",
+                    "windowsapps/..",
+                    "e",
+                    "",
+                ],
+                "windows_names": [" EDAMAME.exe ", "a/b.exe", "a\\b.exe", "c:b.exe", "..", ""],
+            });
+        });
+        assert_eq!(
+            p.own_check_creator_images,
+            OwnCheckCreatorImagesJSON {
+                windows_program_files_prefixes: vec![
+                    "windowsapps/edamametechnologies.edamamesecurity_".to_string(),
+                    "vendor/tool/".to_string(),
+                ],
+                windows_names: vec!["edamame.exe".to_string()],
+            }
+        );
+        // The shipped key: the application in its package directory alone.
+        let shipped = params_from_edited_snapshot(|_| {}).own_check_creator_images;
+        assert_eq!(
+            shipped,
+            OwnCheckCreatorImagesJSON {
+                windows_program_files_prefixes: vec![
+                    "windowsapps/edamametechnologies.edamamesecurity_".to_string()
+                ],
+                windows_names: vec!["edamame.exe".to_string()],
+            }
+        );
+    }
+
+    /// The file monitor's own-check prefixes are the runtime-probe filename
+    /// lists the detector reads, lower case: PowerShell's policy-test probe.
+    #[test]
+    fn the_own_check_file_prefixes_are_the_probe_lists() {
+        let prefixes = own_check_file_prefixes();
+        assert!(prefixes.contains(&"__psscriptpolicytest_".to_string()));
+        for prefix in &prefixes {
+            assert_eq!(prefix, &prefix.trim().to_ascii_lowercase());
+            assert!(!prefix.is_empty());
+            assert!(is_platform_runtime_probe_filename(&format!(
+                "C:\\Users\\u\\AppData\\Local\\Temp\\{prefix}x.ps1"
+            )));
+        }
     }
 
     #[test]
