@@ -36,6 +36,11 @@ model-signatures = [ "threatmodels_rs/model-signatures" ]
 # tests. Never in a production build: only the dev-dependency on this crate
 # turns it on.
 testing = []
+# A helper that accepts the peers its rule refuses (and logs what it would
+# have refused): for the helpers of development and test machines, whose
+# application is not the signed, installed one. Never in a shipping build:
+# the release workflows check that it is absent (`tools/check_shipping_helper.sh`).
+caller-check-test-peers = []
 
 [lib]
 # Dynamic lib version is not used on apple platforms as it's painful, but we must use it on Windows, Linux and Android
