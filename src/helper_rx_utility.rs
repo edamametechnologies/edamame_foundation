@@ -278,9 +278,10 @@ pub async fn utility_mdns_resolve(addresses: &str) -> Result<String> {
 }
 
 pub async fn utility_getappleid_email(username: &str) -> Result<String> {
-    // Use full path to plist file since defaults doesn't respect HOME when running as root
+    // Use full path to plist file since defaults doesn't respect HOME when running as root.
+    // The account's home reaches a personated command as EDAMAME_USER_HOME.
     run_cli(
-        r#"defaults read "$HOME/Library/Preferences/MobileMeAccounts.plist" Accounts | grep AccountID | grep -o "\".*\"" | sed "s/\"//g" | tr -d "\n""#,
+        r#"defaults read "${EDAMAME_USER_HOME:-$HOME}/Library/Preferences/MobileMeAccounts.plist" Accounts | grep AccountID | grep -o "\".*\"" | sed "s/\"//g" | tr -d "\n""#,
         username,
         true,
         None,

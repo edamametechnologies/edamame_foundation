@@ -299,10 +299,11 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Single-quote a string for safe inclusion in a PowerShell script.
+/// Single-quote a string for safe inclusion in a PowerShell script: every
+/// character PowerShell reads as a single quote is doubled.
 #[cfg(target_os = "windows")]
 fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    crate::runner_cli::pwsh_single_quoted(s)
 }
 
 /// When running as root (`uid == 0`, the helper daemon / a sudo'd standalone
@@ -656,7 +657,7 @@ fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
         ctx.home,
         ctx.run_dir,
         &format!("{}-{}.ps1", ctx.slug, ctx.ts),
-        body.as_bytes(),
+        &crate::runner_cli::powershell_script_file_bytes(&body),
         0o755,
     )?;
     let script_str = script.to_string_lossy().to_string();

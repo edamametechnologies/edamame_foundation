@@ -54,14 +54,38 @@ pub async fn run_cli(
     }
 }
 
+/// The account a personated Unix command runs for, as the command sees it.
+/// Not `EDAMAME_USER`: posture's scripts and CI already use that name for
+/// the Hub account.
+pub const PERSONATED_USER_ENV: &str = "EDAMAME_USER_ACCOUNT";
+/// That account's home directory, as the command sees it.
+pub const PERSONATED_USER_HOME_ENV: &str = "EDAMAME_USER_HOME";
+
 async fn run_unix_command(
     cmd: &str,
     username: &str,
     personate: bool,
     timeout_opt: Option<u64>,
 ) -> Result<(i32, String, String)> {
+    let command = unix_command(cmd, username, personate).await?;
+    debug!("Executing shell command: {}", cmd);
+    run_command_with_timeout(command, cmd, timeout_opt, false).await
+}
+
+/// The shell command that runs `cmd`. A personated command runs in the
+/// helper's own environment, with `HOME` set to the home the user database
+/// gives the helper's own account, whoever started the helper. The account
+/// and its home reach it as `EDAMAME_USER_ACCOUNT` and `EDAMAME_USER_HOME`,
+/// which the checks that read the account's files use. Both are cleared
+/// first, so a command never sees an account the helper did not resolve
+/// for it.
+async fn unix_command(cmd: &str, username: &str, personate: bool) -> Result<Command> {
     let mut command = Command::new("/bin/bash");
-    command.arg("-c").arg(cmd);
+    command
+        .arg("-c")
+        .arg(cmd)
+        .env_remove(PERSONATED_USER_ENV)
+        .env_remove(PERSONATED_USER_HOME_ENV);
 
     if personate && !username.is_empty() {
         let home_dir = resolve_home_unix(username).await?;
@@ -70,14 +94,13 @@ async fn run_unix_command(
             username, home_dir
         );
         command
-            .env("HOME", &home_dir)
-            .env("USER", username)
-            .env("LOGNAME", username)
-            .env("SHELL", "/bin/bash");
+            .env(PERSONATED_USER_ENV, username)
+            .env(PERSONATED_USER_HOME_ENV, &home_dir);
+        if let Some(own_home) = effective_user_home().await {
+            command.env("HOME", own_home);
+        }
     }
-
-    debug!("Executing shell command: {}", cmd);
-    run_command_with_timeout(command, cmd, timeout_opt, false).await
+    Ok(command)
 }
 
 async fn run_windows_ps(
@@ -90,6 +113,11 @@ async fn run_windows_ps(
     {
         let mut script = String::new();
         if personate && !username.is_empty() {
+            if !is_valid_windows_account_name(username) {
+                return Err(anyhow!(
+                    "Refusing to run a personated check for an account name Windows cannot have"
+                ));
+            }
             let context = resolve_windows_context(username)?;
             debug!(
                 "Setting up execution for user: {} with home: {}, AppData: {}, LocalAppData: {}",
@@ -99,10 +127,8 @@ async fn run_windows_ps(
                 context.local_app_data.display()
             );
 
-            if let Some(env_block) = build_windows_env_block(username, &context) {
-                script.push_str(&env_block);
-                script.push('\n');
-            }
+            script.push_str(&build_windows_env_block(username, &context));
+            script.push('\n');
         }
         script.push_str(cmd);
 
@@ -145,7 +171,7 @@ async fn run_windows_ps(
                 .suffix(".ps1")
                 .tempfile()
                 .map_err(|e| anyhow!("Failed to create temp PS script: {}", e))?;
-            tmp.write_all(script.as_bytes())
+            tmp.write_all(&powershell_script_file_bytes(&script))
                 .map_err(|e| anyhow!("Failed to write PS script: {}", e))?;
             // Keep the temp file alive until the command completes by holding the path here.
             let tmp_path = tmp.into_temp_path();
@@ -648,64 +674,120 @@ fn widestring(value: &str) -> Vec<u16> {
         .collect()
 }
 
-#[cfg(target_os = "windows")]
-fn escape_pwsh_single_quoted(value: &str) -> String {
-    value.replace('\'', "''")
+/// The characters Windows PowerShell reads as a single quote: the ASCII
+/// apostrophe and the single quotation marks U+2018 to U+201B.
+pub const POWERSHELL_SINGLE_QUOTES: [char; 5] =
+    ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+/// The text of a PowerShell single-quoted literal holding `value`: every
+/// character PowerShell reads as a single quote is doubled, as PowerShell's
+/// own `CodeGeneration.EscapeSingleQuotedStringContent` does.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn escape_pwsh_single_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if POWERSHELL_SINGLE_QUOTES.contains(&c) {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
 }
 
-#[cfg(target_os = "windows")]
-fn build_windows_env_block(username: &str, context: &WindowsUserContext) -> Option<String> {
-    let escaped_username = escape_pwsh_single_quoted(username);
-    let home_dir = context.home_dir.to_string_lossy().into_owned();
-    let app_data = context.app_data.to_string_lossy().into_owned();
-    let local_app_data = context.local_app_data.to_string_lossy().into_owned();
-    let escaped_home = escape_pwsh_single_quoted(&home_dir);
-    let escaped_appdata = escape_pwsh_single_quoted(&app_data);
-    let escaped_localappdata = escape_pwsh_single_quoted(&local_app_data);
+/// `value` as a PowerShell single-quoted literal, the quotes included.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn pwsh_single_quoted(value: &str) -> String {
+    format!("'{}'", escape_pwsh_single_quoted(value))
+}
 
-    Some(format!(
+/// The bytes of a PowerShell script file: UTF-8 with a byte order mark.
+/// Windows PowerShell 5.1 reads a script file without one in the ANSI code
+/// page, where the bytes of many UTF-8 letters decode as other characters.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn powershell_script_file_bytes(script: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(script.len() + 3);
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(script.as_bytes());
+    bytes
+}
+
+/// The longest account name a personated Windows check accepts, in UTF-16
+/// units: a user principal name's practical limit. Local and domain account
+/// names are far shorter.
+pub const MAX_WINDOWS_ACCOUNT_NAME_UNITS: usize = 256;
+
+/// Characters Windows does not allow in an account name. `\` separates a
+/// domain from the user name and may appear once.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_ACCOUNT_NAME_FORBIDDEN: [char; 14] = [
+    '"', '/', '[', ']', ':', ';', '|', '=', ',', '+', '*', '?', '<', '>',
+];
+
+/// Whether `name` is an account name Windows can have: a user name,
+/// `DOMAIN\user` or a user principal name (`user@domain`), at most
+/// `MAX_WINDOWS_ACCOUNT_NAME_UNITS` UTF-16 units, with no control or line
+/// separator character and none of the characters Windows forbids in
+/// account names. A personated check for any other name is refused before
+/// a script is built.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_valid_windows_account_name(name: &str) -> bool {
+    if name.encode_utf16().count() > MAX_WINDOWS_ACCOUNT_NAME_UNITS {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || WINDOWS_ACCOUNT_NAME_FORBIDDEN.contains(&c)
+    }) {
+        return false;
+    }
+    let mut parts = name.split('\\');
+    let (domain, user) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(user), None, None) => (None, user),
+        (Some(domain), Some(user), None) => (Some(domain), user),
+        _ => return false,
+    };
+    // A name made only of periods and spaces is not a name.
+    let named = |part: &str| part.chars().any(|c| c != '.' && c != ' ');
+    named(user) && domain.is_none_or(named)
+}
+
+/// The script variables through which a personated Windows check reads the
+/// account it runs for: its name, its profile, roaming and local
+/// application data folders.
+pub const PERSONATED_WINDOWS_SCRIPT_VARIABLES: [&str; 4] = [
+    "edamameUser",
+    "EdamameUserProfile",
+    "EdamameUserAppData",
+    "EdamameUserLocalAppData",
+];
+
+/// The preamble of a personated Windows check. The check runs in the
+/// service's own environment; the account's name and folders reach it only
+/// as the script variables of `PERSONATED_WINDOWS_SCRIPT_VARIABLES`, as
+/// quoted literals, and module autoload is limited to the modules that ship
+/// with this PowerShell.
+///
+/// Kept compiling on every platform so the unit tests pin its text on the
+/// developers' machines.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_env_block(username: &str, context: &WindowsUserContext) -> String {
+    let home_dir = context.home_dir.to_string_lossy();
+    let app_data = context.app_data.to_string_lossy();
+    let local_app_data = context.local_app_data.to_string_lossy();
+    format!(
         concat!(
             "$edamameUser = '{username}'\n",
-            "$userProfilePath = '{home_dir}'\n",
-            "$env:USERPROFILE = $userProfilePath\n",
-            "$env:HOME = $userProfilePath\n",
-            "try {{\n",
-            "  $env:HOMEDRIVE = Split-Path $userProfilePath -Qualifier\n",
-            "  $env:HOMEPATH = $userProfilePath.Substring($env:HOMEDRIVE.Length)\n",
-            "}} catch {{\n",
-            "  $env:HOMEDRIVE = $env:SystemDrive\n",
-            "  $env:HOMEPATH = $userProfilePath.Substring($env:HOMEDRIVE.Length)\n",
-            "}}\n",
-            // Use the resolved paths
-            "$env:APPDATA = '{app_data}'\n",
-            "$env:LOCALAPPDATA = '{local_app_data}'\n",
-            // These are typically subdirs of LocalAppData, so we derive them
-            "$env:TEMP = Join-Path '{local_app_data}' 'Temp'\n",
-            "$env:TMP = Join-Path '{local_app_data}' 'Temp'\n",
-            // Load user's environment variables from registry
-            "try {{\n",
-            "  $userSid = (New-Object System.Security.Principal.NTAccount($edamameUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value\n",
-            "  $regPath = \"Registry::HKEY_USERS\\$userSid\\Environment\"\n",
-            "  if (Test-Path $regPath) {{\n",
-            "    Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue | Get-Member -MemberType NoteProperty | ForEach-Object {{\n",
-            "      $name = $_.Name\n",
-            "      # Skip PS built-in properties\n",
-            "      if ($name -notin @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) {{\n",
-            "        $value = (Get-ItemProperty -Path $regPath -Name $name -ErrorAction SilentlyContinue).$name\n",
-            "        if ($null -ne $value) {{\n",
-            "          $expandedValue = [System.Environment]::ExpandEnvironmentVariables($value)\n",
-            "          Set-Item -Path \"env:$name\" -Value $expandedValue -ErrorAction SilentlyContinue\n",
-            "        }}\n",
-            "      }}\n",
-            "    }}\n",
-            "  }}\n",
-            "}} catch {{ }}\n"
+            "$EdamameUserProfile = '{home_dir}'\n",
+            "$EdamameUserAppData = '{app_data}'\n",
+            "$EdamameUserLocalAppData = '{local_app_data}'\n",
+            "$env:PSModulePath = \"$PSHOME\\Modules\"\n",
         ),
-        username = escaped_username,
-        home_dir = escaped_home,
-        app_data = escaped_appdata,
-        local_app_data = escaped_localappdata
-    ))
+        username = escape_pwsh_single_quoted(username),
+        home_dir = escape_pwsh_single_quoted(&home_dir),
+        app_data = escape_pwsh_single_quoted(&app_data),
+        local_app_data = escape_pwsh_single_quoted(&local_app_data),
+    )
 }
 
 #[allow(dead_code)]
@@ -841,6 +923,26 @@ async fn lookup_home_unix(username: String) -> Result<Option<String>> {
     }
     let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!home.is_empty()).then_some(home))
+}
+
+/// The home the user database gives the account this process runs as (its
+/// effective uid); `None` when the database has no entry for it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn effective_user_home() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        use uzers::os::unix::UserExt;
+        uzers::get_user_by_uid(uzers::get_effective_uid())
+            .map(|user| user.home_dir().to_string_lossy().trim().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+    .filter(|home| !home.is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn effective_user_home() -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -1351,7 +1453,7 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
         }
 
         // Note: On Unix, impersonating usually requires sudo/root unless it's just setting env vars.
-        // Our implementation of execute_unix_command just sets env vars like HOME, USER, etc.
+        // Our implementation of run_unix_command just sets EDAMAME_USER_ACCOUNT and EDAMAME_USER_HOME.
         // It does NOT use sudo or setuid/setgid (it just formats a string with export ...).
         // So it should safe to run as normal user.
 
@@ -1395,11 +1497,11 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
             std::env::var("HOME").unwrap_or_default()
         };
 
-        // Command to print home var
+        // Command to print the account's home as a personated command reads it
         let cmd = if cfg!(target_os = "windows") {
-            "Write-Output $env:USERPROFILE"
+            "Write-Output $EdamameUserProfile"
         } else {
-            "echo $HOME"
+            "echo \"$EDAMAME_USER_HOME\""
         };
 
         let result = run_cli(cmd, &user, true, None).await;
@@ -1432,7 +1534,7 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
 
         // On Windows, check APPDATA too
         if cfg!(target_os = "windows") {
-            let cmd_appdata = "Write-Output $env:APPDATA";
+            let cmd_appdata = "Write-Output $EdamameUserAppData";
             let res_appdata = run_cli(cmd_appdata, &user, true, None).await;
             if let Ok(out) = res_appdata {
                 assert!(!out.trim().is_empty());
@@ -1446,6 +1548,433 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
                 }
             }
         }
+    }
+
+    /// Environment variables the preamble never assigns.
+    const SERVICE_ENVIRONMENT_VARIABLES: [&str; 21] = [
+        "Path",
+        "PATHEXT",
+        "PSModulePath",
+        "PSModuleAnalysisCachePath",
+        "PSExecutionPolicyPreference",
+        "__PSLockdownPolicy",
+        "ComSpec",
+        "SystemRoot",
+        "windir",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "COR_ENABLE_PROFILING",
+        "COR_PROFILER",
+        "COR_PROFILER_PATH",
+    ];
+
+    fn sample_windows_context() -> WindowsUserContext {
+        WindowsUserContext {
+            home_dir: PathBuf::from("C:\\Users\\o'b\u{2018}r\u{2019}i\u{201A}e\u{201B}n"),
+            app_data: PathBuf::from(
+                "C:\\Users\\o'b\u{2018}r\u{2019}i\u{201A}e\u{201B}n\\AppData\\Roaming",
+            ),
+            local_app_data: PathBuf::from(
+                "C:\\Users\\o'b\u{2018}r\u{2019}i\u{201A}e\u{201B}n\\AppData\\Local",
+            ),
+        }
+    }
+
+    /// The value of the PowerShell single-quoted literal at the start of
+    /// `text` (which must open with one of the five quote characters), and
+    /// what follows it, read as PowerShell reads it: any of the five
+    /// characters ends the literal unless it is doubled.
+    fn read_pwsh_single_quoted(text: &str) -> Option<(String, &str)> {
+        let mut chars = text.char_indices().peekable();
+        let (_, open) = chars.next()?;
+        if !POWERSHELL_SINGLE_QUOTES.contains(&open) {
+            return None;
+        }
+        let mut value = String::new();
+        while let Some((at, c)) = chars.next() {
+            if POWERSHELL_SINGLE_QUOTES.contains(&c) {
+                match chars.peek() {
+                    Some(&(_, next)) if next == c => {
+                        value.push(c);
+                        chars.next();
+                    }
+                    _ => return Some((value, &text[at + c.len_utf8()..])),
+                }
+            } else {
+                value.push(c);
+            }
+        }
+        None
+    }
+
+    /// Account names and folders of every character class.
+    const QUOTING_CASES: [&str; 14] = [
+        "o'brien",
+        "O\u{2019}Brien",
+        "a\u{2018}b",
+        "a\u{2019}b",
+        "a\u{201A}b",
+        "a\u{201B}b",
+        "a\u{2019}-f(&{ni marker})#",
+        "a';ni marker;#",
+        "a$(ni marker)`n$env:Path b",
+        "line\r\nbreak",
+        "J\u{e9}r\u{f4}me-\u{5c71}\u{7530}-\u{1F600}",
+        "a\u{151}-f(&{ni marker})#",
+        "''\u{2019}\u{2019}'",
+        "",
+    ];
+
+    /// A quoted value reads back as itself, and the literal ends where the
+    /// quoting put its closing quote, for every character class.
+    #[test]
+    fn a_quoted_value_reads_back_as_itself() {
+        for value in QUOTING_CASES {
+            let quoted = pwsh_single_quoted(value);
+            let (read, rest) = read_pwsh_single_quoted(&quoted)
+                .unwrap_or_else(|| panic!("unterminated literal for {value:?}"));
+            assert_eq!(read, value);
+            assert_eq!(rest, "", "{value:?} leaves {rest:?} after its literal");
+        }
+    }
+
+    /// The preamble of a personated Windows check is made of the account's
+    /// script variables and the module path pin, and of nothing else: no
+    /// other environment variable, no registry read. A line added to it
+    /// fails here.
+    #[test]
+    fn the_personated_windows_preamble_keeps_the_service_environment() {
+        let block = build_windows_env_block("O\u{2019}Brien'", &sample_windows_context());
+        let pin = "$env:PSModulePath = \"$PSHOME\\Modules\"";
+        let mut variables = Vec::new();
+        for line in block.lines() {
+            if line == pin {
+                continue;
+            }
+            let (name, value) = line
+                .strip_prefix('$')
+                .and_then(|rest| rest.split_once(" = "))
+                .unwrap_or_else(|| panic!("unexpected preamble line: {line}"));
+            assert!(
+                PERSONATED_WINDOWS_SCRIPT_VARIABLES.contains(&name),
+                "unexpected preamble variable: {line}"
+            );
+            let (_, rest) = read_pwsh_single_quoted(value)
+                .unwrap_or_else(|| panic!("not a single-quoted literal: {line}"));
+            assert_eq!(rest, "", "text after the literal: {line}");
+            variables.push(name);
+        }
+        assert_eq!(variables, PERSONATED_WINDOWS_SCRIPT_VARIABLES);
+        assert_eq!(block.matches(pin).count(), 1, "{block}");
+
+        let lowered = block.to_lowercase();
+        assert_eq!(lowered.matches("env:").count(), 1, "{block}");
+        for needle in [
+            "hkey_users",
+            "registry::",
+            "set-item",
+            "setenvironmentvariable",
+            "import-module",
+        ] {
+            assert!(!lowered.contains(needle), "{needle} in {block}");
+        }
+        for name in SERVICE_ENVIRONMENT_VARIABLES {
+            let assigned = format!("$env:{} =", name.to_lowercase());
+            if name == "PSModulePath" {
+                continue;
+            }
+            assert!(!lowered.contains(&assigned), "{name} is set: {block}");
+        }
+    }
+
+    /// The account's name and folders reach the check as literals that read
+    /// back as themselves, every quote character doubled.
+    #[test]
+    fn the_personated_windows_preamble_passes_the_account_folders_as_script_variables() {
+        let context = sample_windows_context();
+        let name = "O\u{2019}Brien";
+        let block = build_windows_env_block(name, &context);
+        let expected = [
+            ("edamameUser", name.to_string()),
+            (
+                "EdamameUserProfile",
+                context.home_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "EdamameUserAppData",
+                context.app_data.to_string_lossy().into_owned(),
+            ),
+            (
+                "EdamameUserLocalAppData",
+                context.local_app_data.to_string_lossy().into_owned(),
+            ),
+        ];
+        for (variable, value) in expected {
+            let prefix = format!("${variable} = ");
+            let line = block
+                .lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{variable} missing: {block}"));
+            let (read, rest) = read_pwsh_single_quoted(&line[prefix.len()..])
+                .unwrap_or_else(|| panic!("not a single-quoted literal: {line}"));
+            assert_eq!(read, value);
+            assert_eq!(rest, "", "text after the literal: {line}");
+        }
+        assert!(
+            block.contains("$edamameUser = 'O\u{2019}\u{2019}Brien'"),
+            "{block}"
+        );
+    }
+
+    /// Names Windows accounts can have pass; any other name is refused
+    /// before a script is built.
+    #[test]
+    fn only_account_names_windows_can_have_are_personated() {
+        let longest: String = "\u{151}".repeat(MAX_WINDOWS_ACCOUNT_NAME_UNITS);
+        for name in [
+            "alice",
+            "O'Brien",
+            "O\u{2019}Brien",
+            "J\u{e9}r\u{f4}me-\u{5c71}\u{7530}",
+            "first last",
+            "first.last",
+            "user@corp.example",
+            "CORP\\alice",
+            "a$b`c(d){e}&f#g%h!i~j^k",
+            longest.as_str(),
+        ] {
+            assert!(is_valid_windows_account_name(name), "{name:?} refused");
+        }
+        let too_long = format!("{longest}a");
+        let astral = "\u{1F600}".repeat(MAX_WINDOWS_ACCOUNT_NAME_UNITS / 2 + 1);
+        for name in [
+            "",
+            " ",
+            "...",
+            ". .",
+            too_long.as_str(),
+            astral.as_str(),
+            "a;b",
+            "a\u{2019};ni marker;#",
+            "a\u{151};ni marker;#",
+            "a\nb",
+            "a\rb",
+            "a\u{0}b",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\"b",
+            "a/b",
+            "a[b",
+            "a]b",
+            "a:b",
+            "a|b",
+            "a=b",
+            "a,b",
+            "a+b",
+            "a*b",
+            "a?b",
+            "a<b",
+            "a>b",
+            "a\\b\\c",
+            "\\alice",
+            "CORP\\",
+        ] {
+            assert!(!is_valid_windows_account_name(name), "{name:?} accepted");
+        }
+    }
+
+    /// A PowerShell script file is UTF-8 behind a byte order mark.
+    #[test]
+    fn a_powershell_script_file_carries_a_byte_order_mark() {
+        let script = "$edamameUser = 'a\u{151}\u{142}\u{2019}\u{2019}'";
+        let bytes = powershell_script_file_bytes(script);
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(&bytes[3..], script.as_bytes());
+    }
+
+    /// On Windows, a personated check for a name no account can have fails
+    /// with an error and runs nothing.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_personated_windows_check_refuses_an_impossible_account_name() {
+        let err = run_cli("Write-Output 'ran'", "a;b", true, Some(30))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Refusing"), "{err}");
+    }
+
+    /// On Windows, a personated check long enough for the script file
+    /// fallback reads the account's name back as itself.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_long_personated_windows_check_reads_the_account_name_back() {
+        let name = format!(
+            "O\u{2019}Brien-\u{151}\u{142}-{}",
+            "\u{e9}".repeat(MAX_WINDOWS_ACCOUNT_NAME_UNITS - 12)
+        );
+        assert!(is_valid_windows_account_name(&name));
+        let mut script =
+            "Write-Output (($edamameUser.ToCharArray() | ForEach-Object { '{0:X4}' -f [int]$_ }) -join '.')\n"
+                .to_string();
+        while encode_powershell_command(&script).len() <= MAX_ENCODED_COMMAND_LEN {
+            script.push_str("# padding that keeps the check above the inline limit\n");
+        }
+        let out = run_cli(&script, &name, true, Some(60)).await.unwrap();
+        let expected = name
+            .encode_utf16()
+            .map(|unit| format!("{unit:04X}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        assert_eq!(out.trim(), expected);
+    }
+
+    /// A personated Unix command keeps the helper's `USER`, `LOGNAME` and
+    /// `SHELL`, takes `HOME` from the user database for the helper's own
+    /// account, and reads the account and its home from
+    /// `EDAMAME_USER_ACCOUNT` and `EDAMAME_USER_HOME`. Personating `root`
+    /// from a test process runs nothing as root: only the environment
+    /// differs.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_personated_unix_command_keeps_the_service_environment() {
+        let account_home = resolve_home_unix("root").await.unwrap();
+        let own_home = effective_user_home()
+            .await
+            .expect("the test account has a user database entry");
+        let cmd = "printf '%s|%s|%s|%s|%s|%s' \"${HOME-unset}\" \"${USER-unset}\" \
+                   \"${LOGNAME-unset}\" \"${SHELL-unset}\" \"$EDAMAME_USER_ACCOUNT\" \"$EDAMAME_USER_HOME\"";
+        let out = run_cli(cmd, "root", true, Some(20)).await.unwrap();
+        let fields: Vec<&str> = out.split('|').collect();
+        let own = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_string());
+        assert_eq!(
+            fields,
+            vec![
+                own_home.as_str(),
+                own("USER").as_str(),
+                own("LOGNAME").as_str(),
+                own("SHELL").as_str(),
+                "root",
+                account_home.as_str(),
+            ]
+        );
+    }
+
+    /// The environment changes a Unix command is given, exactly: personated,
+    /// `HOME` from the user database for this process's own account and the
+    /// two account variables; otherwise only the two variables cleared.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn the_environment_a_unix_command_is_given() {
+        use std::collections::BTreeMap;
+        let envs = |command: &Command| {
+            command
+                .as_std()
+                .get_envs()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let own_home = effective_user_home().await.unwrap();
+        let account_home = resolve_home_unix("root").await.unwrap();
+        let personated = envs(&unix_command("true", "root", true).await.unwrap());
+        let expected: BTreeMap<String, Option<String>> = [
+            ("HOME", Some(own_home)),
+            (PERSONATED_USER_ENV, Some("root".to_string())),
+            (PERSONATED_USER_HOME_ENV, Some(account_home)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        assert_eq!(personated, expected);
+        let plain = envs(&unix_command("true", "root", false).await.unwrap());
+        let expected: BTreeMap<String, Option<String>> = [
+            (PERSONATED_USER_ENV.to_string(), None),
+            (PERSONATED_USER_HOME_ENV.to_string(), None),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(plain, expected);
+    }
+
+    /// Not personated, a command receives neither variable, even when the
+    /// helper's own environment holds them.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    #[serial]
+    async fn an_unpersonated_unix_command_has_no_account_variables() {
+        let saved: Vec<(&str, Option<String>)> = [PERSONATED_USER_ENV, PERSONATED_USER_HOME_ENV]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect();
+        std::env::set_var(PERSONATED_USER_ENV, "inherited");
+        std::env::set_var(PERSONATED_USER_HOME_ENV, "/inherited");
+        let cmd = "printf '%s|%s' \"${EDAMAME_USER_ACCOUNT-unset}\" \"${EDAMAME_USER_HOME-unset}\"";
+        let out = run_cli(cmd, "root", false, Some(20)).await;
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert_eq!(out.unwrap(), "unset|unset");
+    }
+
+    /// On Windows, a personated check sees the parent's own `Path`, `TEMP`,
+    /// profile and application data folders, the module path pinned to
+    /// `$PSHOME\Modules`, and the account's folders as script variables.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[serial]
+    async fn a_personated_windows_check_keeps_the_service_environment() {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if user.is_empty() {
+            return;
+        }
+        let names = [
+            "Path",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ];
+        let mut script = String::new();
+        for name in names {
+            script.push_str(&format!(
+                "Write-Output ('<{{0}}>' -f [Environment]::GetEnvironmentVariable('{name}'))\n"
+            ));
+        }
+        script.push_str("Write-Output ('<{0}>' -f $env:PSModulePath)\n");
+        script.push_str("Write-Output ('<{0}>' -f (Join-Path $PSHOME 'Modules'))\n");
+        script.push_str("Write-Output ('<{0}>' -f $EdamameUserLocalAppData)\n");
+        let out = run_cli(&script, &user, true, Some(60)).await.unwrap();
+        let fields: Vec<&str> = out
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .split("><")
+            .collect();
+        assert_eq!(fields.len(), names.len() + 3, "{out}");
+        for (i, name) in names.iter().enumerate() {
+            let own = std::env::var(name).unwrap_or_default();
+            assert_eq!(fields[i], own, "{name} differs from the parent's");
+        }
+        assert_eq!(fields[names.len()], fields[names.len() + 1], "module path");
+        let context = resolve_windows_context(&user).unwrap();
+        assert_eq!(
+            fields[names.len() + 2],
+            context.local_app_data.to_string_lossy()
+        );
     }
 
     // Modifies SystemDrive env var; serialize against any other env-var test.
