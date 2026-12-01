@@ -107,6 +107,10 @@ lazy_static! {
 // table is a snapshot replaced whole (`SENTRY_DEDUP`).
 static LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
 static PANIC_HOOK_INIT: Once = Once::new();
+/// Target of the panic hook's log line. Sentry's panic integration reports
+/// the panic itself, with its stack trace and loaded images; the Sentry layer
+/// ignores this target so a panic is one event, not two.
+const PANIC_LOG_TARGET: &str = "edamame_panic";
 static EXECUTABLE_TYPE: OnceLock<String> = OnceLock::new();
 
 /// One line of the in-memory log ring: one tracing event.
@@ -787,6 +791,10 @@ fn scrub_sentry_value(value: &mut serde_json::Value) {
             if scrubbed != *text {
                 *text = scrubbed;
             }
+            // Tracing fields (an error's cause), the tracing location (the
+            // source path of a crate built from a checkout under a home),
+            // extra and parameters: a home's account name goes too.
+            scrub_home_account_in_text(text);
         }
         serde_json::Value::Object(map) => {
             for (name, field) in map.iter_mut() {
@@ -827,15 +835,21 @@ pub(crate) fn scrub_sentry_event(
             *text = scrubbed;
         }
     };
+    // The message, the culprit and the exception values can quote a path
+    // (a check command's error, a build machine's source path): the account
+    // name of a home directory in them becomes <user> too.
     if let Some(message) = event.message.as_mut() {
         scrub(message);
+        scrub_home_account_in_text(message);
     }
     if let Some(logentry) = event.logentry.as_mut() {
         scrub(&mut logentry.message);
+        scrub_home_account_in_text(&mut logentry.message);
         logentry.params.iter_mut().for_each(scrub_sentry_value);
     }
     if let Some(culprit) = event.culprit.as_mut() {
         scrub(culprit);
+        scrub_home_account_in_text(culprit);
     }
     if let Some(transaction) = event.transaction.as_mut() {
         scrub(transaction);
@@ -843,24 +857,196 @@ pub(crate) fn scrub_sentry_event(
     for exception in event.exception.values.iter_mut() {
         if let Some(value) = exception.value.as_mut() {
             scrub(value);
+            scrub_home_account_in_text(value);
         }
     }
     for breadcrumb in event.breadcrumbs.values.iter_mut() {
         if let Some(message) = breadcrumb.message.as_mut() {
             scrub(message);
+            scrub_home_account_in_text(message);
         }
         scrub_sentry_map(&mut breadcrumb.data);
     }
     scrub_sentry_map(&mut event.extra);
     for value in event.tags.values_mut() {
         scrub(value);
+        scrub_home_account_in_text(value);
     }
     for context in event.contexts.values_mut() {
         if let sentry::protocol::Context::Other(map) = context {
             scrub_sentry_map(map);
         }
     }
+    // Native stack frames (a panic's, `backtrace` feature) and the loaded
+    // images (`debug-images`) carry file paths; one under an account's home
+    // names the account. Symbolication matches images by debug id, not path.
+    let stacktraces = event
+        .exception
+        .values
+        .iter_mut()
+        .flat_map(|e| {
+            e.stacktrace
+                .as_mut()
+                .into_iter()
+                .chain(e.raw_stacktrace.as_mut())
+        })
+        .chain(event.threads.values.iter_mut().flat_map(|t| {
+            t.stacktrace
+                .as_mut()
+                .into_iter()
+                .chain(t.raw_stacktrace.as_mut())
+        }))
+        .chain(event.stacktrace.as_mut());
+    for stacktrace in stacktraces {
+        for frame in stacktrace.frames.iter_mut() {
+            frame.filename.iter_mut().for_each(scrub_home_account);
+            frame.abs_path.iter_mut().for_each(scrub_home_account);
+        }
+    }
+    if !event.debug_meta.images.is_empty() {
+        use sentry::protocol::DebugImage;
+        for image in event.debug_meta.to_mut().images.iter_mut() {
+            match image {
+                DebugImage::Apple(image) => scrub_home_account(&mut image.name),
+                DebugImage::Symbolic(image) => {
+                    scrub_home_account(&mut image.name);
+                    image.debug_file.iter_mut().for_each(scrub_home_account);
+                }
+                DebugImage::Wasm(image) => {
+                    scrub_home_account(&mut image.name);
+                    scrub_home_account(&mut image.code_file);
+                    image.debug_file.iter_mut().for_each(scrub_home_account);
+                }
+                _ => {}
+            }
+        }
+    }
     event
+}
+
+lazy_static! {
+    /// The account segment of a home directory: `/Users/<name>/`,
+    /// `/home/<name>/`, `<drive>:\Users\<name>\` (either slash).
+    static ref HOME_ACCOUNT: Regex =
+        Regex::new(r"(?i)((?:^|[\\/])(?:Users|home)[\\/])([^\\/]+)([\\/]|$)").unwrap();
+}
+
+lazy_static! {
+    /// Where a home directory starts in free text: `/Users/`, `/home/`, or
+    /// `\Users\` (either slash), at the start or after a separator.
+    static ref HOME_IN_TEXT: Regex = Regex::new(r"(?i)(?:^|[\\/])(?:Users|home)[\\/]").unwrap();
+}
+
+/// Profile folders that name no account.
+fn is_shared_profile(name: &str) -> bool {
+    ["Shared", "Public", "Default", "All Users"]
+        .iter()
+        .any(|shared| name.eq_ignore_ascii_case(shared))
+}
+
+/// Where the account name that starts at `from` ends in free text.
+///
+/// After a drive letter (`C:\Users\`) the name of a Windows profile may hold
+/// spaces and apostrophes: it runs to the next path separator when one
+/// follows with no character a file name cannot hold in between. Otherwise
+/// (macOS and Linux names hold neither, or no separator follows) it ends at
+/// whitespace, a quote, a bracket or punctuation, so the words after it stay.
+fn account_name_end(text: &str, from: usize, after_drive: bool) -> usize {
+    let rest = &text[from..];
+    if after_drive {
+        for (i, c) in rest.char_indices() {
+            match c {
+                '\\' | '/' => return from + i,
+                '"' | '`' | '<' | '>' | '|' | '*' | '?' | ':' | '\r' | '\n' => break,
+                _ => {}
+            }
+        }
+    }
+    rest.char_indices()
+        .find(|&(_, c)| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\\' | '/'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                )
+        })
+        .map_or(text.len(), |(i, _)| from + i)
+}
+
+/// Replaces the account name of a home directory quoted in a message with
+/// `<user>`. `/Users/Shared` (and Windows' shared profiles) and an already
+/// scrubbed `<user>` stay.
+fn scrub_home_account_in_text(text: &mut String) {
+    if !HOME_IN_TEXT.is_match(text) {
+        return;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for prefix in HOME_IN_TEXT.find_iter(text) {
+        if prefix.start() < copied {
+            continue;
+        }
+        let bytes = text.as_bytes();
+        let after_drive = prefix.start() >= 2
+            && bytes[prefix.start() - 1] == b':'
+            && bytes[prefix.start() - 2].is_ascii_alphabetic();
+        let name_end = account_name_end(text, prefix.end(), after_drive);
+        let name = &text[prefix.end()..name_end];
+        out.push_str(&text[copied..prefix.end()]);
+        if name.is_empty() || name.starts_with('<') || is_shared_profile(name) {
+            out.push_str(name);
+        } else {
+            out.push_str("<user>");
+        }
+        copied = name_end;
+    }
+    out.push_str(&text[copied..]);
+    *text = out;
+}
+
+/// Replaces the account name of a home directory in a path with `<user>`.
+fn scrub_home_account(path: &mut String) {
+    if HOME_ACCOUNT.is_match(path) {
+        *path = HOME_ACCOUNT
+            .replace_all(path, |caps: &regex::Captures| {
+                if &caps[2] == "<user>" || is_shared_profile(&caps[2]) {
+                    caps[0].to_string()
+                } else {
+                    format!("{}<user>{}", &caps[1], &caps[3])
+                }
+            })
+            .into_owned();
+    }
+}
+
+/// Whether the event carries a stack trace anywhere: the only events the
+/// loaded-image list helps symbolicate.
+fn sentry_event_has_stacktrace(event: &sentry::protocol::Event<'_>) -> bool {
+    event.stacktrace.is_some()
+        || event
+            .exception
+            .values
+            .iter()
+            .any(|e| e.stacktrace.is_some() || e.raw_stacktrace.is_some())
+        || event
+            .threads
+            .values
+            .iter()
+            .any(|t| t.stacktrace.is_some() || t.raw_stacktrace.is_some())
 }
 
 fn init_sentry(url: &str, release: &str) {
@@ -878,6 +1064,21 @@ fn init_sentry(url: &str, release: &str) {
             // reporting is off.
             traces_sampler: Some(Arc::new(|_| sentry_traces_sample_rate())),
             before_send: Some(Arc::new(sentry_event_to_send)),
+            // The default integrations of the enabled features, but the list
+            // of loaded images only on an event that carries a stack trace
+            // (a panic): an error! event has none, the list is most of its
+            // size, and it names every module of the process (on mobile, the
+            // installation's container path).
+            default_integrations: false,
+            integrations: vec![
+                Arc::new(sentry::integrations::backtrace::AttachStacktraceIntegration),
+                Arc::new(
+                    sentry::integrations::debug_images::DebugImagesIntegration::new()
+                        .filter(sentry_event_has_stacktrace),
+                ),
+                Arc::new(sentry::integrations::panic::PanicIntegration::new()),
+                Arc::new(sentry::integrations::backtrace::ProcessStacktraceIntegration),
+            ],
             ..Default::default()
         },
     ));
@@ -1069,6 +1270,7 @@ fn init_logger_once(
             use tracing::error;
             let _ = std::panic::catch_unwind(|| {
                 error!(
+                    target: PANIC_LOG_TARGET,
                     "panic occurred: {} at {}\nBacktrace:\n{}",
                     msg, location, backtrace
                 );
@@ -1178,7 +1380,10 @@ fn init_logger_once(
         let filter_strings: Vec<String> =
             sentry_error_filter.iter().map(|&s| s.to_string()).collect();
         let sentry_layer = sentry_tracing::layer().event_filter(move |md| {
-            if let &Level::ERROR = md.level() {
+            if md.target() == PANIC_LOG_TARGET {
+                // Reported by Sentry's panic integration (init_sentry).
+                EventFilter::Ignore
+            } else if let &Level::ERROR = md.level() {
                 if filter_strings
                     .iter()
                     .any(|s| md.target().contains(s) || md.name().contains(s))
@@ -2018,6 +2223,268 @@ mod tests {
             );
         }
         assert!(serialized.contains("LLM error: 401"), "{serialized}");
+    }
+
+    #[test]
+    fn sentry_frames_and_images_keep_no_account_name() {
+        use sentry::protocol::{
+            DebugImage, Event, Exception, Frame, Stacktrace, SymbolicDebugImage,
+        };
+        let frame = |path: &str| Frame {
+            function: Some("edamame_core::f".into()),
+            filename: Some(path.into()),
+            abs_path: Some(path.into()),
+            ..Default::default()
+        };
+        let mut event = Event::default();
+        event.exception.values.push(Exception {
+            ty: "panic".into(),
+            value: Some("boom".into()),
+            stacktrace: Some(Stacktrace {
+                frames: vec![
+                    frame("/Users/alice/Programming/edamame_core/src/lib.rs"),
+                    frame("/home/bob/.cargo/registry/src/x.rs"),
+                    frame("C:\\Users\\Carol\\work\\src\\main.rs"),
+                    frame("/opt/homebrew/lib/libz.dylib"),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let image = |name: &str| {
+            DebugImage::Symbolic(SymbolicDebugImage {
+                name: name.into(),
+                arch: None,
+                image_addr: 0.into(),
+                image_size: 0,
+                image_vmaddr: 0.into(),
+                id: Default::default(),
+                code_id: None,
+                debug_file: Some(name.into()),
+            })
+        };
+        event.debug_meta.to_mut().images = vec![
+            image("C:\\Users\\dave\\Downloads\\edamame_posture.exe"),
+            image("/Users/Shared/EDAMAME/lib.dylib"),
+            image("/usr/lib/libc.so.6"),
+        ];
+
+        let scrubbed = scrub_sentry_event(event);
+        let serialized =
+            serde_json::to_string(&(&scrubbed.exception, &scrubbed.debug_meta)).unwrap();
+        for name in ["alice", "bob", "Carol", "dave"] {
+            assert!(!serialized.contains(name), "{name} leaked: {serialized}");
+        }
+        for kept in [
+            "/Users/<user>/Programming/edamame_core/src/lib.rs",
+            "/home/<user>/.cargo",
+            "Users\\\\<user>\\\\work",
+            "/opt/homebrew/lib/libz.dylib",
+            "/Users/Shared/EDAMAME",
+            "/usr/lib/libc.so.6",
+            "edamame_core::f",
+        ] {
+            assert!(serialized.contains(kept), "{kept} missing: {serialized}");
+        }
+    }
+
+    /// The text fields that quote a path: each keeps the path and loses the
+    /// account name of a home directory.
+    fn scrubbed_text(field: &str, text: &str) -> String {
+        use sentry::protocol::{Event, Exception, LogEntry};
+        let mut event = Event::default();
+        match field {
+            "message" => event.message = Some(text.into()),
+            "logentry" => {
+                event.logentry = Some(LogEntry {
+                    message: text.into(),
+                    params: vec![],
+                })
+            }
+            "culprit" => event.culprit = Some(text.into()),
+            "exception" => event.exception.values.push(Exception {
+                ty: "Error".into(),
+                value: Some(text.into()),
+                ..Default::default()
+            }),
+            _ => unreachable!(),
+        }
+        let event = scrub_sentry_event(event);
+        match field {
+            "message" => event.message.unwrap(),
+            "logentry" => event.logentry.unwrap().message,
+            "culprit" => event.culprit.unwrap(),
+            _ => event.exception.values[0].value.clone().unwrap(),
+        }
+    }
+
+    #[test]
+    fn sentry_message_keeps_no_account_name() {
+        assert_eq!(
+            scrubbed_text(
+                "message",
+                "Error in capture command result for screen lock: sh: /Users/alice/bin/check: not found"
+            ),
+            "Error in capture command result for screen lock: sh: /Users/<user>/bin/check: not found"
+        );
+        assert_eq!(
+            scrubbed_text("logentry", "copy to /home/bob failed"),
+            "copy to /home/<user> failed"
+        );
+    }
+
+    #[test]
+    fn sentry_culprit_keeps_no_account_name() {
+        assert_eq!(
+            scrubbed_text(
+                "culprit",
+                "/Users/carol/.cargo/git/checkouts/edamame_foundation-3/src/helper_rx.rs"
+            ),
+            "/Users/<user>/.cargo/git/checkouts/edamame_foundation-3/src/helper_rx.rs"
+        );
+    }
+
+    #[test]
+    fn sentry_exception_value_keeps_no_account_name() {
+        assert_eq!(
+            scrubbed_text(
+                "exception",
+                "Failed to write C:\\Users\\Dave\\AppData\\Roaming\\x.json: denied"
+            ),
+            "Failed to write C:\\Users\\<user>\\AppData\\Roaming\\x.json: denied"
+        );
+        // Shared and already scrubbed homes, and paths outside a home, stay.
+        assert_eq!(
+            scrubbed_text(
+                "exception",
+                "'/Users/Shared/x' and /Users/<user>/y, /opt/homebrew/bin"
+            ),
+            "'/Users/Shared/x' and /Users/<user>/y, /opt/homebrew/bin"
+        );
+    }
+
+    #[test]
+    fn sentry_contexts_tags_extra_breadcrumbs_params_keep_no_account_name() {
+        use sentry::protocol::{Breadcrumb, Context, Event, LogEntry, Map};
+        let mut event = Event::default();
+        let mut location = Map::new();
+        location.insert(
+            "file".to_string(),
+            serde_json::json!("/Users/runner/.cargo/git/checkouts/flodbadd-1/src/arp.rs"),
+        );
+        event
+            .contexts
+            .insert("Rust Tracing Location".into(), Context::Other(location));
+        let mut fields = Map::new();
+        fields.insert(
+            "cause".to_string(),
+            serde_json::json!("No such file: /home/erin/.config/x.json"),
+        );
+        event
+            .contexts
+            .insert("Rust Tracing Fields".into(), Context::Other(fields));
+        event
+            .tags
+            .insert("path".into(), "/Users/frank/Library/x".into());
+        event
+            .extra
+            .insert("dir".into(), serde_json::json!(["C:\\Users\\gina\\x"]));
+        event.breadcrumbs.values.push(Breadcrumb {
+            message: Some("opened /Users/hank/y".into()),
+            ..Default::default()
+        });
+        event.logentry = Some(LogEntry {
+            message: "read {}".into(),
+            params: vec![serde_json::json!("/home/ivan/z")],
+        });
+
+        let scrubbed = scrub_sentry_event(event);
+        let serialized = serde_json::to_string(&(
+            &scrubbed.contexts,
+            &scrubbed.tags,
+            &scrubbed.extra,
+            &scrubbed.breadcrumbs,
+            &scrubbed.logentry,
+        ))
+        .unwrap();
+        for name in ["runner", "erin", "frank", "gina", "hank", "ivan"] {
+            assert!(!serialized.contains(name), "{name} leaked: {serialized}");
+        }
+        for kept in [
+            "/Users/<user>/.cargo/git/checkouts/flodbadd-1/src/arp.rs",
+            "/home/<user>/.config/x.json",
+            "/Users/<user>/Library/x",
+            "/Users/<user>/y",
+            "/home/<user>/z",
+        ] {
+            assert!(serialized.contains(kept), "{kept} missing: {serialized}");
+        }
+    }
+
+    #[test]
+    fn a_windows_profile_name_with_spaces_goes_whole() {
+        assert_eq!(
+            scrubbed_text(
+                "message",
+                "Failed to write C:\\Users\\John Smith\\AppData\\Roaming\\x.json: denied"
+            ),
+            "Failed to write C:\\Users\\<user>\\AppData\\Roaming\\x.json: denied"
+        );
+        assert_eq!(
+            scrubbed_text("exception", "read d:/users/Ann Lee O'Neil/x"),
+            "read d:/users/<user>/x"
+        );
+        // Without a separator after the name, it ends at whitespace.
+        assert_eq!(
+            scrubbed_text("message", "copy to C:\\Users\\john failed"),
+            "copy to C:\\Users\\<user> failed"
+        );
+        // Windows' shared profiles name no one.
+        assert_eq!(
+            scrubbed_text(
+                "message",
+                "C:\\Users\\Public\\Desktop and C:\\Users\\All Users\\x"
+            ),
+            "C:\\Users\\Public\\Desktop and C:\\Users\\All Users\\x"
+        );
+    }
+
+    #[test]
+    fn loaded_images_only_for_events_with_a_stack_trace() {
+        use sentry::protocol::{Event, Exception, Stacktrace};
+        let plain = Event::default();
+        assert!(!sentry_event_has_stacktrace(&plain));
+        let mut no_frames = Event::default();
+        no_frames.exception.values.push(Exception {
+            ty: "Error".into(),
+            ..Default::default()
+        });
+        assert!(!sentry_event_has_stacktrace(&no_frames));
+        let mut panic = Event::default();
+        panic.exception.values.push(Exception {
+            ty: "panic".into(),
+            stacktrace: Some(Stacktrace::default()),
+            ..Default::default()
+        });
+        assert!(sentry_event_has_stacktrace(&panic));
+    }
+
+    /// E-mail addresses keep the redaction they had (redact_log_line); the
+    /// home-path pass does not change it.
+    #[test]
+    fn sentry_text_email_redaction_is_unchanged() {
+        let text = "account alice@example.com for /Users/alice/x";
+        let expected =
+            crate::redaction::redact_log_line("account alice@example.com for ") + "/Users/<user>/x";
+        assert_eq!(scrubbed_text("message", text), expected);
+    }
+
+    /// The panic hook logs under its own target, which the Sentry layer
+    /// ignores: the panic integration sends the panic, once.
+    #[test]
+    fn panic_log_line_has_its_own_target() {
+        assert_eq!(PANIC_LOG_TARGET, "edamame_panic");
+        assert!(!PANIC_LOG_TARGET.contains("::"));
     }
 
     /// Nothing reaches Sentry until the process is told the user allows it

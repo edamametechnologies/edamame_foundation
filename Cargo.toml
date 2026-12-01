@@ -64,7 +64,10 @@ threatmodels_rs = { git = "https://github.com/edamametechnologies/threatmodels-r
 # Sentry
 # Beware it will use reqwest with native-tls by default, not rustls
 # Use rustls for sentry (reqwest 0.12 uses ring)
-sentry = { version = "0.46.0", default-features = false, features = ["reqwest", "rustls"] }
+# backtrace, panic, debug-images: a panic reaches Sentry as one event with its
+# stack trace and the list of loaded images, which the uploaded debug files
+# symbolicate (logger.rs keeps the panic hook's own log line out of Sentry).
+sentry = { version = "0.46.0", default-features = false, features = ["reqwest", "rustls", "backtrace", "panic", "debug-images"] }
 sentry-tracing = "0.46.0"
 
 # Real OS hostname (agent observer instance ids). Env vars alone are not a

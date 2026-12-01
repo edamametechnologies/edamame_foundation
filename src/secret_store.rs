@@ -11,12 +11,40 @@
 //! | macOS app | Data-protection Keychain ([`KeychainStore`]), item accessible after first unlock, this device only | The app is sandboxed; the data-protection keychain needs no ACL prompt and is scoped by the app's `application-identifier` / `keychain-access-groups` entitlement |
 //! | macOS without the entitlement (posture as root, `edamame_cli`, unsigned dev builds) | [`OwnerOnlyFileStore`] | The data-protection keychain answers `errSecMissingEntitlement` deterministically for such a binary; the legacy file keychain would prompt or has no login keychain for root |
 //! | iOS | Data-protection Keychain | Always entitled (default access group) |
-//! | Windows (app as the user, posture as SYSTEM) | [`DpapiFileStore`]: `CryptProtectData`, user scope | The blob decrypts only for the account that wrote it (SYSTEM's own master key for posture). Machine scope would let any local account decrypt it |
+//! | Windows (app as the user, posture as SYSTEM or as the caller) | [`DpapiFileStore`]: `CryptProtectData`, user scope; machine scope where the session cannot use the user scope (below) | The blob decrypts only for the account that wrote it (SYSTEM's own master key for posture as a service) |
 //! | Linux (posture as root, app as the user) | [`OwnerOnlyFileStore`] `0600` in a `0700` dir | The Secret Service needs a D-Bus user session: absent for a root daemon, a headless host or a CI runner |
 //! | Android | [`OwnerOnlyFileStore`] in the app's private files dir | Per-app UID sandbox; Keystore-backed encryption is not wired (no JNI path in the storage layer yet) |
 //!
 //! File-backed stores of a root process live in root's own home from the user
 //! database, never under an inherited `$HOME` ([`secrets_location`]).
+//!
+//! **Windows machine scope.** [`DpapiFileStore`] seals with the user scope.
+//! It uses the machine scope (`CRYPTPROTECT_LOCAL_MACHINE`) only when the
+//! user scope answers `E_ACCESSDENIED`: the logon session has no credentials
+//! for the account (a WinRM network logon, an SSH key logon, a scheduled task
+//! that does not store the password) and the account has had no logon with
+//! credentials since boot, so LSA cannot open its master key. A CI job that
+//! WinRM starts on a fresh Windows VM is that case. Without the fallback the
+//! credentials stayed in plain text in the persisted record.
+//! - What the machine-scope blob protects against: reading the credential
+//!   from the file anywhere but on this machine (a copied file, a backup, a
+//!   synced profile, a log or support bundle), and from another DPAPI blob
+//!   (the fixed entropy binds it to this store). On the machine the file's
+//!   ACL is the only barrier, and the store sets none on Windows: the file
+//!   inherits the ACL of the folder it is in, for the app and posture
+//!   `%APPDATA%` (the account's profile: the account, Administrators and
+//!   SYSTEM, like the persisted record). A caller that points `APPDATA`
+//!   elsewhere gets that folder's ACL.
+//! - What it does not: a process on this machine that can read the file can
+//!   decrypt it, whichever account it runs as; with the user scope only the
+//!   writing account can. That is why the user scope stays the first choice.
+//! - Reads need no fallback: `CryptUnprotectData` opens either scope. A value
+//!   sealed with the user scope stays unreadable from a session without the
+//!   account's credentials, which the caller sees as a failed read.
+//! - A value stays machine-scope until it is written again (a later write
+//!   tries the user scope first); one that never changes is never resealed.
+//!   Each process logs a warning the first time it seals with the machine
+//!   scope, so the hosts that hold such values can be found.
 //!
 //! Names are storage keys (`[A-Za-z0-9._-]+`); values are UTF-8 strings (the
 //! caller serializes). Every store treats "no such item" as `Ok(None)` and
@@ -340,8 +368,14 @@ impl SecretStore for OwnerOnlyFileStore {
 #[cfg(target_os = "windows")]
 const DPAPI_ENTROPY: &[u8] = b"EDAMAME secret store v1";
 
+/// Whether this process already logged that it sealed with the machine scope.
+#[cfg(target_os = "windows")]
+static MACHINE_SCOPE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// One `<name>.dpapi` file per value holding the `CryptProtectData` blob,
-/// user scope (`CRYPTPROTECT_LOCAL_MACHINE` is deliberately not set), no UI.
+/// user scope, no UI; machine scope only where the logon session cannot use
+/// the user scope (`protect`). `CryptUnprotectData` opens either.
 #[cfg(target_os = "windows")]
 pub struct DpapiFileStore {
     dir: PathBuf,
@@ -379,7 +413,46 @@ impl DpapiFileStore {
         bytes
     }
 
+    /// Seals with the user scope, and with the machine scope where the user
+    /// scope is refused.
+    ///
+    /// The user scope needs the account's master key, which LSA can decrypt
+    /// only with the account's credentials. A logon without them (a network
+    /// logon such as WinRM or an SSH key, a scheduled task that does not
+    /// store the password) of an account that has had no logon with
+    /// credentials since boot gets `E_ACCESSDENIED`: a CI job that WinRM
+    /// starts on a fresh Windows VM is that case, and its credentials stayed
+    /// in plain text in the persisted record. The machine-scope blob still
+    /// needs read access to the file, which lives in the account's profile
+    /// like that record; any process that can read it can decrypt it, so it
+    /// is used only where the user scope cannot be.
     fn protect(plain: &[u8]) -> Result<Vec<u8>> {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        use windows::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE;
+        match Self::protect_scoped(plain, 0) {
+            Ok(sealed) => Ok(sealed),
+            Err(user) if user.code() == E_ACCESSDENIED => {
+                let sealed =
+                    Self::protect_scoped(plain, CRYPTPROTECT_LOCAL_MACHINE).map_err(|machine| {
+                        anyhow!(
+                            "CryptProtectData: {} (user scope); {} (machine scope)",
+                            user,
+                            machine
+                        )
+                    })?;
+                if !MACHINE_SCOPE_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "Secret store: sealed with the DPAPI machine scope, the user scope \
+                         is refused in this logon session (no credentials for the account)"
+                    );
+                }
+                Ok(sealed)
+            }
+            Err(e) => Err(anyhow!("CryptProtectData: {}", e)),
+        }
+    }
+
+    fn protect_scoped(plain: &[u8], scope: u32) -> windows::core::Result<Vec<u8>> {
         use windows::Win32::Security::Cryptography::{
             CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         };
@@ -395,11 +468,10 @@ impl DpapiFileStore {
                 Some(&entropy as *const CRYPT_INTEGER_BLOB),
                 None,
                 None,
-                CRYPTPROTECT_UI_FORBIDDEN,
+                CRYPTPROTECT_UI_FORBIDDEN | scope,
                 &mut out,
             )
-        }
-        .map_err(|e| anyhow!("CryptProtectData: {}", e))?;
+        }?;
         Ok(Self::take_output(out))
     }
 
@@ -1159,6 +1231,24 @@ mod tests {
         assert!(!raw
             .windows(b"plain-secret-value".len())
             .any(|w| w == b"plain-secret-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A value sealed with the machine scope (a session without the
+    /// account's credentials) reads back like a user-scope one.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dpapi_store_reads_a_machine_scope_blob() {
+        use windows::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE;
+        let dir = temp_dir("dpapi-machine");
+        let store = DpapiFileStore::new(&dir);
+        let sealed =
+            DpapiFileStore::protect_scoped(b"machine-sealed", CRYPTPROTECT_LOCAL_MACHINE).unwrap();
+        assert!(!sealed
+            .windows(b"machine-sealed".len())
+            .any(|w| w == b"machine-sealed"));
+        write_file_atomically(&dir, &dir.join("m.dpapi"), &sealed).unwrap();
+        assert_eq!(store.read("m").unwrap().as_deref(), Some("machine-sealed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
