@@ -47,11 +47,86 @@ pub async fn run_cli(
 
     // Remove newlines from stdout
     let stdout = stdout.replace('\n', "").replace('\r', "");
+    // Whether the command failed is decided on its stderr as written; the
+    // error carries it as text.
     if execution_failed(code, &stderr) {
-        Err(anyhow!(stderr.clone()))
+        Err(anyhow!(powershell_stderr_text(&stderr)))
     } else {
         Ok(stdout)
     }
+}
+
+/// The header PowerShell writes before its error stream serialized as
+/// CLIXML.
+const CLIXML_HEADER: &str = "#< CLIXML";
+
+/// A command's stderr as text. PowerShell serializes the error and progress
+/// records of a command passed with `-EncodedCommand` as CLIXML: a
+/// `#< CLIXML` line, then `<Objs>` documents, between the lines the script
+/// wrote to stderr itself. Those lines are kept, each error record becomes
+/// its text and the other records (progress) are dropped. Any other stderr,
+/// and one with nothing readable left, is returned as it is.
+pub(crate) fn powershell_stderr_text(stderr: &str) -> String {
+    let Some(mut rest) = stderr.trim_start().strip_prefix(CLIXML_HEADER) else {
+        return stderr.to_string();
+    };
+    let mut text = String::new();
+    while let Some(start) = rest.find("<Objs") {
+        text.push_str(&rest[..start]);
+        let document = &rest[start..];
+        let end = document
+            .find("</Objs>")
+            .map(|end| end + "</Objs>".len())
+            .unwrap_or(document.len());
+        let mut records = &document[..end];
+        while let Some(open) = records.find("<S S=\"Error\">") {
+            let body = &records[open + "<S S=\"Error\">".len()..];
+            let close = body.find("</S>").unwrap_or(body.len());
+            text.push_str(&clixml_string_text(&body[..close]));
+            records = &body[close..];
+        }
+        rest = &document[end..];
+    }
+    text.push_str(rest);
+    let text = text.trim();
+    if text.is_empty() {
+        stderr.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// A CLIXML string's text: XML entities, then the `_xHHHH_` escapes
+/// PowerShell uses for characters such as CR and LF.
+fn clixml_string_text(value: &str) -> String {
+    let value = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let mut text = String::with_capacity(value.len());
+    let mut rest = value.as_str();
+    while let Some(at) = rest.find("_x") {
+        let escape = rest.get(at + 2..at + 7);
+        let decoded = escape
+            .filter(|e| e.ends_with('_'))
+            .and_then(|e| u32::from_str_radix(&e[..4], 16).ok())
+            .and_then(char::from_u32);
+        match decoded {
+            Some(c) => {
+                text.push_str(&rest[..at]);
+                text.push(c);
+                rest = &rest[at + 7..];
+            }
+            None => {
+                text.push_str(&rest[..at + 2]);
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    text.push_str(rest);
+    text
 }
 
 /// The account a personated Unix command runs for, as the command sees it.
@@ -1788,6 +1863,59 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
         ] {
             assert!(!is_valid_windows_account_name(name), "{name:?} accepted");
         }
+    }
+
+    /// The shape Windows PowerShell 5.1 writes to stderr for a command
+    /// passed with -EncodedCommand (measured on Windows Server 2025): the
+    /// script's own line, a progress record and an error record.
+    #[test]
+    fn powershell_clixml_stderr_reads_as_text() {
+        let stderr = concat!(
+            "#< CLIXML\r\n",
+            "check could not tell: no BitLocker source answered (manage-bde: not present)\r\n",
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">",
+            "<Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T>",
+            "<T>System.Object</T></TN><MS><I64 N=\"SourceId\">1</I64><PR N=\"Record\">",
+            "<AV>Preparing modules for first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC>",
+            "<T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj>",
+            "<S S=\"Error\">Write-Error 'x' : a &lt;failed&gt; step_x000D__x000A_</S></Objs>"
+        );
+        assert_eq!(
+            powershell_stderr_text(stderr),
+            "check could not tell: no BitLocker source answered (manage-bde: not present)\r\n\
+             Write-Error 'x' : a <failed> step"
+        );
+        // Progress only: nothing readable, the stderr stays as written.
+        let progress_only = concat!(
+            "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\">",
+            "<AV>Preparing modules for first use.</AV></Obj></Objs>"
+        );
+        assert_eq!(powershell_stderr_text(progress_only), progress_only);
+        // Other stderr is not touched, nor an escape that is not one.
+        assert_eq!(
+            powershell_stderr_text("plain _x00 error\n"),
+            "plain _x00 error\n"
+        );
+        assert_eq!(clixml_string_text("a_x005F_b_xZZZZ_c"), "a_b_xZZZZ_c");
+    }
+
+    /// run_cli's error carries the text of a CLIXML stderr, whatever shell
+    /// wrote it; a command that fails with that stderr still fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_returns_a_clixml_stderr_as_text() {
+        let script = concat!(
+            "printf '#< CLIXML\\r\\ncheck could not tell: no source answered\\r\\n",
+            "<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"><AV>Preparing modules for first use.</AV></Obj></Objs>' >&2; exit 1"
+        );
+        let err = run_cli(script, "", false, Some(10)).await.unwrap_err();
+        assert_eq!(err.to_string(), "check could not tell: no source answered");
+
+        // Progress records only: still a failure, with the stderr as written.
+        let progress =
+            "printf '#< CLIXML\\r\\n<Objs><Obj S=\"progress\"></Obj></Objs>' >&2; exit 1";
+        let err = run_cli(progress, "", false, Some(10)).await.unwrap_err();
+        assert!(err.to_string().starts_with("#< CLIXML"), "{err}");
     }
 
     /// A PowerShell script file is UTF-8 behind a byte order mark.
