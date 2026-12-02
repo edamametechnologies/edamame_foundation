@@ -694,7 +694,8 @@ mod tests {
     /// holds nothing is `tests/no_hold_without_refresh.rs`.
     #[test]
     fn the_start_arms_the_hold_before_any_model_is_read() {
-        let source = include_str!("model_copies.rs");
+        // A Windows checkout can carry CRLF line endings.
+        let source = include_str!("model_copies.rs").replace("\r\n", "\n");
         let start = source.find("pub async fn start_in(").expect("start_in");
         let end = source[start..]
             .find("\n}\n")
@@ -739,7 +740,8 @@ mod tests {
     /// it.
     #[test]
     fn a_kept_copy_is_read_with_the_client_parse() {
-        let source = include_str!("model_copies.rs");
+        // A Windows checkout can carry CRLF line endings.
+        let source = include_str!("model_copies.rs").replace("\r\n", "\n");
         let start = source
             .find("async fn adopt_known_models(")
             .expect("adopt_known_models");

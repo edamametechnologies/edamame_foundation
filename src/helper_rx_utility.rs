@@ -2966,10 +2966,20 @@ mod tests {
             r#"{"prompt": "unused", "home": ""}"#,
         ));
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(
-            out.unwrap_err().to_string(),
-            "No CLI detected for agent type 'no_such_agent'"
-        );
+        // The home is checked first: a temporary directory is an account's
+        // home only for a process that is not root on macOS or Linux. On
+        // Windows (not a user profile) and as root (a home root owns) the
+        // order refuses the home before it looks for the CLI.
+        #[cfg(unix)]
+        let refuses_temp_home = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let refuses_temp_home = true;
+        let out = out.unwrap_err().to_string();
+        if refuses_temp_home {
+            assert!(out.starts_with("Agent CLI not started: "), "{}", out);
+        } else {
+            assert_eq!(out, "No CLI detected for agent type 'no_such_agent'");
+        }
         assert_eq!(entered, 1);
         assert!(gap < Duration::from_millis(300), "{:?}", gap);
         let refused = refused.unwrap_err().to_string();

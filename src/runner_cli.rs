@@ -1981,17 +1981,42 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
         let out = run_cli(cmd, "root", true, Some(20)).await.unwrap();
         let fields: Vec<&str> = out.split('|').collect();
         let own = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_string());
+        // bash sets `SHELL` from the user database when its environment has
+        // none (a container's root): the helper's environment, not the
+        // account's, either way.
+        let shell = match std::env::var("SHELL") {
+            Ok(shell) => shell,
+            Err(_) if fields.get(3) != Some(&"unset") => own_login_shell(),
+            Err(_) => "unset".to_string(),
+        };
         assert_eq!(
             fields,
             vec![
                 own_home.as_str(),
                 own("USER").as_str(),
                 own("LOGNAME").as_str(),
-                own("SHELL").as_str(),
+                shell.as_str(),
                 "root",
                 account_home.as_str(),
             ]
         );
+    }
+
+    /// The login shell the user database records for this process's
+    /// effective user.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn own_login_shell() -> String {
+        // SAFETY: getpwuid returns a pointer into static storage or null;
+        // the shell is copied out before any other call can reuse it.
+        unsafe {
+            let entry = libc::getpwuid(libc::geteuid());
+            if entry.is_null() || (*entry).pw_shell.is_null() {
+                return "unset".to_string();
+            }
+            std::ffi::CStr::from_ptr((*entry).pw_shell)
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     /// The environment changes a Unix command is given, exactly: personated,
