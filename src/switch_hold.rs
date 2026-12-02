@@ -26,8 +26,9 @@
 //! params snapshot every accessor and `vuln_detector_params::params()` serve
 //! presents the three switches off (`vuln_detector_params::serve_params_snapshot`),
 //! so no reader, an accessor or a method of the raw params struct, can read
-//! around it. The re-grade of the stored findings waits for the release
-//! (`edamame_core`'s load).
+//! around it. A re-grade of the stored findings at a start never runs before
+//! the release (`edamame_core`'s load), and waits for the first refresh
+//! attempt of the models it grades with, within a bound.
 //!
 //! The hold is armed only by the runtime owner that refreshes its models
 //! (the app's or the posture daemon's core, the helper). A process that
