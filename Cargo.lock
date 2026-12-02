@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#92ea909c1297160a25ca12330f995020bfc74785"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b3b1f6d5c1b5903fdf7a61f50bd8dbfecc5764b5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4095,7 +4095,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#9d653669979b8cf2b0867020c1d55dc93ea27ef3"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#266ef020d3d4861b5e75b91c0a48fb1f4af34baf"
 dependencies = [
  "anyhow",
  "chrono",
