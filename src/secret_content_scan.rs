@@ -221,12 +221,12 @@ pub fn inspect_secret_like_file_with(
         }
         // An occurrence counts when it passes the same qualification as the
         // transcript scan (a value prefix needs a real token body, an
-        // assignment marker a real value: 2026-11-04, `${{ secrets.X }}`
-        // references in a workflow and the empty values of a `.env.example`
-        // read as AWS credentials, FP-MAC-50 / FP-MAC-54) AND the signature's
-        // value shape follows it, its value is not a placeholder and an
-        // unquoted value's key opens its line (FP-MAC-28: a placeholder, a
-        // minified JavaScript key, a code identifier in a vendor's document).
+        // assignment marker a real value: `${{ secrets.X }}` references in a
+        // workflow and the empty values of a `.env.example` are no AWS
+        // credentials) AND the signature's value shape follows it, its value
+        // is not a placeholder and an unquoted value's key opens its line (a
+        // placeholder, a minified JavaScript key or a code identifier in a
+        // vendor's document is no credential).
         let rule = OccurrenceRule {
             value_shape: signature.value_shape.as_ref(),
             key_shape: signature.key_shape.as_ref(),
@@ -617,7 +617,7 @@ fn marker_is_assignment(marker: &str) -> bool {
 /// store read as credentials on their way out (the operator Mac,
 /// 2026-10-29 and 2026-11-03: FP-MAC-50's workflow files, FP-MAC-54's
 /// example files). What the value is (a real key or `your_key_here`) is the
-/// signature's value shape to decide (`value_shape`, FP-MAC-28).
+/// signature's value shape to decide (`value_shape`).
 fn assigned_value_at(after: &str) -> bool {
     let rest = after.trim_start_matches([' ', '\t']);
     let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
@@ -632,7 +632,7 @@ fn assigned_value_at(after: &str) -> bool {
 /// value as a block on the following lines: nothing after the key on its line, and the next
 /// non-blank line indented or a sequence item (`clusters:` then
 /// `- cluster:` in a kubeconfig). [`assigned_value_at`] reads the key's own
-/// line only, so since assignment markers needed a value (FP-MAC-54) the
+/// line only, so since assignment markers needed a value the
 /// `kube` signature, whose markers are three YAML keys, no longer matched a
 /// kubeconfig in block style, the shape `kubectl config view` writes.
 fn yaml_block_follows(after: &str) -> bool {
@@ -1261,7 +1261,7 @@ mod tests {
 
     /// The other half of FP-CI-21: every assignment shape a credential takes
     /// (INI, shell and dotenv, JSON, YAML) still labels `aws`. The values
-    /// carry the shape of a key id or of a secret access key (FP-MAC-28): a
+    /// carry the shape of a key id or of a secret access key: a
     /// truncated secret is not one.
     #[test]
     fn aws_key_assignments_label_aws_in_every_shape() {
@@ -1338,7 +1338,7 @@ mod tests {
     }
 
     /// The other half: a value assigned, in every quoting, still counts. A
-    /// placeholder word (`your_access_key_here`) counted until FP-MAC-28; the
+    /// placeholder word (`your_access_key_here`) counted before the value shapes; the
     /// `aws` value shape tells it apart now
     /// (`placeholders_and_names_are_not_credentials`).
     #[test]
@@ -1389,8 +1389,7 @@ mod tests {
         format!("github_pat_{}_{}c", "0a".repeat(11), "1b".repeat(29))
     }
 
-    /// FP-MAC-28 reproducer (operator Mac, 2026-11-17, core 2.3.3 from local
-    /// main): Claude Code unpacks its bundled skills into a temp tree, and a
+    /// A reproducer: Claude Code unpacks its bundled skills into a temp tree, and a
     /// vendor document on self-hosted sandboxes names its code identifiers
     /// `auth_token=environment_key` and `work_secret=work.secret`. The `env`
     /// markers `token=` and `secret=` counted them as two credentials, and the
@@ -1423,7 +1422,7 @@ mod tests {
         assert_eq!(scan.map(|s| s.secret_hits), Some(0));
     }
 
-    /// FP-MAC-28, the stored tool result: minified JavaScript listing the
+    /// A stored tool result: minified JavaScript listing the
     /// names of the environment variables a tool reads, as object keys
     /// (`AWS_ACCESS_KEY_ID:()=>...`). `aws_access_key_id:` is a YAML
     /// assignment marker, and `()=>NP` was an assigned value.
@@ -1438,7 +1437,7 @@ mod tests {
         assert!(!labels_of(&scan).iter().any(|l| l == "aws"), "{scan:?}");
     }
 
-    /// FP-MAC-28, the first sighting (2.0.6): a bundled document holding the
+    /// A bundled document holding the
     /// placeholder `ghp_...`. A GitHub token is `ghp_` and 36 alphanumerics,
     /// or `github_pat_` and 82 word characters; a placeholder, a mask or a
     /// short example is not one.
@@ -1472,7 +1471,7 @@ mod tests {
         }
     }
 
-    /// FP-MAC-28: the `aws` value shape. An access key id is `AKIA` / `ASIA`
+    /// The `aws` value shape. An access key id is `AKIA` / `ASIA`
     /// and 16 alphanumerics, a secret access key 40 characters of base64;
     /// a placeholder word, a short example or a mask is neither.
     #[test]
@@ -1504,7 +1503,7 @@ mod tests {
         }
     }
 
-    /// FP-MAC-28: the `env` rule (the owner's choice, 2026-11-22). An
+    /// The `env` rule. An
     /// unquoted value counts only when its key opens the line, after blanks
     /// and a line opener (`export`, `set`, `setx`, `env`, `local`,
     /// `readonly`, `declare`, `typeset`, `arg`, `run`, a list dash, systemd's
@@ -1605,7 +1604,7 @@ mod tests {
         }
     }
 
-    /// Secrets written as indented configuration still count (the owner's rule
+    /// Secrets written as indented configuration still count (the `env` rule
     /// allows blanks before a key); keyword arguments and variables do not.
     #[test]
     fn indented_configuration_assignments_label_env() {
@@ -1678,9 +1677,9 @@ mod tests {
     }
 
     /// The secrets the first `env` value shape (a digit required) lost label
-    /// again (S-review-1 Q2): letters only, a quoted passphrase, a blank after
-    /// `=`, base64 without a digit, a value holding `&`, CRLF. FP-DEV-2's
-    /// guard: a tracked `.env` holding `DB_PASSWORD=supersecretpassword` has
+    /// again: letters only, a quoted passphrase, a blank after
+    /// `=`, base64 without a digit, a value holding `&`, CRLF. And a guard:
+    /// a tracked `.env` holding `DB_PASSWORD=supersecretpassword` has
     /// its hit, so a checkout of it keeps its grade.
     #[test]
     fn env_values_without_a_digit_label() {
@@ -1714,8 +1713,8 @@ mod tests {
         }
     }
 
-    /// The other half: code, URLs and documentation stay clean (S-review-1
-    /// F3), whatever their values hold.
+    /// The other half: code, URLs and documentation stay clean, whatever
+    /// their values hold.
     #[test]
     fn env_in_code_urls_and_documents_does_not_label() {
         for (name, body) in [
@@ -1751,7 +1750,7 @@ mod tests {
         }
     }
 
-    /// The symmetric guard of FP-MAC-28: credentials with real shapes still
+    /// The symmetric guard of the value shapes: credentials with real shapes still
     /// label in every file shape they are kept in.
     #[test]
     fn real_shaped_credentials_label_in_every_file_shape() {
@@ -1885,7 +1884,7 @@ mod tests {
     /// A kubeconfig that carries a credential labels `kube`, in block style
     /// (`kubectl config view`), with an indented list, in flow style and with
     /// CRLF line ends. In block style `clusters:` holds its value as a list on
-    /// the next lines; since assignment markers needed a value (FP-MAC-54) the
+    /// the next lines; since assignment markers needed a value the
     /// key's empty line read as "nothing assigned", and the signature, which
     /// needs all its keys, matched no kubeconfig.
     #[test]
@@ -1927,7 +1926,7 @@ mod tests {
         }
     }
 
-    /// FP-MAC-28's class with another document: a kubeconfig sample in a
+    /// The same class with another document: a kubeconfig sample in a
     /// Markdown page (with no user, or with an exec plugin user, the EKS and
     /// GKE documentation pattern) and an Argo CD ApplicationSet carry the
     /// kubeconfig's keys and no credential. `kube` requires a `users:` entry
@@ -2008,7 +2007,7 @@ mod tests {
     /// Two AWS credential shapes the first value shape lost: a Kubernetes
     /// Secret holds the key id and the secret in base64 (`QUtJQ` is how
     /// `AKIA` opens in base64), and a URL carries the secret URL-encoded
-    /// (`%2F`, `%2B`). The placeholders of FP-MAC-28 stay clean
+    /// (`%2F`, `%2B`). The AWS placeholders stay clean
     /// (`aws_placeholders_are_not_aws_credentials`).
     #[test]
     fn aws_credentials_in_base64_and_url_encoded_label_aws() {

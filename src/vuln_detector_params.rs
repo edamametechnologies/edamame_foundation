@@ -7966,7 +7966,7 @@ mod tests {
         );
     }
 
-    /// FP-MAC-28: every secret-content signature is published with its
+    /// Every secret-content signature is published with its
     /// value shape and its `requires_any_of`, the params with the read window
     /// (born complete), and every non-empty shape compiles into
     /// the snapshot the scanner reads: a shape dropped at compile time would
@@ -9820,7 +9820,7 @@ mod tests {
 
     #[test]
     fn test_managed_temp_staging_path_lookup() {
-        // FP-CI-9: tonic/prost descriptor temp trees during Cargo
+        // Tonic/prost descriptor temp trees during Cargo
         // build-script execution.
         assert!(is_managed_temp_staging_suppressed_path(
             "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\prost-buildSHbPlE\\prost-descriptor-set"
@@ -11043,7 +11043,7 @@ mod tests {
         assert!(!shipped.delete_on_reboot_suffix.is_empty());
     }
 
-    /// FP-WIN-53: the layout folder's name wrapping, the engine directories
+    /// The layout folder's name wrapping, the engine directories
     /// and the executable extensions load trimmed and lowercased, with empty
     /// entries and multi-segment directories dropped. The shipped snapshot
     /// wraps the GUID in braces, keeps the engine copies in `.be` and `.cr`
@@ -11107,7 +11107,7 @@ mod tests {
         );
     }
 
-    /// FP-WIN-53: the OS's program directories load lowercased with `/`
+    /// The OS's program directories load lowercased with `/`
     /// separators; an entry that is not a directory below a drive's root, or
     /// is that root itself, is dropped. The shipped snapshot names the
     /// Windows directory as a whole, not only System32 and SysWOW64.

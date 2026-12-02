@@ -31,7 +31,7 @@ pub fn current_fim_config() -> FimConfig {
 /// markers), each read bounded by `executable_hash_max_bytes`, measured over
 /// `executable_hash_looks` looks `executable_hash_look_interval_ms` apart.
 /// The attack-pattern detector reads an executable whose content equals its
-/// writer's image as the bundle copying itself (FP-WIN-53). Both startup
+/// writer's image as the bundle copying itself. Both startup
 /// paths (standalone core, helper daemon) take it through
 /// [`current_fim_config`]; like the hash threshold, a published change
 /// applies at the next watcher start. The monitor uses it on Windows only.
@@ -1616,7 +1616,7 @@ mod tests {
             crate::vuln_detector_params::own_check_file_prefixes()
         );
         assert!(cfg.recursive, "default FIM config is recursive");
-        // FP-WIN-53: the Burn layout's engine copies are hashed, scoped by
+        // The Burn layout's engine copies are hashed, scoped by
         // the params.
         let scope = cfg.layout_hash_scope.expect("the Burn layout hash scope");
         assert_eq!(scope, burn_layout_hash_scope());
