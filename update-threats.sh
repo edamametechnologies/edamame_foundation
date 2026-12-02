@@ -48,8 +48,13 @@ fetch_source_json() {
         echo "  Using local ../threatmodels/${source_filename}"
         cp "../threatmodels/${source_filename}" "$out"
     else
+        # THREATMODELS_BRANCH names the threatmodels branch the snapshots are
+        # fetched from when it is not this branch's own (main or dev): a
+        # release cascade embeds models that reach threatmodels main only on
+        # release day, e.g. THREATMODELS_BRANCH=models-2.3.4
+        # ../edamame_app/commit_all.sh. --local ignores it.
         local branch
-        branch=$(current_branch)
+        branch=${THREATMODELS_BRANCH:-$(current_branch)}
         echo "  Fetching ${source_filename} from threatmodels@${branch}"
         wget --no-cache -qO "$out" "https://raw.githubusercontent.com/edamametechnologies/threatmodels/${branch}/${source_filename}"
     fi
