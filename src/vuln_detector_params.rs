@@ -260,6 +260,13 @@ pub struct CloudProviderSdkDestinationsJSON {
 ///   native too (empty for none).
 /// - `agent_type`: an `agent_llm_traffic` key (agent-visibility params)
 ///   whose model-provider endpoints are native too (empty for none).
+/// - `client_images`: the class's own protocol clients, by image path
+///   (lowercase, `/`-separated, absolute): the program that uses the
+///   credential itself, as the platform's OpenSSH client uses an identity
+///   key by signing with it. A relief reads it only beside the platform's
+///   signature verdict on the image, never from the path alone.
+/// - `client_argv`: how those clients take their command line
+///   ([`CredentialClientArgvJSON`]).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CredentialNativeServiceJSON {
     pub included_path_suffixes: Vec<String>,
@@ -269,6 +276,91 @@ pub struct CredentialNativeServiceJSON {
     pub asn_owners: Vec<String>,
     pub cloud_provider: String,
     pub agent_type: String,
+    pub client_images: Vec<String>,
+    pub client_argv: CredentialClientArgvJSON,
+}
+
+/// The command line of a credential class's own client
+/// (`credential_native_services.<label>.client_argv`), read the way the
+/// client's option parser reads it:
+///
+/// - `flag_options`, `value_options`: its short options (single
+///   characters, case-sensitive) without and with a value; an option the
+///   grammar does not know makes the command line unread.
+/// - `refused_options`: the options under which the client lends the
+///   credential's use beyond its own connection (ssh's agent forwarding
+///   `-A`, a remote forward `-R`) or takes another configuration file
+///   (`-F`).
+/// - `config_option`: the option whose value is a configuration line
+///   (ssh's `-o Key=Value`), `""` for none; `refused_config_keys` (lowercase)
+///   refuse unless their value is one of `config_off_values`.
+/// - `band_flow_parents`: the parents (lowercase file names, without a path
+///   or `.exe`) under which the client still counts as the credential's own
+///   use on a flow the anomaly band flagged: the file-copy clients that run
+///   it for their transfer.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialClientArgvJSON {
+    pub flag_options: Vec<String>,
+    pub value_options: Vec<String>,
+    pub refused_options: Vec<String>,
+    pub config_option: String,
+    pub refused_config_keys: Vec<String>,
+    pub config_off_values: Vec<String>,
+    pub band_flow_parents: Vec<String>,
+}
+
+/// The shells whose command-string option makes the local shell run a
+/// command line, by quoting dialect: `posix` (`sh -c '...'`, single and
+/// double quotes), `cmd` (`cmd /c ...`, double quotes) and `powershell`
+/// (`powershell -Command ...`, single and double quotes). Lowercase program
+/// names without a path or an extension. The lineage reader reads the
+/// command string of these programs, and `eval`'s arguments, as command
+/// lines of the local shell.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineCommandShellsJSON {
+    pub posix: Vec<String>,
+    pub cmd: Vec<String>,
+    pub powershell: Vec<String>,
+}
+
+/// The quoting dialect of a shell in `inline_command_shells`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineShellDialect {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+/// A program that runs another program given on its command line
+/// (`timeout 60 cmd`, `env A=b cmd`, `sudo -u root cmd`): the lineage
+/// reader reads the program it runs. `names`: lowercase program names
+/// without a path or an extension. `value_options`: the options that take a
+/// value (`-u`, `--user`, single-dash long ones such as `-arch`), written
+/// as a separate word or attached (`-n5`, `--adjustment=5`).
+/// `leading_operands`: the operands before the program (`timeout`'s
+/// duration, `chroot`'s root). `command_string_options`: the options whose
+/// value is a command line (`su -c`, `flock -c`, `env -S`). `operands`: what
+/// the remaining operands are ([`WrapperOperands`]).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrecommandWrapperJSON {
+    pub names: Vec<String>,
+    pub value_options: Vec<String>,
+    pub leading_operands: u8,
+    pub command_string_options: Vec<String>,
+    pub operands: WrapperOperands,
+}
+
+/// What a precommand wrapper's operands after its leading ones are.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapperOperands {
+    /// A program and its arguments (`timeout 60 cmd args`).
+    #[default]
+    Command,
+    /// One command line, its words joined (`watch 'a; b'`).
+    CommandLine,
+    /// Not a program (`su`'s user): only a command-string option runs one.
+    None,
 }
 
 /// A data root an installed application claims (2.2 relations): the
@@ -1956,6 +2048,11 @@ pub struct CveDetectionParamsJSON {
     /// upload is the flow an anomaly must keep corroborating.
     #[serde(deserialize_with = "tolerant::relief")]
     pub package_index_hosts: Vec<String>,
+    /// How many times its outbound bytes a flow to one of the
+    /// `package_index_hosts` must receive to read as the package manager's
+    /// download from the index: an upload to the same host (a publish) does
+    /// not.
+    pub package_index_download_inbound_ratio: u64,
     /// The registrable domains one service operates under (lowercase host
     /// names, two or more per family): PyPI's index `pypi.org` and its file
     /// host `pythonhosted.org` (FP-DIV-24, 2.3.2). The divergence policy reads
@@ -2310,6 +2407,19 @@ pub struct CveDetectionParamsJSON {
     /// The product images that may launch the checks the helper takes over
     /// (see [`OwnCheckCreatorImagesJSON`]).
     pub own_check_creator_images: OwnCheckCreatorImagesJSON,
+    /// How far from a packaged application's write of its own platform
+    /// credential store, in seconds, a flow of the writer the anomaly band
+    /// labelled still corroborates the write. The anomalous list keeps a flow
+    /// for about a day, and a packaged app's keychain write was graded on a
+    /// band flow of the app eighteen hours earlier.
+    pub fim_writer_band_window_secs: i64,
+    /// The shells whose command string runs in the local shell (see
+    /// [`InlineCommandShellsJSON`]).
+    pub inline_command_shells: InlineCommandShellsJSON,
+    /// The programs that run another program given on their command line
+    /// (see [`PrecommandWrapperJSON`]).
+    #[serde(deserialize_with = "tolerant::detection")]
+    pub precommand_wrappers: Vec<PrecommandWrapperJSON>,
 }
 
 fn normalize_runtime_perfdata_entry(entry: &RuntimePerfdataEntryJSON) -> RuntimePerfdataEntryJSON {
@@ -2347,6 +2457,21 @@ fn lowercase_credential_native_service(
         asn_owners: lower(&entry.asn_owners),
         cloud_provider: entry.cloud_provider.to_ascii_lowercase(),
         agent_type: entry.agent_type.to_ascii_lowercase(),
+        client_images: entry
+            .client_images
+            .iter()
+            .map(|image| normalized_match_path(image))
+            .filter(|image| !image.is_empty())
+            .collect(),
+        client_argv: CredentialClientArgvJSON {
+            flag_options: entry.client_argv.flag_options.clone(),
+            value_options: entry.client_argv.value_options.clone(),
+            refused_options: entry.client_argv.refused_options.clone(),
+            config_option: entry.client_argv.config_option.clone(),
+            refused_config_keys: lowercase_tokens(&entry.client_argv.refused_config_keys),
+            config_off_values: lowercase_tokens(&entry.client_argv.config_off_values),
+            band_flow_parents: lowercase_tokens(&entry.client_argv.band_flow_parents),
+        },
     }
 }
 
@@ -2586,6 +2711,8 @@ pub struct CveDetectionParams {
     pub install_artifact_basenames: HashSet<String>,
     pub package_bare_runtimes: HashSet<String>,
     pub package_index_hosts: HashSet<String>,
+    /// `package_index_download_inbound_ratio`, at least one.
+    pub package_index_download_inbound_ratio: u64,
     /// `service_host_families`, each host lowercased without a trailing dot.
     pub service_host_families: Vec<Vec<String>>,
     /// `global_package_roots` as lowercase `/` fragments.
@@ -2733,6 +2860,12 @@ pub struct CveDetectionParams {
     /// that could name something outside Program Files, or that is not a
     /// file name, is dropped (`normalized_own_check_creator_images`).
     pub own_check_creator_images: OwnCheckCreatorImagesJSON,
+    /// `fim_writer_band_window_secs`, at least one second.
+    pub fim_writer_band_window_secs: i64,
+    /// `inline_command_shells`, names lowercase and trimmed.
+    pub inline_command_shells: InlineCommandShellsJSON,
+    /// `precommand_wrappers`, names lowercase and trimmed.
+    pub precommand_wrappers: Vec<PrecommandWrapperJSON>,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -4124,6 +4257,7 @@ impl CveDetectionParams {
             package_manager_runtimes: lowercase_token_set(&json.package_manager_runtimes),
             package_bare_runtimes: lowercase_token_set(&json.package_bare_runtimes),
             package_index_hosts: lowercase_token_set(&json.package_index_hosts),
+            package_index_download_inbound_ratio: json.package_index_download_inbound_ratio.max(1),
             service_host_families: json
                 .service_host_families
                 .iter()
@@ -4428,6 +4562,20 @@ impl CveDetectionParams {
             own_check_creator_images: normalized_own_check_creator_images(
                 &json.own_check_creator_images,
             ),
+            fim_writer_band_window_secs: json.fim_writer_band_window_secs.max(1),
+            inline_command_shells: InlineCommandShellsJSON {
+                posix: lowercase_tokens(&json.inline_command_shells.posix),
+                cmd: lowercase_tokens(&json.inline_command_shells.cmd),
+                powershell: lowercase_tokens(&json.inline_command_shells.powershell),
+            },
+            precommand_wrappers: json
+                .precommand_wrappers
+                .iter()
+                .map(|wrapper| PrecommandWrapperJSON {
+                    names: lowercase_tokens(&wrapper.names),
+                    ..wrapper.clone()
+                })
+                .collect(),
             skipped_entries: Vec::new(),
             secret_content_signatures_skipped: 0,
         }
@@ -5292,6 +5440,93 @@ pub fn credential_native_service_file_applies(label: &str, path: &str) -> bool {
         return false;
     }
     entry.included_path_suffixes.is_empty() || entry.included_path_suffixes.iter().any(hit)
+}
+
+/// Whether `image_path` is one of `label`'s own protocol clients
+/// (`credential_native_services.<label>.client_images`), compared as whole
+/// paths after separator and case normalization. A path only: the caller
+/// requires the platform's signature verdict on the image beside it. False
+/// for an unbound label or an empty path.
+pub fn credential_native_client_image(label: &str, image_path: &str) -> bool {
+    let Some(entry) = credential_native_service(label) else {
+        return false;
+    };
+    let image = normalized_match_path(image_path);
+    !image.is_empty() && entry.client_images.iter().any(|client| *client == image)
+}
+
+/// How far from a packaged application's write of its own platform
+/// credential store a band flow of the writer still corroborates it, in
+/// milliseconds (`fim_writer_band_window_secs`).
+pub fn fim_writer_band_window_ms() -> i64 {
+    PARAMS_SNAPSHOT
+        .load()
+        .fim_writer_band_window_secs
+        .saturating_mul(1_000)
+}
+
+/// How `label`'s own clients take their command line
+/// (`credential_native_services.<label>.client_argv`). `None` for an unbound
+/// label.
+pub fn credential_native_client_argv(label: &str) -> Option<CredentialClientArgvJSON> {
+    credential_native_service(label).map(|entry| entry.client_argv)
+}
+
+/// How many times its outbound bytes a flow to a package index host must
+/// receive to read as the index download
+/// (`package_index_download_inbound_ratio`).
+pub fn package_index_download_inbound_ratio() -> u64 {
+    PARAMS_SNAPSHOT.load().package_index_download_inbound_ratio
+}
+
+/// A program's file name as the lineage reader compares it: its last path
+/// component, case-folded, without `.exe`.
+fn command_program_name(program: &str) -> String {
+    let name = program
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// The `precommand_wrappers` entry of `program` (its file name, case-folded,
+/// without `.exe`); `None` for any other program.
+pub fn precommand_wrapper(program: &str) -> Option<PrecommandWrapperJSON> {
+    let name = command_program_name(program);
+    if name.is_empty() {
+        return None;
+    }
+    PARAMS_SNAPSHOT
+        .load()
+        .precommand_wrappers
+        .iter()
+        .find(|wrapper| wrapper.names.iter().any(|listed| *listed == name))
+        .cloned()
+}
+
+/// The quoting dialect of `program` when it is one of the
+/// `inline_command_shells` (its file name, case-folded, without `.exe`);
+/// `None` for any other program.
+pub fn inline_command_shell_dialect(program: &str) -> Option<InlineShellDialect> {
+    let name = command_program_name(program);
+    let name = name.as_str();
+    if name.is_empty() {
+        return None;
+    }
+    let snapshot = PARAMS_SNAPSHOT.load();
+    let shells = &snapshot.inline_command_shells;
+    let listed = |list: &Vec<String>| list.iter().any(|shell| shell == name);
+    if listed(&shells.posix) {
+        Some(InlineShellDialect::Posix)
+    } else if listed(&shells.cmd) {
+        Some(InlineShellDialect::Cmd)
+    } else if listed(&shells.powershell) {
+        Some(InlineShellDialect::PowerShell)
+    } else {
+        None
+    }
 }
 
 /// Whether a destination is native to `label`'s credential class: one of
@@ -10367,6 +10602,8 @@ mod tests {
         assert!(is_package_index_host("index.crates.io"));
         assert!(is_package_index_host("static.crates.io"));
         assert!(!is_package_index_host("crates.io.evil.example"));
+        // crates.io itself takes `cargo publish`: an upload host.
+        assert!(!is_package_index_host("crates.io"));
         assert!(!is_package_index_host("upload.pypi.org"));
         assert!(!is_package_index_host("pythonhosted.org"));
         assert!(!is_package_index_host("pypi.org.evil.example"));
@@ -11200,6 +11437,176 @@ mod tests {
             ),
             "unexpected update status: {status:?}"
         );
+    }
+
+    /// The ssh class's own clients, by whole image path on each desktop
+    /// platform's spelling; another class has none, a name alone or another
+    /// path under the same directory is not one.
+    #[test]
+    #[serial]
+    fn credential_native_client_images() {
+        assert!(credential_native_client_image("ssh", "/usr/bin/ssh"));
+        assert!(credential_native_client_image(
+            "ssh",
+            "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+        ));
+        assert!(credential_native_client_image("SSH", "/usr//bin/ssh"));
+        assert!(!credential_native_client_image("ssh", "ssh"));
+        assert!(!credential_native_client_image("ssh", "/usr/bin/scp"));
+        assert!(!credential_native_client_image("ssh", "/tmp/usr/bin/ssh"));
+        assert!(!credential_native_client_image(
+            "ssh",
+            "/usr/bin/ssh-keygen"
+        ));
+        assert!(!credential_native_client_image("aws", "/usr/bin/ssh"));
+        assert!(!credential_native_client_image("kube", "/usr/bin/ssh"));
+        assert!(!credential_native_client_image("ssh", ""));
+    }
+
+    /// The time-bounded writer join, the index download's shape, the inline
+    /// command shells and the precommand wrappers, from the embedded
+    /// snapshot.
+    #[test]
+    #[serial]
+    fn writer_join_window_and_inline_command_shells() {
+        assert_eq!(fim_writer_band_window_ms(), 300_000);
+        assert_eq!(package_index_download_inbound_ratio(), 2);
+        for shell in [
+            "sh",
+            "bash",
+            "zsh",
+            "/bin/zsh",
+            "/usr/bin/BASH",
+            "dash",
+            "yash",
+            "rbash",
+            "oksh",
+            "loksh",
+            "posh",
+            "hush",
+        ] {
+            assert_eq!(
+                inline_command_shell_dialect(shell),
+                Some(InlineShellDialect::Posix),
+                "{shell}"
+            );
+        }
+        assert_eq!(
+            inline_command_shell_dialect("C:\\Windows\\System32\\cmd.exe"),
+            Some(InlineShellDialect::Cmd)
+        );
+        for shell in ["powershell.exe", "pwsh"] {
+            assert_eq!(
+                inline_command_shell_dialect(shell),
+                Some(InlineShellDialect::PowerShell),
+                "{shell}"
+            );
+        }
+        for program in ["python3", "ssh", "node", "", "eval", "timeout"] {
+            assert_eq!(inline_command_shell_dialect(program), None, "{program}");
+        }
+        for (program, operands) in [
+            ("timeout", WrapperOperands::Command),
+            ("/opt/homebrew/bin/gtimeout", WrapperOperands::Command),
+            ("/usr/bin/env", WrapperOperands::Command),
+            ("SUDO", WrapperOperands::Command),
+            ("wsl.exe", WrapperOperands::Command),
+            ("su", WrapperOperands::None),
+            ("watch", WrapperOperands::CommandLine),
+        ] {
+            let wrapper = precommand_wrapper(program).unwrap_or_else(|| panic!("{program}"));
+            assert_eq!(wrapper.operands, operands, "{program}");
+        }
+        let timeout = precommand_wrapper("timeout").expect("timeout");
+        assert_eq!(timeout.leading_operands, 1);
+        assert!(timeout.value_options.iter().any(|option| option == "-s"));
+        let su = precommand_wrapper("su").expect("su");
+        assert!(su
+            .command_string_options
+            .iter()
+            .any(|option| option == "-c"));
+        for program in ["ssh", "bash", "python3", "", "eval", "curl"] {
+            assert_eq!(precommand_wrapper(program), None, "{program}");
+        }
+        // Born complete: a snapshot without one of the keys, or a native
+        // service without its clients, does not parse.
+        for key in [
+            "fim_writer_band_window_secs",
+            "inline_command_shells",
+            "precommand_wrappers",
+            "package_index_download_inbound_ratio",
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+            assert!(
+                value.as_object_mut().unwrap().remove(key).is_some(),
+                "{key}"
+            );
+            assert!(
+                serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
+                "a snapshot without {key} must not parse"
+            );
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        assert!(value["credential_native_services"]["ssh"]
+            .as_object_mut()
+            .unwrap()
+            .remove("client_images")
+            .is_some());
+        assert!(
+            serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
+            "a native service without client_images must not parse"
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&CVE_DETECTION_PARAMS_DB).expect("valid JSON");
+        assert!(value["credential_native_services"]["ssh"]
+            .as_object_mut()
+            .unwrap()
+            .remove("client_argv")
+            .is_some());
+        assert!(
+            serde_json::from_value::<CveDetectionParamsJSON>(value).is_err(),
+            "a native service without client_argv must not parse"
+        );
+    }
+
+    /// The ssh client's command-line grammar: its options with and without a
+    /// value, the refused ones, the configuration option and keys, and the
+    /// file-copy parents; another class reads none.
+    #[test]
+    #[serial]
+    fn credential_native_client_argv_grammar() {
+        let ssh = credential_native_client_argv("SSH").expect("ssh");
+        for option in ["A", "F", "R"] {
+            assert!(ssh.refused_options.iter().any(|o| o == option), "{option}");
+        }
+        for option in ["A", "t", "q", "N"] {
+            assert!(ssh.flag_options.iter().any(|o| o == option), "{option}");
+        }
+        for option in ["o", "p", "i", "l", "L", "R", "F", "J"] {
+            assert!(ssh.value_options.iter().any(|o| o == option), "{option}");
+        }
+        assert_eq!(ssh.config_option, "o");
+        for key in [
+            "forwardagent",
+            "proxycommand",
+            "localcommand",
+            "permitlocalcommand",
+            "remoteforward",
+        ] {
+            assert!(ssh.refused_config_keys.iter().any(|k| k == key), "{key}");
+        }
+        assert!(ssh.config_off_values.iter().any(|v| v == "no"));
+        for parent in ["scp", "sftp", "rsync", "git"] {
+            assert!(
+                ssh.band_flow_parents.iter().any(|p| p == parent),
+                "{parent}"
+            );
+        }
+        let aws = credential_native_client_argv("aws").expect("aws");
+        assert!(aws.flag_options.is_empty() && aws.value_options.is_empty());
+        assert_eq!(credential_native_client_argv("kube"), None);
     }
 
     /// `credential_native_services`: the secret-bearing files of a class and
