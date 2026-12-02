@@ -201,6 +201,25 @@ fn next_generation() -> u32 {
     }
 }
 
+/// One abandoned read fewer still running, never below zero. An explicit
+/// compare-and-swap loop: `fetch_update` is deprecated in newer toolchains,
+/// and this form builds the same on every one.
+fn abandoned_read_ended() {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let mut running = LAUNCH_READS_ABANDONED_RUNNING.load(Acquire);
+    while running > 0 {
+        match LAUNCH_READS_ABANDONED_RUNNING.compare_exchange_weak(
+            running,
+            running - 1,
+            AcqRel,
+            Acquire,
+        ) {
+            Ok(_) => return,
+            Err(seen) => running = seen,
+        }
+    }
+}
+
 /// The slot of one read. Dropping it, where the read ends (on its blocking
 /// thread, or where it never started), lets the next read start, unless the
 /// read was abandoned and a later read holds the slot.
@@ -224,8 +243,7 @@ impl Drop for LaunchReadSlot {
         loop {
             if slot_generation(word) != self.generation {
                 // Abandoned: a later read holds the slot, or held and left it.
-                let _ = LAUNCH_READS_ABANDONED_RUNNING
-                    .fetch_update(AcqRel, Acquire, |running| Some(running.saturating_sub(1)));
+                abandoned_read_ended();
                 return;
             }
             match LAUNCH_READ_SLOT.compare_exchange_weak(word, 0, AcqRel, Acquire) {
@@ -275,10 +293,7 @@ fn take_launch_read_slot_at(now_secs: u64) -> Option<LaunchReadSlot> {
             }
             Err(seen) => {
                 if takeover {
-                    let _ =
-                        LAUNCH_READS_ABANDONED_RUNNING.fetch_update(AcqRel, Acquire, |running| {
-                            Some(running.saturating_sub(1))
-                        });
+                    abandoned_read_ended();
                 }
                 word = seen;
             }
