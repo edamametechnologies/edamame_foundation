@@ -844,14 +844,27 @@ mod tests {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
         use std::process::{Command, Stdio};
+        // A child read right after its spawn may not have run its program
+        // yet (Alpine's busybox `sleep`): its arguments read unmeasured until
+        // it has. Read again for up to two seconds; an answer that stays
+        // unmeasured still fails below.
         let measure = |pid: u32| {
-            let start = flodbadd::process_events::process_start_ms(pid).expect("the child's start");
-            let answers = measure_print_modes(&[PrintModeQuery {
-                pid,
-                start_ms: start,
-                agent_type: "codex".to_string(),
-            }]);
-            (answers[0].print_mode, answers[0].terminal_stdio)
+            let mut answer = (None, None);
+            for _ in 0..40 {
+                let start =
+                    flodbadd::process_events::process_start_ms(pid).expect("the child's start");
+                let answers = measure_print_modes(&[PrintModeQuery {
+                    pid,
+                    start_ms: start,
+                    agent_type: "codex".to_string(),
+                }]);
+                answer = (answers[0].print_mode, answers[0].terminal_stdio);
+                if answer.0.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            answer
         };
         let (mut half, controller) = child_with_terminal_input(Some(Stdio::piped()));
         let answer = measure(half.id());
