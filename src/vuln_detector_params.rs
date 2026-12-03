@@ -1628,6 +1628,9 @@ pub struct CveDetectionParamsJSON {
     pub generic_application_tokens: Vec<String>,
     #[serde(deserialize_with = "tolerant::relief")]
     pub init_process_names: Vec<String>,
+    /// The runner process whose descendants are the job (a guard on the CI
+    /// runner relief: strict, an empty list refuses the relief).
+    pub ci_runner_job_host_name_prefixes: Vec<String>,
     #[serde(deserialize_with = "tolerant::relief")]
     pub ci_runner_process_name_prefixes: Vec<String>,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
@@ -2521,6 +2524,7 @@ pub struct CveDetectionParams {
     pub generic_reuse_tokens: HashSet<String>,
     pub generic_application_tokens: HashSet<String>,
     pub init_process_names: HashSet<String>,
+    pub ci_runner_job_host_name_prefixes: Vec<String>,
     pub ci_runner_process_name_prefixes: Vec<String>,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
     pub ci_workspace_path_patterns: Vec<String>,
@@ -3530,6 +3534,11 @@ impl CveDetectionParams {
             generic_reuse_tokens: json.generic_reuse_tokens.iter().cloned().collect(),
             generic_application_tokens: json.generic_application_tokens.iter().cloned().collect(),
             init_process_names: json.init_process_names.iter().cloned().collect(),
+            ci_runner_job_host_name_prefixes: json
+                .ci_runner_job_host_name_prefixes
+                .iter()
+                .map(|prefix| prefix.to_ascii_lowercase())
+                .collect(),
             ci_runner_process_name_prefixes: json
                 .ci_runner_process_name_prefixes
                 .iter()
@@ -5030,6 +5039,11 @@ pub fn is_os_content_indexer_process(name: &str) -> bool {
 /// `Runner.Listener[.exe]`). The match is a case-insensitive prefix
 /// check because these names carry per-run integer suffixes (e.g.
 /// `provjobd2003115`, `Runner.Worker.exe1134032012`).
+///
+/// A name is necessary, not sufficient, for the CI runner relief: a process
+/// can take any name, so the detector also requires the kernel's record of
+/// the process to place it above the job (its image a runner binary, no
+/// job host among its ancestors: [`is_ci_runner_job_host_process`]).
 pub fn is_ci_runner_internal_process(name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -5047,6 +5061,37 @@ pub fn is_ci_runner_internal_process(name: &str) -> bool {
             // params-backed lookups; the test below pins the invariant.
             !prefix.is_empty() && lower.starts_with(prefix.as_str())
         })
+}
+
+/// Returns true if `name` is the CI runner process whose descendants are
+/// the job (GitHub Actions' `Runner.Worker[.exe]`, which runs every step of
+/// a job as its descendant). A case-insensitive prefix check, like
+/// [`is_ci_runner_internal_process`]. The CI runner relief reads it as a
+/// guard: a runner-named process with such a process among its ancestors is
+/// code the job ran, not the runner. With an empty list no ancestor can be
+/// told apart, so [`ci_runner_job_host_list_is_set`] says whether the relief
+/// may be granted at all.
+pub fn is_ci_runner_job_host_process(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    PARAMS_SNAPSHOT
+        .load()
+        .ci_runner_job_host_name_prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && lower.starts_with(prefix.as_str()))
+}
+
+/// Whether the params name a CI runner job host at all
+/// ([`is_ci_runner_job_host_process`]): without one the CI runner relief
+/// cannot tell the runner from the job, and is refused.
+pub fn ci_runner_job_host_list_is_set() -> bool {
+    PARAMS_SNAPSHOT
+        .load()
+        .ci_runner_job_host_name_prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty())
 }
 
 /// Returns true if `path` lies inside a directory owned by the GitHub
@@ -8940,6 +8985,22 @@ mod tests {
                 !is_secret_content_scan_skipped_extension(keep),
                 "text-bearing path {keep:?} must NOT be skipped by extension"
             );
+        }
+    }
+
+    #[test]
+    fn test_ci_runner_job_host_lookup() {
+        assert!(ci_runner_job_host_list_is_set());
+        assert!(is_ci_runner_job_host_process("Runner.Worker"));
+        assert!(is_ci_runner_job_host_process("Runner.Worker.exe"));
+        assert!(is_ci_runner_job_host_process("RUNNER.WORKER.EXE"));
+        assert!(!is_ci_runner_job_host_process("Runner.Listener"));
+        assert!(!is_ci_runner_job_host_process("Runner.Listener.exe"));
+        assert!(!is_ci_runner_job_host_process("provjobd2003115"));
+        assert!(!is_ci_runner_job_host_process(""));
+        // Every job host is a runner process: the relief's list covers it.
+        for prefix in &PARAMS_SNAPSHOT.load().ci_runner_job_host_name_prefixes {
+            assert!(is_ci_runner_internal_process(prefix), "{prefix}");
         }
     }
 
