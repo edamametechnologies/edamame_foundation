@@ -418,6 +418,8 @@ mod tests {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            image_verified: None,
         };
         // This test's own process runs, with the start the listing reads;
         // the other pids no process holds.
@@ -508,6 +510,8 @@ mod tests {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            image_verified: None,
         };
         let live = LiveProcessEvents {
             events: vec![
