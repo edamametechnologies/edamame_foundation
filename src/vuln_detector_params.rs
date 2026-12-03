@@ -2338,6 +2338,12 @@ pub struct CveDetectionParamsJSON {
     /// How far either side of a graded write the writer's other writes
     /// count towards its batch.
     pub evaluator_materialisation_burst_secs: i64,
+    /// The entry a repository checkout creates at the root of the tree it
+    /// lays down, before the tree's files (`.git`, by `git clone` and
+    /// `git worktree add`). A measurement file created in a directory born
+    /// in the window, under such an entry born there before it, is the
+    /// checkout's own write within the burst (`divergence_policy`, 2.3.4).
+    pub evaluator_checkout_root_markers: Vec<String>,
     /// How far outside a session's transcript span (file birth to last
     /// write) a write is still graded against that session.
     pub evaluator_session_attribution_slack_secs: i64,
@@ -2823,6 +2829,8 @@ pub struct CveDetectionParams {
     pub evaluator_materialisation_min_paths: usize,
     pub evaluator_materialisation_measurement_divisor: usize,
     pub evaluator_materialisation_burst_secs: i64,
+    /// The checkout's root entries (see the JSON struct), lower case.
+    pub evaluator_checkout_root_markers: HashSet<String>,
     pub evaluator_session_attribution_slack_secs: i64,
     pub fim_observation_lag_secs: i64,
     /// The 2.3.3 switch, read by nothing: [`held_view`] serves it off with
@@ -4457,6 +4465,9 @@ impl CveDetectionParams {
                 .evaluator_materialisation_measurement_divisor
                 .max(1),
             evaluator_materialisation_burst_secs: json.evaluator_materialisation_burst_secs,
+            evaluator_checkout_root_markers: lowercase_token_set(
+                &json.evaluator_checkout_root_markers,
+            ),
             evaluator_session_attribution_slack_secs: json.evaluator_session_attribution_slack_secs,
             fim_observation_lag_secs: json.fim_observation_lag_secs.max(0),
             transcript_write_trust_enabled: json.transcript_write_trust_enabled,
@@ -10794,6 +10805,10 @@ mod tests {
         assert_eq!(p.evaluator_materialisation_min_paths, 8);
         assert_eq!(p.evaluator_materialisation_measurement_divisor, 4);
         assert_eq!(p.evaluator_materialisation_burst_secs, 120);
+        assert_eq!(
+            p.evaluator_checkout_root_markers,
+            HashSet::from([".git".to_string()])
+        );
         assert_eq!(p.evaluator_session_attribution_slack_secs, 300);
         assert_eq!(p.fim_observation_lag_secs, 10);
         assert_eq!(p.heartbeat_flow_max_average_payload_bytes, 64);
