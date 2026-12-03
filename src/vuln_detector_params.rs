@@ -1631,6 +1631,10 @@ pub struct CveDetectionParamsJSON {
     /// The runner process whose descendants are the job (a guard on the CI
     /// runner relief: strict, an empty list refuses the relief).
     pub ci_runner_job_host_name_prefixes: Vec<String>,
+    /// The CI runner's own launchers, as fragments of an ancestor's image
+    /// path (an entry only grants the relief: a skipped entry relieves less).
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub ci_runner_launcher_image_patterns: Vec<String>,
     #[serde(deserialize_with = "tolerant::relief")]
     pub ci_runner_process_name_prefixes: Vec<String>,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
@@ -2525,6 +2529,7 @@ pub struct CveDetectionParams {
     pub generic_application_tokens: HashSet<String>,
     pub init_process_names: HashSet<String>,
     pub ci_runner_job_host_name_prefixes: Vec<String>,
+    pub ci_runner_launcher_image_patterns: Vec<String>,
     pub ci_runner_process_name_prefixes: Vec<String>,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
     pub ci_workspace_path_patterns: Vec<String>,
@@ -3538,6 +3543,11 @@ impl CveDetectionParams {
                 .ci_runner_job_host_name_prefixes
                 .iter()
                 .map(|prefix| prefix.to_ascii_lowercase())
+                .collect(),
+            ci_runner_launcher_image_patterns: json
+                .ci_runner_launcher_image_patterns
+                .iter()
+                .map(|pattern| pattern.to_ascii_lowercase().replace('\\', "/"))
                 .collect(),
             ci_runner_process_name_prefixes: json
                 .ci_runner_process_name_prefixes
@@ -5081,6 +5091,25 @@ pub fn is_ci_runner_job_host_process(name: &str) -> bool {
         .ci_runner_job_host_name_prefixes
         .iter()
         .any(|prefix| !prefix.is_empty() && lower.starts_with(prefix.as_str()))
+}
+
+/// Returns true if `image_path` is one of the CI runner's own launchers:
+/// the process that starts the runner's listener (GitHub's hosted compute
+/// agent, the self-hosted runner service and the runtime bundled with the
+/// runner that runs it). The match is a case-insensitive substring of the
+/// image path with `/` separators. The CI runner relief looks for one among
+/// a runner process's ancestors.
+pub fn is_ci_runner_launcher_image(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace('\\', "/");
+    PARAMS_SNAPSHOT
+        .load()
+        .ci_runner_launcher_image_patterns
+        .iter()
+        .any(|pattern| !pattern.is_empty() && normalized.contains(pattern.as_str()))
 }
 
 /// Whether the params name a CI runner job host at all
@@ -8985,6 +9014,26 @@ mod tests {
                 !is_secret_content_scan_skipped_extension(keep),
                 "text-bearing path {keep:?} must NOT be skipped by extension"
             );
+        }
+    }
+
+    #[test]
+    fn test_ci_runner_launcher_lookup() {
+        for image in [
+            "/opt/hca/hosted-compute-agent",
+            r"C:\ProgramData\GitHub\HostedComputeAgent\hosted-compute-agent",
+            r"C:\actions-runner\bin\RunnerService.exe",
+            "/home/runner/actions-runner/externals/node20/bin/node",
+        ] {
+            assert!(is_ci_runner_launcher_image(image), "{image}");
+        }
+        for image in [
+            "",
+            "/usr/bin/node",
+            "/usr/bin/bash",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            assert!(!is_ci_runner_launcher_image(image), "{image}");
         }
     }
 
