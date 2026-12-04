@@ -448,6 +448,24 @@ pub struct CiRunnerWorkspacePathPatternsJSON {
     pub suppressible_basenames: Vec<String>,
 }
 
+/// The CI provisioning daemon's session when its kernel lineage is missing
+/// (`ci_runner_provisioning_daemon`): the daemon's name, its parent's image
+/// name and the hosts of the hosted compute orchestrator it talks to. Strict:
+/// an unreadable entry refuses the file.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CiRunnerProvisioningDaemonJSON {
+    pub process_name_prefixes: Vec<String>,
+    pub parent_image_names: Vec<String>,
+    pub destination_host_patterns: Vec<HostPrefixSuffixJSON>,
+}
+
+/// A host name read as `prefix` + one DNS label + `suffix`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostPrefixSuffixJSON {
+    pub prefix: String,
+    pub suffix: String,
+}
+
 /// Per-platform list of build-output tree path substrings used by the
 /// FP-CI-6 sandbox-exploitation severity demotion. When BOTH the process
 /// binary path AND its parent process path lie inside one of these
@@ -1637,6 +1655,7 @@ pub struct CveDetectionParamsJSON {
     pub ci_runner_launcher_image_patterns: Vec<String>,
     #[serde(deserialize_with = "tolerant::relief")]
     pub ci_runner_process_name_prefixes: Vec<String>,
+    pub ci_runner_provisioning_daemon: CiRunnerProvisioningDaemonJSON,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
     #[serde(deserialize_with = "tolerant::relief")]
     pub ci_workspace_path_patterns: Vec<String>,
@@ -2539,6 +2558,7 @@ pub struct CveDetectionParams {
     pub ci_runner_job_host_name_prefixes: Vec<String>,
     pub ci_runner_launcher_image_patterns: Vec<String>,
     pub ci_runner_process_name_prefixes: Vec<String>,
+    pub ci_runner_provisioning_daemon: CiRunnerProvisioningDaemonJSON,
     pub ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON,
     pub ci_workspace_path_patterns: Vec<String>,
     pub keychain_transactional_filename_patterns: Vec<String>,
@@ -3564,6 +3584,29 @@ impl CveDetectionParams {
                 .iter()
                 .map(|prefix| prefix.to_ascii_lowercase())
                 .collect(),
+            ci_runner_provisioning_daemon: CiRunnerProvisioningDaemonJSON {
+                process_name_prefixes: json
+                    .ci_runner_provisioning_daemon
+                    .process_name_prefixes
+                    .iter()
+                    .map(|p| p.to_ascii_lowercase())
+                    .collect(),
+                parent_image_names: json
+                    .ci_runner_provisioning_daemon
+                    .parent_image_names
+                    .iter()
+                    .map(|p| p.to_ascii_lowercase())
+                    .collect(),
+                destination_host_patterns: json
+                    .ci_runner_provisioning_daemon
+                    .destination_host_patterns
+                    .iter()
+                    .map(|p| HostPrefixSuffixJSON {
+                        prefix: p.prefix.to_ascii_lowercase(),
+                        suffix: p.suffix.to_ascii_lowercase(),
+                    })
+                    .collect(),
+            },
             ci_runner_workspace_path_patterns: CiRunnerWorkspacePathPatternsJSON {
                 path_substrings: json
                     .ci_runner_workspace_path_patterns
@@ -5123,6 +5166,59 @@ pub fn is_ci_runner_launcher_image(image_path: &str) -> bool {
         .ci_runner_launcher_image_patterns
         .iter()
         .any(|pattern| !pattern.is_empty() && normalized.contains(pattern.as_str()))
+}
+
+/// Returns true if `name` (a process name, case-insensitive) is the CI
+/// provisioning daemon's (`ci_runner_provisioning_daemon.process_name_prefixes`,
+/// a prefix: its names carry a per-run suffix).
+pub fn is_ci_provisioning_daemon_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && PARAMS_SNAPSHOT
+            .load()
+            .ci_runner_provisioning_daemon
+            .process_name_prefixes
+            .iter()
+            .any(|prefix| !prefix.is_empty() && lower.starts_with(prefix.as_str()))
+}
+
+/// Returns true if the file name of `image_path` is one the provisioning
+/// daemon's parent runs as (`ci_runner_provisioning_daemon.parent_image_names`,
+/// exact, case-insensitive): `sudo`, whichever implementation and path.
+pub fn is_ci_provisioning_daemon_parent_image(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    let file_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    !file_name.is_empty()
+        && PARAMS_SNAPSHOT
+            .load()
+            .ci_runner_provisioning_daemon
+            .parent_image_names
+            .iter()
+            .any(|name| *name == file_name)
+}
+
+/// Returns true if `host` is one of the hosted compute orchestrator's
+/// (`ci_runner_provisioning_daemon.destination_host_patterns`): the pattern's
+/// prefix, then one DNS label, then its suffix, case-insensitive.
+pub fn is_ci_provisioning_daemon_destination(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    PARAMS_SNAPSHOT
+        .load()
+        .ci_runner_provisioning_daemon
+        .destination_host_patterns
+        .iter()
+        .any(|pattern| {
+            !pattern.prefix.is_empty()
+                && !pattern.suffix.is_empty()
+                && lower.len() > pattern.prefix.len() + pattern.suffix.len()
+                && lower.starts_with(pattern.prefix.as_str())
+                && lower.ends_with(pattern.suffix.as_str())
+                && !lower[pattern.prefix.len()..lower.len() - pattern.suffix.len()].contains('.')
+        })
 }
 
 /// Whether the params name a CI runner job host at all
@@ -9027,6 +9123,38 @@ mod tests {
                 !is_secret_content_scan_skipped_extension(keep),
                 "text-bearing path {keep:?} must NOT be skipped by extension"
             );
+        }
+    }
+
+    #[test]
+    fn test_ci_provisioning_daemon_lookups() {
+        assert!(is_ci_provisioning_daemon_name("provjobd7331425"));
+        assert!(is_ci_provisioning_daemon_name("PROVJOBD.EXE1930734059"));
+        assert!(!is_ci_provisioning_daemon_name("Runner.Worker"));
+        assert!(!is_ci_provisioning_daemon_name(""));
+        for parent in ["/usr/bin/sudo", "/usr/lib/cargo/bin/sudo", "sudo"] {
+            assert!(is_ci_provisioning_daemon_parent_image(parent), "{parent}");
+        }
+        for parent in ["/usr/bin/sudo-rs", "/usr/bin/bash", "/tmp/sudo2", ""] {
+            assert!(!is_ci_provisioning_daemon_parent_image(parent), "{parent}");
+        }
+        for host in [
+            "hosted-compute-request-orchestrator-prod-iad-01.githubapp.com",
+            "hosted-compute-request-orchestrator-prod-eus-02.githubapp.com",
+            "hosted-compute-request-orchestrator-gccus02-01.githubapp.com",
+            "Hosted-Compute-Request-Orchestrator-Prod-IAD-02.githubapp.com.",
+        ] {
+            assert!(is_ci_provisioning_daemon_destination(host), "{host}");
+        }
+        for host in [
+            "hosted-compute-watchdog-prod-iad-01.githubapp.com",
+            "hosted-compute-request-orchestrator-.githubapp.com",
+            "hosted-compute-request-orchestrator-x.evil.githubapp.com",
+            "hosted-compute-request-orchestrator-prod.githubapp.com.evil.net",
+            "github.com",
+            "",
+        ] {
+            assert!(!is_ci_provisioning_daemon_destination(host), "{host}");
         }
     }
 
