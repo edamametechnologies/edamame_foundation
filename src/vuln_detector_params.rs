@@ -2333,9 +2333,11 @@ pub struct CveDetectionParamsJSON {
     pub evaluator_materialisation_burst_secs: i64,
     /// The entry a repository checkout creates at the root of the tree it
     /// lays down, before the tree's files (`.git`, by `git clone` and
-    /// `git worktree add`). A measurement file created in a directory born
-    /// in the window, under such an entry born there before it, is the
-    /// checkout's own write within the burst (`divergence_policy`, 2.3.4).
+    /// `git worktree add`). A measurement file created under a directory
+    /// born in the window inside the OS temp directory, below such an entry
+    /// born there before it, is the checkout's own write for less than
+    /// `evaluator_materialisation_burst_secs` after the entry: the two
+    /// share that window (`divergence_policy`, 2.3.4).
     pub evaluator_checkout_root_markers: Vec<String>,
     /// How far outside a session's transcript span (file birth to last
     /// write) a write is still graded against that session.
