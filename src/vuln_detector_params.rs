@@ -1205,6 +1205,17 @@ pub struct DevTreeMarkersJSON {
     /// layout attests a tree only inside such a directory: under any other
     /// target an unattested build script keeps its grade.
     pub cargo_install_directory_prefix: String,
+    /// FP-CI-35 (2.3.5): the image names of the program that drives a
+    /// `cargo install` target (`cargo`, `cargo.exe`; the rustup proxy and the
+    /// toolchain's binary share them), compared with an image's file name
+    /// case-insensitively. A build script's bare-lineage grade inside such a
+    /// target reads the anomaly band past its recorded parent's index
+    /// downloads only where that parent, and the flow's own process, is one
+    /// of these: the manager that drives the layout, not any package manager.
+    /// Strict (no class yet): proposed `relief` (an entry only lets a
+    /// manager qualify for that read-through; an empty list reads nothing
+    /// through).
+    pub cargo_install_manager_basenames: Vec<String>,
     pub cmake_cache_file: String,
     pub node_manifest_file: String,
     pub node_modules_directory: String,
@@ -1300,7 +1311,10 @@ pub struct WindowsTempPowershellStubJSON {
 /// missing. `os_program_roots` are the OS's own program directories, taken
 /// from the root of a drive (`/windows/`, lowercase, `/` separators): a
 /// program below one, outside the OS temp directories, ships with the OS and
-/// is never a bundle or its engine.
+/// is never a bundle or its engine. `parent_fetch_max_age_secs` bounds the
+/// one anomalous flow the layout relief reads through (FP-WIN-56, 2.3.5):
+/// the writer's recorded parent's download whose first packet came at most
+/// that many seconds before the writer's recorded start.
 /// Its engine writes directly in an OS temp root:
 /// - the bundle log `<prefix>_<timestamp><log_extension>` and the package
 ///   logs `<prefix>_<timestamp>_<index>_<package><log_extension>`, the
@@ -1322,6 +1336,7 @@ pub struct WixBurnLayoutJSON {
     pub executable_hash_look_interval_ms: u64,
     pub executable_hash_read_slack_ms: u64,
     pub os_program_roots: Vec<String>,
+    pub parent_fetch_max_age_secs: u64,
     pub log_extension: String,
     pub elevated_log_suffix: String,
     pub log_timestamp_digits: usize,
@@ -3212,6 +3227,7 @@ fn normalized_wix_burn_layout(layout: &WixBurnLayoutJSON) -> WixBurnLayoutJSON {
         executable_hash_looks: layout.executable_hash_looks,
         executable_hash_look_interval_ms: layout.executable_hash_look_interval_ms,
         executable_hash_read_slack_ms: layout.executable_hash_read_slack_ms,
+        parent_fetch_max_age_secs: layout.parent_fetch_max_age_secs,
         os_program_roots: layout
             .os_program_roots
             .iter()
@@ -3332,6 +3348,7 @@ fn trimmed_dev_tree_markers(markers: &DevTreeMarkersJSON) -> DevTreeMarkersJSON 
         bazel_workspace_link_prefix: markers.bazel_workspace_link_prefix.trim().to_string(),
         go_build_work_directory_prefix: markers.go_build_work_directory_prefix.trim().to_string(),
         cargo_install_directory_prefix: markers.cargo_install_directory_prefix.trim().to_string(),
+        cargo_install_manager_basenames: names(&markers.cargo_install_manager_basenames),
         go_build_action_config_files: names(&markers.go_build_action_config_files),
         venv_config_file: markers.venv_config_file.trim().to_string(),
         venv_interpreter_directories: names(&markers.venv_interpreter_directories),
@@ -11049,6 +11066,16 @@ mod tests {
         // 1.100, `build/<pkg>/<hash>/out/build_script_build`).
         assert_eq!(shipped.cargo_build_directory, "build");
         assert_eq!(shipped.cargo_install_directory_prefix, "cargo-install");
+        // FP-CI-35 (2.3.5): the manager that drives a `cargo install` target.
+        for name in ["cargo", "cargo.exe"] {
+            assert!(
+                shipped
+                    .cargo_install_manager_basenames
+                    .iter()
+                    .any(|n| n == name),
+                "{name}"
+            );
+        }
         for name in [
             "build-script-build",
             "build-script-build.exe",
@@ -11360,6 +11387,11 @@ mod tests {
                 + shipped.executable_hash_read_slack_ms
                 <= 20_000
         );
+        // FP-WIN-56 (2.3.5): the parent's fetch read through began at most
+        // this long before the writer started. It covers the nightly drive's
+        // own fetch-and-run (64 s on the promoted entry) and stays minutes,
+        // not a session opened hours earlier.
+        assert!((65..=600).contains(&shipped.parent_fetch_max_age_secs));
     }
 
     /// The OS's program directories load lowercased with `/`
