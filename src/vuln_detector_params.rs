@@ -11066,16 +11066,13 @@ mod tests {
         // 1.100, `build/<pkg>/<hash>/out/build_script_build`).
         assert_eq!(shipped.cargo_build_directory, "build");
         assert_eq!(shipped.cargo_install_directory_prefix, "cargo-install");
-        // FP-CI-35 (2.3.5): the manager that drives a `cargo install` target.
-        for name in ["cargo", "cargo.exe"] {
-            assert!(
-                shipped
-                    .cargo_install_manager_basenames
-                    .iter()
-                    .any(|n| n == name),
-                "{name}"
-            );
-        }
+        // FP-CI-35 (2.3.5): the manager that drives a `cargo install` target,
+        // exactly these two names: another name is another program whose
+        // registry downloads would read through (round 3, values pinned).
+        assert_eq!(
+            shipped.cargo_install_manager_basenames,
+            vec!["cargo".to_string(), "cargo.exe".to_string()]
+        );
         for name in [
             "build-script-build",
             "build-script-build.exe",
@@ -11390,8 +11387,10 @@ mod tests {
         // FP-WIN-56 (2.3.5): the parent's fetch read through began at most
         // this long before the writer started. It covers the nightly drive's
         // own fetch-and-run (64 s on the promoted entry) and stays minutes,
-        // not a session opened hours earlier.
-        assert!((65..=600).contains(&shipped.parent_fetch_max_age_secs));
+        // not a session opened hours earlier. Pinned to the value the
+        // review measured (round 3); the validator bounds a publication to
+        // 600 s.
+        assert_eq!(shipped.parent_fetch_max_age_secs, 300);
     }
 
     /// The OS's program directories load lowercased with `/`
