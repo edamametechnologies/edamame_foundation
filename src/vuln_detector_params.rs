@@ -1406,7 +1406,9 @@ pub struct OwnCheckCreatorImagesJSON {
 ///   browser's helper processes: `google chrome helper`).
 /// - `registrable_domain_second_level_labels`: second-level labels that,
 ///   under a two-letter top-level label, make a registrable domain three
-///   labels long (`example.co.uk`).
+///   labels long (`example.co.uk`). The whitelist learner reads it too
+///   ([`whitelist_host_ownership`]): a learned host family never varies the
+///   registrable domain.
 /// - `standing_refused_program_prefixes`: path prefixes under which an
 ///   executable or a script runtime's argument names no single program: the
 ///   POSIX device and process trees (`/dev/`, `/proc/`: standard input, a
@@ -2319,7 +2321,9 @@ pub struct CveDetectionParamsJSON {
     /// (the shared-hosting part of the Public Suffix List, curated: cloud
     /// storage and app hosting, static-site platforms, tunnels, SaaS tenant
     /// hosts). A human grant of a domain covers its subdomains only when no
-    /// such suffix lies between them (`divergence_policy`).
+    /// such suffix lies between them (`divergence_policy`). The whitelist
+    /// learner reads it too ([`whitelist_host_ownership`]): below such a
+    /// suffix a learned host family varies by digits only.
     pub shared_hosting_public_suffixes: Vec<String>,
     /// Evaluator integrity (`divergence_policy`): directory names that hold
     /// test cases (`tests`, `__tests__`, `fixtures`, ...).
@@ -2848,7 +2852,9 @@ pub struct CveDetectionParams {
     /// (the shared-hosting part of the Public Suffix List, curated: cloud
     /// storage and app hosting, static-site platforms, tunnels, SaaS tenant
     /// hosts). A human grant of a domain covers its subdomains only when no
-    /// such suffix lies between them (`divergence_policy`).
+    /// such suffix lies between them (`divergence_policy`). The whitelist
+    /// learner reads it too ([`whitelist_host_ownership`]): below such a
+    /// suffix a learned host family varies by digits only.
     pub shared_hosting_public_suffixes: Vec<String>,
     /// The `measurement_*` lists, lowercase (see the JSON struct).
     pub measurement_test_directory_segments: HashSet<String>,
@@ -7933,6 +7939,25 @@ pub fn shared_hosting_public_suffixes() -> Vec<String> {
         .clone()
 }
 
+/// What the whitelist learner knows of host ownership, from the params in
+/// force: the shared-hosting suffixes (a family below one varies by digits
+/// only) and the second-level labels that make a registrable domain three
+/// labels long (a family never varies the registrable domain). `None` when
+/// either list is empty: the learner then folds by digits only and never in
+/// the last two labels (`flodbadd::whitelists::Whitelists::fold_host_families`).
+///
+/// The one builder of the policy: the helper's whitelist orders and the
+/// standalone core's learning paths both call it.
+pub fn whitelist_host_ownership() -> Option<flodbadd::whitelists::HostOwnership> {
+    let params = PARAMS_SNAPSHOT.load();
+    flodbadd::whitelists::HostOwnership::from_lists(
+        &params.shared_hosting_public_suffixes,
+        &params
+            .destination_history
+            .registrable_domain_second_level_labels,
+    )
+}
+
 pub fn shared_infrastructure_min_local_processes() -> usize {
     PARAMS_SNAPSHOT
         .load()
@@ -9620,6 +9645,81 @@ mod tests {
         assert!(is_fim_kernel_pseudo_writer_name("System"));
         assert!(!is_fim_kernel_pseudo_writer_name("svchost.exe"));
         assert_eq!(fim_hash_size_threshold(), 10_485_760);
+    }
+
+    /// The whitelist learner's ownership policy comes from the params in
+    /// force: shared-hosting tenants vary by digits only, one owner's hosts
+    /// by one label, and the registrable domain never.
+    #[test]
+    fn test_whitelist_host_ownership_from_the_params() {
+        use flodbadd::whitelists::{
+            WhitelistEndpoint, WhitelistInfo, Whitelists, LEARNED_ENTRY_DESCRIPTION_PREFIX,
+        };
+        let ownership = whitelist_host_ownership().expect("the embedded lists hold entries");
+        let learned = |names: &[&str]| WhitelistInfo {
+            name: "custom_whitelist".to_string(),
+            extends: None,
+            endpoints: names
+                .iter()
+                .map(|name| WhitelistEndpoint {
+                    domain: Some(name.to_string()),
+                    domains: None,
+                    ip: None,
+                    ips: None,
+                    port: Some(443),
+                    ports: None,
+                    protocol: Some("TCP".to_string()),
+                    as_number: None,
+                    as_country: None,
+                    as_owner: None,
+                    process: None,
+                    description: Some(format!("{LEARNED_ENTRY_DESCRIPTION_PREFIX}{name}")),
+                    unresolved_only: None,
+                })
+                .collect(),
+        };
+        let fold = |names: &[&str]| -> Vec<String> {
+            let mut domains: Vec<String> =
+                Whitelists::fold_host_families(&learned(names), Some(&ownership))
+                    .endpoints
+                    .into_iter()
+                    .filter_map(|e| e.domain)
+                    .collect();
+            domains.sort();
+            domains
+        };
+        assert_eq!(
+            fold(&[
+                "productionresultssa1.blob.core.windows.net",
+                "productionresultssa18.blob.core.windows.net",
+            ]),
+            vec!["productionresultssa<digits:1-2>.blob.core.windows.net"]
+        );
+        assert_eq!(
+            fold(&[
+                "results-a.blob.core.windows.net",
+                "results-b.blob.core.windows.net",
+            ]),
+            vec![
+                "results-a.blob.core.windows.net",
+                "results-b.blob.core.windows.net",
+            ]
+        );
+        assert_eq!(
+            fold(&[
+                "hosted-compute-watchdog-prod-iad-01.githubapp.com",
+                "hosted-compute-request-orchestrator-gccus02-01.githubapp.com",
+            ]),
+            vec!["hosted-compute-<chars>-01.githubapp.com"]
+        );
+        assert_eq!(
+            fold(&["shop1.example.co.uk", "shop2.example.co.uk"]),
+            vec!["shop<chars>.example.co.uk"]
+        );
+        assert_eq!(
+            fold(&["foo1.co.uk", "foo2.co.uk"]),
+            vec!["foo1.co.uk", "foo2.co.uk"]
+        );
     }
 
     #[test]

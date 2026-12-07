@@ -492,7 +492,15 @@ pub async fn utility_set_custom_whitelists(whitelist_json: &str) -> Result<Strin
     feature = "packetcapture"
 ))]
 pub async fn utility_create_custom_whitelists() -> Result<String> {
-    let whitelist = match CAPTURE.write().await.create_custom_whitelists().await {
+    // The learner folds rotating host names into families under the
+    // ownership facts of the helper's own params copy.
+    let ownership = crate::vuln_detector_params::whitelist_host_ownership();
+    let whitelist = match CAPTURE
+        .write()
+        .await
+        .create_custom_whitelists_with_options(false, ownership.as_ref())
+        .await
+    {
         Ok(whitelist) => whitelist,
         Err(e) => {
             error!("Error creating custom whitelists: {}", e);
@@ -508,10 +516,11 @@ pub async fn utility_create_custom_whitelists() -> Result<String> {
     feature = "packetcapture"
 ))]
 pub async fn utility_augment_custom_whitelists() -> Result<(String, f64)> {
+    let ownership = crate::vuln_detector_params::whitelist_host_ownership();
     let result = CAPTURE
         .write()
         .await
-        .augment_custom_whitelists()
+        .augment_custom_whitelists_with_ownership(ownership.as_ref())
         .await
         .map_err(|e| {
             error!("Error augmenting custom whitelists: {}", e);
