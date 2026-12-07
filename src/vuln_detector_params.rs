@@ -12421,3 +12421,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "vuln_detector_params_review_hf_tests.rs"]
+mod review_hf_tests;
