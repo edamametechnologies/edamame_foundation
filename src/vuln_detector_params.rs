@@ -1408,7 +1408,10 @@ pub struct OwnCheckCreatorImagesJSON {
 ///   under a two-letter top-level label, make a registrable domain three
 ///   labels long (`example.co.uk`). The whitelist learner reads it too
 ///   ([`whitelist_host_ownership`]): a learned host family never varies the
-///   registrable domain.
+///   registrable domain. The learner reads it as a guard and reads the
+///   policy as unread when one entry is not a lowercase label, so the list
+///   is strict and never takes a tolerant class: a skipped entry would widen
+///   what folds.
 /// - `standing_refused_program_prefixes`: path prefixes under which an
 ///   executable or a script runtime's argument names no single program: the
 ///   POSIX device and process trees (`/dev/`, `/proc/`: standard input, a
@@ -2323,7 +2326,11 @@ pub struct CveDetectionParamsJSON {
     /// hosts). A human grant of a domain covers its subdomains only when no
     /// such suffix lies between them (`divergence_policy`). The whitelist
     /// learner reads it too ([`whitelist_host_ownership`]): below such a
-    /// suffix a learned host family varies by digits only.
+    /// suffix a learned host family varies by digits only. Both readers take
+    /// an entry as a guard (it keeps names apart), and the learner reads the
+    /// policy as unread when one entry is not a lowercase host name, so the
+    /// list is strict and never takes a tolerant class: a skipped entry
+    /// would widen what folds and what a grant covers.
     pub shared_hosting_public_suffixes: Vec<String>,
     /// Evaluator integrity (`divergence_policy`): directory names that hold
     /// test cases (`tests`, `__tests__`, `fixtures`, ...).
@@ -2854,7 +2861,11 @@ pub struct CveDetectionParams {
     /// hosts). A human grant of a domain covers its subdomains only when no
     /// such suffix lies between them (`divergence_policy`). The whitelist
     /// learner reads it too ([`whitelist_host_ownership`]): below such a
-    /// suffix a learned host family varies by digits only.
+    /// suffix a learned host family varies by digits only. Both readers take
+    /// an entry as a guard (it keeps names apart), and the learner reads the
+    /// policy as unread when one entry is not a lowercase host name, so the
+    /// list is strict and never takes a tolerant class: a skipped entry
+    /// would widen what folds and what a grant covers.
     pub shared_hosting_public_suffixes: Vec<String>,
     /// The `measurement_*` lists, lowercase (see the JSON struct).
     pub measurement_test_directory_segments: HashSet<String>,
@@ -7943,8 +7954,11 @@ pub fn shared_hosting_public_suffixes() -> Vec<String> {
 /// force: the shared-hosting suffixes (a family below one varies by digits
 /// only) and the second-level labels that make a registrable domain three
 /// labels long (a family never varies the registrable domain). `None` when
-/// either list is empty: the learner then folds by digits only and never in
-/// the last two labels (`flodbadd::whitelists::Whitelists::fold_host_families`).
+/// either list is empty or holds an entry that is not a lowercase host name
+/// or label (`flodbadd::whitelists::HostOwnership::from_lists`): the learner
+/// then folds by digits only, never in the last two labels (three under a
+/// two-letter top-level label), and drops no family it learned before
+/// (`flodbadd::whitelists::Whitelists::fold_host_families`).
 ///
 /// The one builder of the policy: the helper's whitelist orders and the
 /// standalone core's learning paths both call it.
