@@ -1517,6 +1517,7 @@ mod tests {
             dst_domain: Some(format!("example{}.com", id % 1000)),
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::Forward,
+            dst_name_confirmation: Default::default(),
             dst_service: Some("https".to_string()),
             l7: Some(SessionL7 {
                 pid: (1000 + id) as u32,
