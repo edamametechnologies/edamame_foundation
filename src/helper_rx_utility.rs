@@ -2317,6 +2317,7 @@ mod tests {
             dst_domain: Some("dns.google".to_string()),
             src_domain_type: DomainResolutionType::Forward,
             dst_domain_type: DomainResolutionType::Forward,
+            dst_name_confirmation: Default::default(),
             dst_service: Some("dns".to_string()),
             l7: None,
             src_asn: None,
