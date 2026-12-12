@@ -37,7 +37,24 @@ lazy_static! {
     // No poisoning to recover from.
     static ref PENDING_ORDERS: CustomDashMap<String, broadcast::Sender<Result<String, String>>> =
         CustomDashMap::new("helper_pending_orders");
+    // The unknown orders this process has logged (`unknown_order_error`), by
+    // the start of their text (`UNKNOWN_ORDER_TEXT_MAX_CHARS`): each is the
+    // dispatcher's warning once, not a line per order.
+    static ref UNKNOWN_ORDERS_LOGGED: CustomDashMap<String, ()> =
+        CustomDashMap::new("helper_unknown_orders_logged");
 }
+
+/// Distinct unknown orders remembered for the once-only warning: about 64.
+/// The names come from the client: past the bound, an unknown order is
+/// logged at debug level only, and the set stops growing. The size check and
+/// the insert are not one step, so first orders that arrive together can each
+/// pass it: the set can end a few entries over, at most one per order
+/// running at once.
+const UNKNOWN_ORDERS_LOGGED_MAX: usize = 64;
+
+/// How much of an unknown order's text is remembered and logged, in
+/// characters: the order's name is the client's, of any length.
+const UNKNOWN_ORDER_TEXT_MAX_CHARS: usize = 160;
 
 // Version
 pub static CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -621,6 +638,50 @@ pub fn order_error(comment: &str, fatal: bool) -> Result<String> {
     Err(Error::msg(msg))
 }
 
+/// An order this helper does not implement. The helper and the application
+/// ship and update apart, so a newer application sends orders an older helper
+/// does not know: a condition of the host, which the next helper update
+/// ends, not a failure of either. The dispatcher logs it as a warning once
+/// per order for the life of the process (an application that asks every
+/// few seconds made an error report of each ask), then at debug level, with
+/// the order's text cut at `UNKNOWN_ORDER_TEXT_MAX_CHARS`. `rpc_run_safe`
+/// still writes its own warning for every order that fails, this one
+/// included; neither line is an error report. The answer is `order_error`'s,
+/// word for word and whole: the application recognises an order the helper
+/// does not know by this text and stops asking that helper for it.
+fn unknown_order_error(comment: &str) -> Result<String> {
+    let shown = text_start(comment, UNKNOWN_ORDER_TEXT_MAX_CHARS);
+    if first_unknown_order(&UNKNOWN_ORDERS_LOGGED, UNKNOWN_ORDERS_LOGGED_MAX, shown) {
+        warn!("Order error : {}", shown);
+    } else {
+        debug!("Order error : {}", shown);
+    }
+    Err(Error::msg(format!("Order error : {}", comment)))
+}
+
+/// The first `max_chars` characters of `text`, cut on a character boundary.
+fn text_start(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
+/// Whether `comment` is an unknown order `logged` has not seen yet, and
+/// remember it while `logged` holds fewer than `max`.
+fn first_unknown_order(logged: &CustomDashMap<String, ()>, max: usize, comment: &str) -> bool {
+    if logged.contains_key(comment) || logged.len() >= max {
+        return false;
+    }
+    match logged.entry(comment.to_string()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => false,
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            entry.insert(());
+            true
+        }
+    }
+}
+
 // Receiving end of the order - the RPC server error handling requires Send + Sync...
 pub async fn rpc_run(
     ordertype: &str,
@@ -1022,15 +1083,12 @@ pub async fn rpc_run(
             "confirm_absent_instruction_paths" => {
                 utility_confirm_absent_instruction_paths(arg1, arg2).await
             }
-            _ => order_error(
-                &format!("unknown or unimplemented utilityorder {}", subordertype),
-                false,
-            ),
+            _ => unknown_order_error(&format!(
+                "unknown or unimplemented utilityorder {}",
+                subordertype
+            )),
         },
-        _ => order_error(
-            &format!("unknown or unimplemented order {}", ordertype),
-            false,
-        ),
+        _ => unknown_order_error(&format!("unknown or unimplemented order {}", ordertype)),
     }
 }
 
@@ -1278,6 +1336,112 @@ mod tests {
             .domain_name("localhost")
             .ca_certificate(ca_certificate)
             .identity(client_identity);
+    }
+
+    /// An order this helper does not implement answers with the text it
+    /// always had, every time: the application recognises an unknown order
+    /// by it (`order_unknown_to_helper` in edamame_core) and stops asking
+    /// that helper. Only the log line changed (a warning, once per order).
+    #[tokio::test]
+    async fn an_unknown_order_answers_with_the_text_the_application_reads() {
+        let version = env!("CARGO_PKG_VERSION");
+        for _ in 0..2 {
+            let error = rpc_run(
+                "utilityorder",
+                "no_such_utility_order_in_this_test",
+                "",
+                "",
+                "",
+                version,
+            )
+            .await
+            .expect_err("not implemented");
+            assert_eq!(
+                error.to_string(),
+                "Order error : unknown or unimplemented utilityorder \
+                 no_such_utility_order_in_this_test"
+            );
+            let error = rpc_run("no_such_order_in_this_test", "", "", "", "", version)
+                .await
+                .expect_err("not implemented");
+            assert_eq!(
+                error.to_string(),
+                "Order error : unknown or unimplemented order no_such_order_in_this_test"
+            );
+        }
+        assert!(UNKNOWN_ORDERS_LOGGED.contains_key(
+            "unknown or unimplemented utilityorder no_such_utility_order_in_this_test"
+        ));
+        // Any other order error keeps its text.
+        assert_eq!(
+            order_error("no implementation found for metricorder x", false)
+                .expect_err("an error")
+                .to_string(),
+            "Order error : no implementation found for metricorder x"
+        );
+    }
+
+    /// An unknown order's name is the client's, of any length: the text
+    /// remembered for the once-only warning (and logged) is its first
+    /// `UNKNOWN_ORDER_TEXT_MAX_CHARS` characters, cut on a character
+    /// boundary, while the answer keeps the whole text the application
+    /// reads.
+    #[tokio::test]
+    async fn an_unknown_order_is_remembered_by_the_start_of_its_text() {
+        assert_eq!(text_start("short", 160), "short");
+        assert_eq!(text_start("abc", 3), "abc");
+        assert_eq!(text_start("abcd", 3), "abc");
+        assert_eq!(text_start("", 3), "");
+        let wide = format!("a{}", "\u{20ac}".repeat(300));
+        let cut = text_start(&wide, 160);
+        assert_eq!(cut.chars().count(), 160);
+        assert!(wide.starts_with(cut));
+        assert_eq!(cut.len(), 1 + 159 * 3, "cut between characters");
+
+        let name = format!("no_such_order_of_this_test_{}", "\u{e9}".repeat(300));
+        let error = rpc_run("utilityorder", &name, "", "", "", env!("CARGO_PKG_VERSION"))
+            .await
+            .expect_err("not implemented");
+        let comment = format!("unknown or unimplemented utilityorder {}", name);
+        assert_eq!(error.to_string(), format!("Order error : {}", comment));
+        let key = text_start(&comment, UNKNOWN_ORDER_TEXT_MAX_CHARS);
+        assert_eq!(key.chars().count(), UNKNOWN_ORDER_TEXT_MAX_CHARS);
+        assert!(UNKNOWN_ORDERS_LOGGED.contains_key(key));
+        assert!(!UNKNOWN_ORDERS_LOGGED.contains_key(comment.as_str()));
+    }
+
+    /// The warning is written once per unknown order, and the set of the
+    /// orders logged stops growing at its bound (the names come from the
+    /// client).
+    #[test]
+    fn an_unknown_order_is_logged_once_and_the_set_is_bounded() {
+        let logged = CustomDashMap::new("test_unknown_orders_logged");
+        assert!(first_unknown_order(
+            &logged,
+            2,
+            "unknown or unimplemented utilityorder a"
+        ));
+        assert!(!first_unknown_order(
+            &logged,
+            2,
+            "unknown or unimplemented utilityorder a"
+        ));
+        assert!(first_unknown_order(
+            &logged,
+            2,
+            "unknown or unimplemented order a"
+        ));
+        assert!(!first_unknown_order(
+            &logged,
+            2,
+            "unknown or unimplemented utilityorder b"
+        ));
+        assert!(!first_unknown_order(
+            &logged,
+            2,
+            "unknown or unimplemented utilityorder b"
+        ));
+        assert_eq!(logged.len(), 2);
     }
 
     /// The managed-secrets order goes through the real dispatcher to the
