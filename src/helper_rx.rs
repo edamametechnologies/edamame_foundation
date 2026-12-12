@@ -38,15 +38,23 @@ lazy_static! {
     static ref PENDING_ORDERS: CustomDashMap<String, broadcast::Sender<Result<String, String>>> =
         CustomDashMap::new("helper_pending_orders");
     // The unknown orders this process has logged (`unknown_order_error`), by
-    // their answer: each is a warning once, not a line per order.
+    // the start of their text (`UNKNOWN_ORDER_TEXT_MAX_CHARS`): each is the
+    // dispatcher's warning once, not a line per order.
     static ref UNKNOWN_ORDERS_LOGGED: CustomDashMap<String, ()> =
         CustomDashMap::new("helper_unknown_orders_logged");
 }
 
-/// Distinct unknown orders remembered for the once-only warning. The names
-/// come from the client: past this many, an unknown order is logged at debug
-/// level only, and the set stops growing.
+/// Distinct unknown orders remembered for the once-only warning: about 64.
+/// The names come from the client: past the bound, an unknown order is
+/// logged at debug level only, and the set stops growing. The size check and
+/// the insert are not one step, so first orders that arrive together can each
+/// pass it: the set can end a few entries over, at most one per order
+/// running at once.
 const UNKNOWN_ORDERS_LOGGED_MAX: usize = 64;
+
+/// How much of an unknown order's text is remembered and logged, in
+/// characters: the order's name is the client's, of any length.
+const UNKNOWN_ORDER_TEXT_MAX_CHARS: usize = 160;
 
 // Version
 pub static CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -633,19 +641,30 @@ pub fn order_error(comment: &str, fatal: bool) -> Result<String> {
 /// An order this helper does not implement. The helper and the application
 /// ship and update apart, so a newer application sends orders an older helper
 /// does not know: a condition of the host, which the next helper update
-/// ends, not a failure of either. Logged as a warning, once per order for the
-/// life of the process (an application that asks every few seconds made an
-/// error report of each ask), then at debug level. The answer is
-/// `order_error`'s, word for word: the application recognises an order the
-/// helper does not know by this text and stops asking that helper for it.
+/// ends, not a failure of either. The dispatcher logs it as a warning once
+/// per order for the life of the process (an application that asks every
+/// few seconds made an error report of each ask), then at debug level, with
+/// the order's text cut at `UNKNOWN_ORDER_TEXT_MAX_CHARS`. `rpc_run_safe`
+/// still writes its own warning for every order that fails, this one
+/// included; neither line is an error report. The answer is `order_error`'s,
+/// word for word and whole: the application recognises an order the helper
+/// does not know by this text and stops asking that helper for it.
 fn unknown_order_error(comment: &str) -> Result<String> {
-    let msg = format!("Order error : {}", comment);
-    if first_unknown_order(&UNKNOWN_ORDERS_LOGGED, UNKNOWN_ORDERS_LOGGED_MAX, comment) {
-        warn!("{}", msg);
+    let shown = text_start(comment, UNKNOWN_ORDER_TEXT_MAX_CHARS);
+    if first_unknown_order(&UNKNOWN_ORDERS_LOGGED, UNKNOWN_ORDERS_LOGGED_MAX, shown) {
+        warn!("Order error : {}", shown);
     } else {
-        debug!("{}", msg);
+        debug!("Order error : {}", shown);
     }
-    Err(Error::msg(msg))
+    Err(Error::msg(format!("Order error : {}", comment)))
+}
+
+/// The first `max_chars` characters of `text`, cut on a character boundary.
+fn text_start(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
 }
 
 /// Whether `comment` is an unknown order `logged` has not seen yet, and
@@ -1360,6 +1379,35 @@ mod tests {
                 .to_string(),
             "Order error : no implementation found for metricorder x"
         );
+    }
+
+    /// An unknown order's name is the client's, of any length: the text
+    /// remembered for the once-only warning (and logged) is its first
+    /// `UNKNOWN_ORDER_TEXT_MAX_CHARS` characters, cut on a character
+    /// boundary, while the answer keeps the whole text the application
+    /// reads.
+    #[tokio::test]
+    async fn an_unknown_order_is_remembered_by_the_start_of_its_text() {
+        assert_eq!(text_start("short", 160), "short");
+        assert_eq!(text_start("abc", 3), "abc");
+        assert_eq!(text_start("abcd", 3), "abc");
+        assert_eq!(text_start("", 3), "");
+        let wide = format!("a{}", "\u{20ac}".repeat(300));
+        let cut = text_start(&wide, 160);
+        assert_eq!(cut.chars().count(), 160);
+        assert!(wide.starts_with(cut));
+        assert_eq!(cut.len(), 1 + 159 * 3, "cut between characters");
+
+        let name = format!("no_such_order_of_this_test_{}", "\u{e9}".repeat(300));
+        let error = rpc_run("utilityorder", &name, "", "", "", env!("CARGO_PKG_VERSION"))
+            .await
+            .expect_err("not implemented");
+        let comment = format!("unknown or unimplemented utilityorder {}", name);
+        assert_eq!(error.to_string(), format!("Order error : {}", comment));
+        let key = text_start(&comment, UNKNOWN_ORDER_TEXT_MAX_CHARS);
+        assert_eq!(key.chars().count(), UNKNOWN_ORDER_TEXT_MAX_CHARS);
+        assert!(UNKNOWN_ORDERS_LOGGED.contains_key(key));
+        assert!(!UNKNOWN_ORDERS_LOGGED.contains_key(comment.as_str()));
     }
 
     /// The warning is written once per unknown order, and the set of the
