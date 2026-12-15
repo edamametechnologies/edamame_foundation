@@ -1154,12 +1154,6 @@ pub struct EvaluatorRoutineRewritesJSON {
     pub snapshot_runner_writers: Vec<String>,
 }
 
-/// Per-user stores the operating system owns (macOS): below
-/// `library_root` (profile-relative, `library/`), the owner directory --
-/// the component below one of `library_state_directories` (`Caches`,
-/// `HTTPStorages`, ...), or a direct child of the root -- starts with one of
-/// `owner_prefixes` (`com.apple.`, `group.com.apple.`); a direct child may
-/// also start with one of `direct_owner_prefixes` (`apple`). Lowercase.
 /// File and directory NAMES (case-sensitive, as on disk) that mark a
 /// developer toolchain tree, read by `dev_tree_attestation` on disk and by
 /// the detector in the FIM stream:
@@ -1440,12 +1434,26 @@ pub struct DestinationHistoryJSON {
     pub standing_refused_program_prefixes: Vec<String>,
 }
 
+/// Per-user stores the operating system owns (macOS): below
+/// `library_root` (profile-relative, `library/`), the owner directory --
+/// the component below one of `library_state_directories` (`Caches`,
+/// `HTTPStorages`, ...), or a direct child of the root -- starts with one of
+/// `owner_prefixes` (`com.apple.`, `group.com.apple.`); a direct child may
+/// also start with one of `direct_owner_prefixes` (`apple`). Lowercase.
+///
+/// List classes, by what skipping one entry does at every reader:
+/// - `owner_prefixes` is strict: the detector reads it to relieve (a store
+///   the platform owns, a platform daemon's own temp endpoint) and also as
+///   a veto on another relief, so a skipped entry's effect runs both ways.
+/// - `library_state_directories` and `direct_owner_prefixes` are relief:
+///   only the platform-owned-store predicate reads them, every reader of
+///   that predicate relieves, and a skipped entry relieves less. Neither is
+///   read as a veto (a list read as one later turns strict).
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformOwnedUserStoreJSON {
     pub library_root: String,
     #[serde(deserialize_with = "tolerant::relief")]
     pub library_state_directories: Vec<String>,
-    #[serde(deserialize_with = "tolerant::relief")]
     pub owner_prefixes: Vec<String>,
     #[serde(deserialize_with = "tolerant::relief")]
     pub direct_owner_prefixes: Vec<String>,
@@ -12270,7 +12278,7 @@ mod tests {
     #[test]
     fn test_an_unreadable_guard_entry_refuses_the_file() {
         type Edit = fn(&mut serde_json::Value);
-        let edits: [(&str, Edit); 27] = [
+        let edits: [(&str, Edit); 28] = [
             (
                 "trusted_credential_helpers.*.leaf_trusted_dir_prefixes (empty = no restriction)",
                 |v| {
@@ -12395,6 +12403,13 @@ mod tests {
                 v["wix_burn_layout"]["os_program_roots"]
                     .as_array_mut()
                     .expect("a root list")
+                    .push(serde_json::json!(1))
+            }),
+            // Read as a veto on one relief, and to relieve elsewhere.
+            ("platform_owned_user_store.owner_prefixes (veto)", |v| {
+                v["platform_owned_user_store"]["owner_prefixes"]
+                    .as_array_mut()
+                    .expect("a prefix list")
                     .push(serde_json::json!(1))
             }),
         ];
