@@ -1205,7 +1205,7 @@ pub struct DevTreeMarkersJSON {
     /// layout attests a tree only inside such a directory: under any other
     /// target an unattested build script keeps its grade.
     pub cargo_install_directory_prefix: String,
-    /// FP-CI-35 (2.3.5): the image names of the program that drives a
+    /// Since 2.3.5: the image names of the program that drives a
     /// `cargo install` target (`cargo`, `cargo.exe`; the rustup proxy and the
     /// toolchain's binary share them), compared with an image's file name
     /// case-insensitively. A build script's bare-lineage grade inside such a
@@ -1312,7 +1312,7 @@ pub struct WindowsTempPowershellStubJSON {
 /// from the root of a drive (`/windows/`, lowercase, `/` separators): a
 /// program below one, outside the OS temp directories, ships with the OS and
 /// is never a bundle or its engine. `parent_fetch_max_age_secs` bounds the
-/// one anomalous flow the layout relief reads through (FP-WIN-56, 2.3.5):
+/// one anomalous flow the layout relief reads through (since 2.3.5):
 /// the writer's recorded parent's download whose first packet came at most
 /// that many seconds before the writer's recorded start.
 /// Its engine writes directly in an OS temp root:
@@ -11180,9 +11180,9 @@ mod tests {
         // 1.100, `build/<pkg>/<hash>/out/build_script_build`).
         assert_eq!(shipped.cargo_build_directory, "build");
         assert_eq!(shipped.cargo_install_directory_prefix, "cargo-install");
-        // FP-CI-35 (2.3.5): the manager that drives a `cargo install` target,
-        // exactly these two names: another name is another program whose
-        // registry downloads would read through (round 3, values pinned).
+        // The manager that drives a `cargo install` target, exactly these
+        // two names: another name is another program whose registry
+        // downloads would read through (values pinned).
         assert_eq!(
             shipped.cargo_install_manager_basenames,
             vec!["cargo".to_string(), "cargo.exe".to_string()]
@@ -11498,12 +11498,10 @@ mod tests {
                 + shipped.executable_hash_read_slack_ms
                 <= 20_000
         );
-        // FP-WIN-56 (2.3.5): the parent's fetch read through began at most
-        // this long before the writer started. It covers the nightly drive's
-        // own fetch-and-run (64 s on the promoted entry) and stays minutes,
-        // not a session opened hours earlier. Pinned to the value the
-        // review measured (round 3); the validator bounds a publication to
-        // 600 s.
+        // The parent's fetch read through began at most this long before
+        // the writer started. It covers an installer's own fetch-and-run
+        // (about a minute) and stays minutes, not a session opened hours
+        // earlier. Pinned; the validator bounds a publication to 600 s.
         assert_eq!(shipped.parent_fetch_max_age_secs, 300);
     }
 

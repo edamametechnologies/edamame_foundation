@@ -1,4 +1,4 @@
-//! Review tests of the whitelist learner's ownership policy as the published
+//! Tests of the whitelist learner's ownership policy as the published
 //! params give it: a fact the lists do not hold reads as one owner.
 
 use super::*;
