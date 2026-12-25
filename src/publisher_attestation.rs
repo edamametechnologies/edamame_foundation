@@ -1190,6 +1190,8 @@ mod tests {
             .unwrap();
         let paths = vec![file.to_string_lossy().to_string()];
         let first = attest_binaries_within(&paths, Duration::MAX);
+        // A change time is rounded up to the next millisecond: past it.
+        std::thread::sleep(Duration::from_millis(30));
         let started_ms = now_ms();
         std::thread::sleep(Duration::from_millis(30));
         std::fs::rename(&other, &file).unwrap();
