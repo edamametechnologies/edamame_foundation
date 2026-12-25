@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "note": "Findings per file and code (ci/lint_ratchet.py). Lower them with: python3 ci/lint_ratchet.py update",
+  "severity": "warning",
+  "shellcheck_version": "0.11.0",
+  "actionlint_version": "1.7.12",
+  "shellcheck_total": 0,
+  "shellcheck": {},
+  "actionlint_total": 2,
+  "actionlint": {
+    ".github/workflows/model_updates.yml": {
+      "shellcheck:SC2155": 1
+    },
+    ".github/workflows/tests.yml": {
+      "shellcheck:SC2155": 1
+    }
+  }
+}

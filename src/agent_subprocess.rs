@@ -27,7 +27,9 @@
 
 use crate::agent_visibility::{VisibilityFinding, VisibilitySeverity};
 use crate::agent_visibility_params::{self, CriticalSubprocessClassJSON};
+use crate::vuln_detector_params;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
 // Criticality
@@ -128,6 +130,19 @@ pub fn normalize_process_basename(raw: &str) -> String {
         .unwrap_or(lower)
 }
 
+/// The names a program is looked up under in the catalog: its own, then, for an
+/// interpreter whose name carries its version, the name without the minor one
+/// and the one without any (`python3.12` is `python3`, `perl5.34` is `perl`).
+fn catalog_names(basename: &str) -> Vec<String> {
+    let mut names = vec![basename.to_string()];
+    let stem = vuln_detector_params::script_runtime_stem(basename);
+    if stem != basename && vuln_detector_params::is_script_runtime_basename(stem) {
+        let major = basename.split('.').next().unwrap_or(stem);
+        names.extend([major, stem].map(str::to_string));
+    }
+    names
+}
+
 /// Classify a subprocess by name. Returns the matching class when the
 /// (basename, case-insensitive) name is a known critical subprocess, else
 /// `None`. The catalog is the CloudModel-tunable
@@ -138,74 +153,108 @@ pub fn classify_subprocess(process_name: &str) -> Option<CriticalSubprocessClass
     if base.is_empty() {
         return None;
     }
-    agent_visibility_params::agent_critical_subprocess_catalog()
-        .iter()
-        .find(|c| c.names.iter().any(|n| n.as_str() == base))
-        .map(CriticalSubprocessClass::from_json)
+    class_in(
+        &agent_visibility_params::agent_critical_subprocess_catalog(),
+        &catalog_names(&base),
+    )
+    .map(|(_, class)| CriticalSubprocessClass::from_json(class))
+}
+
+/// The first of `names` that the catalog holds, and its class.
+fn class_in<'a>(
+    catalog: &'a [CriticalSubprocessClassJSON],
+    names: &[String],
+) -> Option<(String, &'a CriticalSubprocessClassJSON)> {
+    names.iter().find_map(|name| {
+        catalog
+            .iter()
+            .find(|class| class.names.contains(name))
+            .map(|class| (name.clone(), class))
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Agent attribution
 // ---------------------------------------------------------------------------
 
-/// Best-effort agent identity needles, checked in order (first match wins).
-/// More specific markers come before generic ones so `claude_desktop` is not
-/// shadowed by `claude_code`'s `.claude` directory marker. Matched against a
-/// pre-lowercased combined lineage identity string.
-const AGENT_IDENTITY_NEEDLES: &[(&str, &str)] = &[
-    // Claude Desktop (Electron app) -- before claude_code's ".claude".
-    ("claude_desktop", "claude_desktop"),
-    ("claude desktop", "claude_desktop"),
-    ("claude.app", "claude_desktop"),
-    // Claude Code's VSIX/extension id is `anthropic.claude-code` (Cursor and
-    // VSCode install it under `.cursor/extensions/anthropic.claude-code-<ver>`
-    // and run the bundled `claude` binary from there), so the specific
-    // extension-id needle MUST precede the generic `anthropic.claude` desktop
-    // marker or every Claude Code plugin subprocess is misattributed to
-    // Claude Desktop (observed on kralizec, 2026-08-31: `gh` calls from a
-    // Claude Code session hosted in Cursor tagged `claude_desktop`).
-    ("anthropic.claude-code", "claude_code"),
-    ("anthropic.claude", "claude_desktop"),
-    // Claude Code (CLI).
-    ("claude-code", "claude_code"),
-    ("claude_code", "claude_code"),
-    ("claudecode", "claude_code"),
-    ("@anthropic-ai/claude-code", "claude_code"),
-    (".claude/", "claude_code"),
-    ("/.claude", "claude_code"),
-    // Cursor.
-    ("cursor_edamame", "cursor"),
-    (".cursor", "cursor"),
-    ("cursor.app", "cursor"),
-    ("/cursor", "cursor"),
-    ("cursor-", "cursor"),
-    // OpenClaw.
-    ("openclaw", "openclaw"),
-    (".openclaw", "openclaw"),
-    // Codex CLI + desktop app (anchored to avoid matching unrelated repos).
-    // `codex.app` / `com.openai.codex` cover the Electron desktop tree;
-    // `.codex` / `codex-cli` cover the shared store and npm CLI binary.
-    ("codex.app", "codex"),
-    ("com.openai.codex", "codex"),
-    ("codex (service)", "codex"),
-    ("codex (renderer)", "codex"),
-    ("codex app-server", "codex"),
-    (".codex", "codex"),
-    ("codex-cli", "codex"),
-    ("openai-codex", "codex"),
-    // Hermes (anchored).
-    (".hermes", "hermes"),
-    ("hermes-agent", "hermes"),
-];
+/// Attribute a (pre-lowercased) lineage identity string to a known agent type
+/// by the published needles (`agent_visibility_params::agent_lineage_needles`),
+/// first match wins: the more specific come first, so Claude Desktop is not
+/// shadowed by Claude Code's `.claude`, nor an extension by the editor whose
+/// directory holds it. Returns `None` when no needle matches (the subprocess
+/// is not attributable to a tracked agent and is excluded from the usage
+/// surface).
+pub fn agent_type_for_identity(identity_lower: &str) -> Option<String> {
+    agent_type_by_needles(
+        identity_lower,
+        &[],
+        &agent_visibility_params::agent_lineage_needles(),
+        &BTreeSet::new(),
+    )
+}
 
-/// Attribute a (pre-lowercased) lineage identity string to a known agent type.
-/// Returns `None` when no needle matches (the subprocess is not attributable to
-/// a tracked agent and is excluded from the usage surface).
-pub fn agent_type_for_identity(identity_lower: &str) -> Option<&'static str> {
-    AGENT_IDENTITY_NEEDLES
+/// `marks` are what the processes of the lineage are, one by one
+/// ([`process_marks`]); a needle written as a mark is compared with them
+/// whole and never looked for in `identity_lower`, which holds argv.
+fn agent_type_by_needles(
+    identity_lower: &str,
+    marks: &[String],
+    needles: &[agent_visibility_params::AgentIdentityNeedleJSON],
+    agents_on_host: &BTreeSet<String>,
+) -> Option<String> {
+    needles
         .iter()
-        .find(|(needle, _)| identity_lower.contains(needle))
-        .map(|(_, agent_type)| *agent_type)
+        .find(|entry| {
+            let needle = entry.needle.as_str();
+            (!entry.with_store || agents_on_host.contains(&entry.agent_type))
+                && if MARKS.iter().any(|mark| needle.starts_with(mark)) {
+                    marks.iter().any(|mark| mark == needle)
+                } else {
+                    identity_lower.contains(needle)
+                }
+        })
+        .map(|entry| entry.agent_type.clone())
+}
+
+const TITLE_MARK: &str = "title:";
+const IMAGE_MARK: &str = "image:";
+const SCRIPT_MARK: &str = "script:";
+const MARKS: [&str; 3] = [TITLE_MARK, IMAGE_MARK, SCRIPT_MARK];
+
+/// What one process is, for the needles compared whole: its image's file name
+/// and, for a runtime, the title its program gave itself in place of its
+/// command line, or the script it runs. Both forms of one program are met: the
+/// command line is read once, before or after the program named itself. Where
+/// it was not read, the process's name is the title when it is not the image's
+/// (Linux shows it there too).
+fn process_marks(
+    name: &str,
+    path: &str,
+    argv: &[String],
+    title_runtimes: &[String],
+) -> Vec<String> {
+    let image = normalize_process_basename(if path.is_empty() { name } else { path });
+    if image.is_empty() {
+        return Vec::new();
+    }
+    let mut marks = vec![format!("{IMAGE_MARK}{image}")];
+    if title_runtimes.contains(&image) {
+        let mut title = argv.join(" ").trim().to_ascii_lowercase();
+        if title.is_empty() {
+            title = name.trim().to_ascii_lowercase();
+        }
+        if normalize_process_basename(&title) != image {
+            marks.push(format!("{TITLE_MARK}{title}"));
+        }
+        // The link npm makes for a package's program (`<prefix>/bin/<name>`,
+        // `node_modules/.bin/<name>`) names it by its directory and its name.
+        let script = argv.get(1).map(|script| script.trim().to_ascii_lowercase());
+        let mut parts = script.iter().flat_map(|script| script.rsplit(['/', '\\']));
+        if let (Some(file), Some(directory)) = (parts.next(), parts.next()) {
+            marks.push(format!("{SCRIPT_MARK}{directory}/{file}"));
+        }
+    }
+    marks
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +272,11 @@ pub struct SubprocessInput {
     pub grandparent_process_name: String,
     pub grandparent_process_path: String,
     pub parent_script_path: String,
+    pub grandparent_script_path: String,
+    /// The ancestors' argv, read for the title a program gave itself
+    /// ([`process_marks`]) and never kept in an observation.
+    pub parent_command: Vec<String>,
+    pub grandparent_command: Vec<String>,
     /// Full argv of the subprocess (joined + truncated for display).
     pub command: Vec<String>,
     pub pid: u32,
@@ -236,7 +290,55 @@ pub struct SubprocessInput {
 }
 
 impl SubprocessInput {
-    /// Combined lowercase lineage identity used for agent attribution.
+    /// The names the program may stand under in the catalog, in the order they
+    /// are looked up: the process name, then the executable's where the
+    /// process was started under that one and shows another. On Linux the
+    /// process name is that of its main thread, which a runtime may set: Node
+    /// 24 calls it `MainThread`. The process name comes first because a script
+    /// started by its interpreter line is called by its own name there (`pip`,
+    /// run by `python3.12`). A program that gave itself a title has it in its
+    /// argv too, and is not looked up as its runtime. A FIM-sourced `command`
+    /// is the touched file, so there the process name stands alone.
+    fn program_basenames(&self) -> Vec<String> {
+        let name = normalize_process_basename(&self.process_name);
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let image = normalize_process_basename(&self.process_path);
+        let started_as_image = self.source != "fim"
+            && self
+                .command
+                .first()
+                .is_some_and(|argv0| normalize_process_basename(argv0) == image);
+        let mut names = catalog_names(&name);
+        if started_as_image && !image.is_empty() && name != image {
+            names.extend(catalog_names(&image));
+        }
+        names
+    }
+
+    /// The agent the lineage belongs to: by its paths, names and argv, then by
+    /// what the process and its parent are, and only then by the script the
+    /// grandparent runs and by what the grandparent is.
+    fn agent_type(
+        &self,
+        needles: &[agent_visibility_params::AgentIdentityNeedleJSON],
+        title_runtimes: &[String],
+        agents_on_host: &BTreeSet<String>,
+    ) -> Option<String> {
+        let [own, parent, grandparent] = self.marks(title_runtimes);
+        let script = self.grandparent_script_path.to_ascii_lowercase();
+        [
+            (self.identity_lower(), Vec::new()),
+            (String::new(), [own, parent].concat()),
+            (script, grandparent),
+        ]
+        .iter()
+        .find_map(|(text, marks)| agent_type_by_needles(text, marks, needles, agents_on_host))
+    }
+
+    /// Combined lowercase lineage identity used for agent attribution. The
+    /// grandparent's script is not in it ([`Self::agent_type`]).
     fn identity_lower(&self) -> String {
         let mut s = String::new();
         for part in [
@@ -264,6 +366,30 @@ impl SubprocessInput {
             }
         }
         s.to_ascii_lowercase()
+    }
+
+    /// The marks of the process, its parent and its grandparent.
+    fn marks(&self, title_runtimes: &[String]) -> [Vec<String>; 3] {
+        // A FIM-sourced `command` is the touched file, not argv.
+        let own: &[String] = if self.source == "fim" {
+            &[]
+        } else {
+            &self.command
+        };
+        [
+            (&self.process_name, &self.process_path, own),
+            (
+                &self.parent_process_name,
+                &self.parent_process_path,
+                &self.parent_command,
+            ),
+            (
+                &self.grandparent_process_name,
+                &self.grandparent_process_path,
+                &self.grandparent_command,
+            ),
+        ]
+        .map(|(name, path, argv)| process_marks(name, path, argv, title_runtimes))
     }
 
     /// Destination host (domain or IP, port stripped) or `"local"`.
@@ -444,6 +570,16 @@ pub fn redact_observation_commands(observations: &mut [AgentSubprocessObservatio
 pub fn build_subprocess_observations(
     inputs: &[SubprocessInput],
 ) -> Vec<AgentSubprocessObservation> {
+    build_subprocess_observations_on_host(inputs, &BTreeSet::new())
+}
+
+/// [`build_subprocess_observations`] on a host that has the own store of
+/// `agents_on_host`: a needle that asks for it (a bare title or file name)
+/// counts for these agents and for no other.
+pub fn build_subprocess_observations_on_host(
+    inputs: &[SubprocessInput],
+    agents_on_host: &BTreeSet<String>,
+) -> Vec<AgentSubprocessObservation> {
     use std::collections::BTreeMap;
 
     // dedup key -> accumulating observation
@@ -452,23 +588,16 @@ pub fn build_subprocess_observations(
     // Load the CloudModel catalog once for the whole batch (names are
     // pre-lowercased by `CveDetectionParams::new_from_json`).
     let catalog = agent_visibility_params::agent_critical_subprocess_catalog();
+    let needles = agent_visibility_params::agent_lineage_needles();
+    let title_runtimes = agent_visibility_params::agent_title_runtimes();
 
     for input in inputs {
-        let proc_base = normalize_process_basename(&input.process_name);
-        if proc_base.is_empty() {
+        let Some((proc_base, class)) = class_in(&catalog, &input.program_basenames()) else {
             continue;
-        }
-        let class = match catalog
-            .iter()
-            .find(|c| c.names.iter().any(|n| n.as_str() == proc_base))
-        {
-            Some(c) => c,
-            None => continue,
         };
         let criticality = SubprocessCriticality::from_label(&class.criticality);
-        let agent_type = match agent_type_for_identity(&input.identity_lower()) {
-            Some(a) => a.to_string(),
-            None => continue,
+        let Some(agent_type) = input.agent_type(&needles, &title_runtimes, agents_on_host) else {
+            continue;
         };
         let dest_host = input.dest_host();
         let key = format!(
@@ -810,6 +939,9 @@ mod tests {
             grandparent_process_name: String::new(),
             grandparent_process_path: String::new(),
             parent_script_path: String::new(),
+            grandparent_script_path: String::new(),
+            parent_command: Vec::new(),
+            grandparent_command: Vec::new(),
             command: vec![process.to_string(), "host".to_string()],
             pid: 100,
             parent_pid: 1,
@@ -818,6 +950,24 @@ mod tests {
             session_uid: Some("uid-1".to_string()),
             observed_at: chrono::Utc::now(),
         }
+    }
+
+    /// The command of a file event is the file touched: a file named like an
+    /// agent's title makes nobody that agent.
+    #[test]
+    fn a_touched_file_is_no_title() {
+        let on_host = BTreeSet::from(["pi".to_string()]);
+        let agent_of = |source: &str| {
+            let touched = SubprocessInput {
+                source: source.to_string(),
+                command: vec!["pi".to_string()],
+                ..input("node", "/usr/bin/bash", None)
+            };
+            let needles = agent_visibility_params::agent_lineage_needles();
+            touched.agent_type(&needles, &["node".to_string()], &on_host)
+        };
+        assert_eq!(agent_of("session").as_deref(), Some("pi"));
+        assert_eq!(agent_of("fim"), None);
     }
 
     #[test]
@@ -842,61 +992,409 @@ mod tests {
             classify_subprocess("git").unwrap().criticality,
             SubprocessCriticality::Routine
         );
-        assert!(classify_subprocess("ls").is_none());
+        // An interpreter's file may carry its version.
+        for (name, listed) in [
+            ("python3.12", "python3"),
+            ("Python3.14.exe", "python3"),
+            ("python2.7", "python"),
+            ("perl5.34", "perl"),
+            ("node22", "node"),
+        ] {
+            let class = classify_subprocess(name).expect(name);
+            assert_eq!(class.category, "interpreter", "{name}");
+            let run = SubprocessInput {
+                process_path: format!("/opt/tools/{name}"),
+                ..input(name, "/home/me/.claude/local/claude", None)
+            };
+            let filed = build_subprocess_observations(&[run]);
+            assert_eq!(filed[0].process_name, listed, "{name}");
+        }
+        for name in ["ls", "java17", "ssh2", "python-config3"] {
+            assert!(classify_subprocess(name).is_none(), "{name}");
+        }
         assert!(classify_subprocess("").is_none());
+    }
+
+    /// The grandparent's script and what the grandparent is count where nothing
+    /// nearer names an agent.
+    #[test]
+    fn what_is_nearer_than_the_grandparents_script_names_the_agent() {
+        let node = "/usr/local/bin/node";
+        let below = |parent: &str, script: &str| SubprocessInput {
+            grandparent_process_name: "node".to_string(),
+            grandparent_process_path: node.to_string(),
+            grandparent_command: vec![node.to_string(), script.to_string()],
+            grandparent_script_path: script.to_string(),
+            ..input("curl", parent, Some("example.com:443"))
+        };
+        let hook = "/home/me/.claude/hooks/run.js";
+        let codex = "/home/me/.codex/bin/codex";
+        let image = "/usr/local/bin/codex";
+        for (parent, script, on_host, agent) in [
+            (codex, hook, None, Some("codex")),
+            (image, hook, Some("codex"), Some("codex")),
+            (image, hook, None, Some("claude_code")),
+            ("/bin/bash", hook, None, Some("claude_code")),
+            (codex, "/usr/local/bin/pi", Some("pi"), Some("codex")),
+            ("/bin/bash", "/usr/local/bin/pi", Some("pi"), Some("pi")),
+            ("/bin/bash", "/usr/local/bin/pi", None, None),
+        ] {
+            let on_host = Vec::from_iter(on_host);
+            let named = agent_on(below(parent, script), &on_host);
+            assert_eq!(named.as_deref(), agent, "{parent} {script} {on_host:?}");
+        }
+        let below_codex = SubprocessInput {
+            grandparent_process_path: image.to_string(),
+            ..input("curl", "/usr/local/bin/pi", None)
+        };
+        let named = agent_on(below_codex, &["codex", "pi"]);
+        assert_eq!(named.as_deref(), Some("pi"));
+    }
+
+    /// The process name of a Node 24 on Linux is its main thread's.
+    #[test]
+    fn a_runtime_that_names_its_main_thread_is_still_the_program() {
+        let node = |name: &str, argv0: &str| {
+            let mut i = input(
+                "node",
+                "/home/me/.claude/local/claude",
+                Some("example.com:443"),
+            );
+            i.process_name = name.to_string();
+            i.process_path = "/usr/local/bin/node".to_string();
+            i.command = vec![argv0.to_string(), "scripts/check.cjs".to_string()];
+            i
+        };
+        let programs = |i: SubprocessInput| -> Vec<(String, String)> {
+            build_subprocess_observations(&[i])
+                .into_iter()
+                .map(|o| (o.agent_type, o.process_name))
+                .collect()
+        };
+        let filed = vec![("claude_code".to_string(), "node".to_string())];
+        assert_eq!(programs(node("node", "node")), filed);
+        assert_eq!(programs(node("MainThread", "node")), filed);
+        assert_eq!(programs(node("MainThread", "/usr/local/bin/node")), filed);
+        // A title is in argv too: the program is what it calls itself.
+        assert!(programs(node("some-server", "some-server")).is_empty());
+        // The name a program was started under stands where the file has another.
+        let mut shell = node("sh", "sh");
+        shell.process_path = "/usr/bin/dash".to_string();
+        assert_eq!(shell.program_basenames(), ["sh"]);
+        // A file event has no argv.
+        let mut written = node("MainThread", "/usr/local/bin/node");
+        written.source = "fim".to_string();
+        assert_eq!(written.program_basenames(), ["mainthread"]);
+        // A script started by its interpreter line keeps the class of its own
+        // name, whatever the interpreter's file is called.
+        for (name, interpreter) in [("pip", "/usr/bin/python3.12"), ("brew", "/bin/bash")] {
+            let mut script = node(name, interpreter);
+            script.process_path = interpreter.to_string();
+            let kept = vec![("claude_code".to_string(), name.to_string())];
+            assert_eq!(programs(script), kept);
+        }
     }
 
     #[test]
     fn attribute_known_agents() {
+        let agent = |identity: &str| agent_type_for_identity(identity);
         assert_eq!(
-            agent_type_for_identity("/users/me/.cursor/extensions/foo node"),
-            Some("cursor")
+            agent("/users/me/.cursor/extensions/foo node"),
+            Some("cursor".to_string())
         );
         assert_eq!(
-            agent_type_for_identity("/users/me/.claude/projects node claude-code"),
-            Some("claude_code")
+            agent("/users/me/.claude/projects node claude-code"),
+            Some("claude_code".to_string())
         );
         assert_eq!(
-            agent_type_for_identity("/applications/claude.app/contents/macos/claude"),
-            Some("claude_desktop")
+            agent("/applications/claude.app/contents/macos/claude"),
+            Some("claude_desktop".to_string())
         );
         // Claude Code hosted as the Cursor/VSCode extension: the extension id
         // contains `anthropic.claude` but MUST attribute to claude_code, not
         // claude_desktop (regression: gh calls from a plugin-hosted session).
         assert_eq!(
-            agent_type_for_identity(
+            agent(
                 "/opt/homebrew/bin/gh zsh /bin/zsh /users/me/.cursor/extensions/anthropic.claude-code-2.1.251-darwin-arm64/resources/native-binary/claude"
             ),
-            Some("claude_code")
+            Some("claude_code".to_string())
         );
         // A genuine Claude Desktop marker still lands on claude_desktop.
         assert_eq!(
-            agent_type_for_identity("/library/application support/com.anthropic.claude/vm/agent"),
-            Some("claude_desktop")
+            agent("/library/application support/com.anthropic.claude/vm/agent"),
+            Some("claude_desktop".to_string())
         );
         assert_eq!(
-            agent_type_for_identity("/home/me/.openclaw/plugins/edamame"),
-            Some("openclaw")
+            agent("/home/me/.openclaw/plugins/edamame"),
+            Some("openclaw".to_string())
         );
         assert_eq!(
-            agent_type_for_identity("/applications/codex.app/contents/macos/codex"),
-            Some("codex")
+            agent("/applications/codex.app/contents/macos/codex"),
+            Some("codex".to_string())
         );
         assert_eq!(
-            agent_type_for_identity(
+            agent(
                 "/applications/codex.app/contents/frameworks/codex (service).app/contents/macos/codex (service)"
             ),
-            Some("codex")
+            Some("codex".to_string())
         );
         assert_eq!(
-            agent_type_for_identity("/users/me/.local/bin/codex-cli"),
-            Some("codex")
+            agent("/users/me/.local/bin/codex-cli"),
+            Some("codex".to_string())
         );
         assert_eq!(
-            agent_type_for_identity("/users/me/.codex/sessions/rollout.jsonl"),
-            Some("codex")
+            agent("/users/me/.codex/sessions/rollout.jsonl"),
+            Some("codex".to_string())
         );
-        assert_eq!(agent_type_for_identity("/usr/bin/ssh /bin/bash"), None);
+        assert_eq!(agent("/usr/bin/ssh /bin/bash"), None);
+    }
+
+    /// Cline, Paseo and Pi by their package, their application or their
+    /// store, wherever they are installed.
+    #[test]
+    fn attribute_cline_paseo_and_pi() {
+        for (identity, agent) in [
+            ("/usr/lib/node_modules/cline/bin/.cline", "cline"),
+            ("/usr/lib/node_modules/@cline/cli-linux-x64/bin/cline", "cline"),
+            ("c:\\users\\me\\appdata\\roaming\\npm\\node_modules\\cline\\bin\\cline.exe", "cline"),
+            // The extension under an editor whose own directory holds it.
+            (
+                "node /users/me/.cursor/extensions/saoudrizwan.claude-dev-4.1.30/dist/x.js",
+                "cline",
+            ),
+            (
+                "/bin/zsh /applications/paseo.app/contents/macos/paseo",
+                "paseo",
+            ),
+            (
+                "node /usr/lib/node_modules/@getpaseo/server/dist/scripts/supervisor.js",
+                "paseo",
+            ),
+            (
+                "node /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+                "pi",
+            ),
+            (
+                "node c:\\users\\me\\node_modules\\@mariozechner\\pi-coding-agent\\dist\\cli.js",
+                "pi",
+            ),
+            ("/home/me/.pi/agent/bin/rg", "pi"),
+            // An agent that Paseo runs is that agent.
+            (
+                "/home/me/.local/bin/claude claude-code /applications/paseo.app/contents/macos/paseo",
+                "claude_code",
+            ),
+        ] {
+            assert_eq!(
+                agent_type_for_identity(identity).as_deref(),
+                Some(agent),
+                "{identity}"
+            );
+        }
+    }
+
+    /// `pi` is two letters: no name that merely holds them is Pi's.
+    #[test]
+    fn names_that_hold_pi_or_cline_are_not_the_agents() {
+        for identity in [
+            "/usr/bin/pip install requests",
+            "/home/me/.local/bin/pipx /home/me/.local/pipx/venvs/black/bin/python",
+            "/home/pi/bin/backup.sh",
+            "/home/pi/raspberry-pi/tools/flash /bin/bash",
+            "/opt/api/server /opt/api/bin/run",
+            "/home/me/projects/pi/build.sh /home/me/projects/pi",
+            "/home/me/.pip/pip.conf",
+            "/home/me/.pip/agent/run",
+            "/usr/bin/pi",
+            "curl title:pi image:pi script:bin/pi",
+            "/home/me/src/decline/run.sh",
+            "/home/me/src/incline-tools/bin/tool",
+            "c:\\tools\\pi.exe",
+        ] {
+            assert_eq!(agent_type_for_identity(identity), None, "{identity}");
+        }
+    }
+
+    /// One command started by a program: `argv` as the host shows it, which
+    /// for a program that named itself is only that name.
+    fn started_by(name: &str, path: &str, argv: &[&str]) -> SubprocessInput {
+        SubprocessInput {
+            parent_process_name: name.to_string(),
+            parent_process_path: path.to_string(),
+            parent_command: argv.iter().map(|a| a.to_string()).collect(),
+            ..input("curl", "", Some("example.com:443"))
+        }
+    }
+
+    fn agent_on(input: SubprocessInput, agents_on_host: &[&str]) -> Option<String> {
+        let agents_on_host = agents_on_host.iter().map(|a| a.to_string()).collect();
+        build_subprocess_observations_on_host(&[input], &agents_on_host)
+            .into_iter()
+            .next()
+            .map(|observation| observation.agent_type)
+    }
+
+    /// Pi and Paseo replace their command line with a title, and the
+    /// standalone Pi is a file named `pi`: no path of theirs is left to find.
+    #[test]
+    fn a_titled_or_bare_named_agent_is_recognized_where_its_store_is() {
+        let node = "/usr/local/bin/node";
+        for (input, agent) in [
+            // macOS keeps the image's name, Linux shows the title there too.
+            (started_by("node", node, &["pi"]), "pi"),
+            (started_by("pi", node, &["pi", "", ""]), "pi"),
+            (started_by("pi", node, &[]), "pi"),
+            (started_by("pi-rpc", node, &["pi-rpc"]), "pi"),
+            // The same program, its command line read before it named itself.
+            (
+                started_by("node", node, &["node", "/usr/local/bin/pi", "-p", "x"]),
+                "pi",
+            ),
+            (
+                started_by("pi", node, &["node", "/srv/node_modules/.bin/pi"]),
+                "pi",
+            ),
+            (started_by("pi", "/home/me/tools/pi/pi", &["pi"]), "pi"),
+            (
+                started_by("pi.exe", "C:\\tools\\pi\\pi.exe", &["pi.exe", "-p", "x"]),
+                "pi",
+            ),
+            (
+                started_by("codex", "/opt/homebrew/bin/codex", &["codex", "exec", "x"]),
+                "codex",
+            ),
+            (started_by("Paseo Daemon", node, &["Paseo Daemon"]), "paseo"),
+            (started_by("node", node, &["Paseo", "Supervisor"]), "paseo"),
+        ] {
+            assert_eq!(
+                agent_on(input.clone(), &[agent]).as_deref(),
+                Some(agent),
+                "{input:?}"
+            );
+            assert_eq!(agent_on(input.clone(), &[]), None, "no store: {input:?}");
+            let other = if agent == "pi" { "paseo" } else { "pi" };
+            assert_eq!(agent_on(input.clone(), &[other]), None, "{input:?}");
+        }
+    }
+
+    /// The store of Pi on the host makes no other program Pi's.
+    #[test]
+    fn other_names_stay_unattributed_where_pi_is_installed() {
+        let node = "/usr/local/bin/node";
+        for input in [
+            started_by("pip", "/usr/bin/pip", &["pip"]),
+            started_by("api", "/opt/api/api", &["api"]),
+            started_by("node", node, &["node", "pi"]),
+            started_by("node", node, &["node", "/home/me/src/pi/server.js"]),
+            started_by("node", node, &["node", "/home/me/src/pi"]),
+            started_by("node", node, &["node", "/usr/local/bin/pip"]),
+            started_by("node", node, &["node", "--eval", "/usr/local/bin/pi"]),
+            started_by("python3", "/usr/bin/python3", &["python3", "/usr/bin/pi"]),
+            // Only a runtime's program names itself this way.
+            started_by("pi", "/usr/bin/python3", &["pi"]),
+            started_by("bash", "/bin/bash", &["pi"]),
+            started_by("raspberry-pi", node, &["raspberry-pi"]),
+            started_by("codex-reader", "/opt/books/codex-reader", &["codex-reader"]),
+            started_by("node", node, &["node", "/home/me/src/openai/codex/run.js"]),
+            // A command line cannot name an agent by writing a mark.
+            SubprocessInput {
+                command: ["curl", "title:pi", "image:pi", "script:bin/pi"]
+                    .map(String::from)
+                    .to_vec(),
+                ..started_by("bash", "/bin/bash", &["bash"])
+            },
+        ] {
+            assert_eq!(
+                agent_on(input.clone(), &["pi", "paseo", "codex"]),
+                None,
+                "{input:?}"
+            );
+        }
+    }
+
+    /// The agent that did the work, not the one that started it.
+    #[test]
+    fn what_paseo_starts_is_that_agents() {
+        let node = "/usr/local/bin/node";
+        let under_paseo = |input: SubprocessInput| SubprocessInput {
+            grandparent_process_name: "Paseo Daemon".to_string(),
+            grandparent_process_path: node.to_string(),
+            grandparent_command: vec!["Paseo Daemon".to_string()],
+            ..input
+        };
+        let all = ["claude_code", "paseo", "pi"];
+        assert_eq!(
+            agent_on(under_paseo(started_by("pi", node, &["pi"])), &all).as_deref(),
+            Some("pi")
+        );
+        assert_eq!(
+            agent_on(
+                under_paseo(started_by(
+                    "claude",
+                    "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude",
+                    &["claude"]
+                )),
+                &all
+            )
+            .as_deref(),
+            Some("claude_code")
+        );
+        // Codex 0.179 as npm installs it: its command line names no store.
+        for path in [
+            "/usr/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            "C:\\npm\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+        ] {
+            let codex = started_by("codex", path, &[path, "app-server", "-c"]);
+            assert_eq!(
+                agent_on(under_paseo(codex.clone()), &all).as_deref(),
+                Some("codex"),
+                "{path}"
+            );
+            assert_eq!(agent_on(codex, &[]).as_deref(), Some("codex"), "{path}");
+        }
+        // A shell of Paseo's own terminal.
+        assert_eq!(
+            agent_on(
+                under_paseo(started_by("bash", "/bin/bash", &["bash"])),
+                &all
+            )
+            .as_deref(),
+            Some("paseo")
+        );
+    }
+
+    /// A shell stands between the agent and the command: the script the
+    /// grandparent runs names the agent as the parent's does.
+    #[test]
+    fn the_script_of_the_grandparent_names_the_agent() {
+        let node = "C:\\Program Files\\nodejs\\node.exe";
+        let script = "C:\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js";
+        let input = SubprocessInput {
+            grandparent_process_name: "node.exe".to_string(),
+            grandparent_process_path: node.to_string(),
+            grandparent_command: vec![node.to_string(), script.to_string()],
+            grandparent_script_path: script.to_string(),
+            ..started_by(
+                "bash.exe",
+                "C:\\Program Files\\Git\\bin\\bash.exe",
+                &["bash.exe", "-c"],
+            )
+        };
+        assert_eq!(agent_on(input, &[]).as_deref(), Some("pi"));
+
+        // A command typed in a terminal of Paseo 0.22.3, on Linux and Windows.
+        for script in [
+            "/home/me/.paseo/terminal-worker/0.22.3-a3e719d2cb2e/terminal-worker.mjs",
+            "C:\\Users\\me\\.paseo\\terminal-worker\\0.22.3-a3e719d2cb2e\\terminal-worker.mjs",
+        ] {
+            let input = SubprocessInput {
+                grandparent_process_name: "node".to_string(),
+                grandparent_process_path: "/usr/local/bin/node".to_string(),
+                grandparent_script_path: script.to_string(),
+                ..started_by("sh", "/usr/bin/dash", &["/bin/sh"])
+            };
+            assert_eq!(agent_on(input, &[]).as_deref(), Some("paseo"), "{script}");
+        }
     }
 
     #[test]

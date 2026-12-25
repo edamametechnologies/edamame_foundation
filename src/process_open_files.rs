@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 pub const MAX_PROCESSES: usize = 1024;
 
 /// Time spent enumerating per batch; the processes left are reported as
-/// `truncated`. Below the helper order's 45 s timeout.
+/// `truncated`. Below the helper order's 45 s timeout. Each process is
+/// given a share of what is left (what is left, divided by the processes
+/// left), and a process its share does not cover reads partial
+/// (`flodbadd::open_files::read_open_files_fresh_by`, Linux).
 pub const MEASUREMENT_BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,16 +49,24 @@ pub struct ProcessOpenFiles {
     /// behind an I/O pending on the file, the handles left once the read
     /// spent `flodbadd::open_files::NAME_QUERY_PROCESS_BUDGET` or while a
     /// query of the process waited, and those not asked at the host-wide
-    /// ceiling). Above 0, `files` is partial: the files of those handles
-    /// were not measured, never "not held". A missing field (a sender that
-    /// predates it) reads as `None`: that sender waited on every name query
-    /// instead.
+    /// ceiling; on Linux, the descriptors whose holding was not decided,
+    /// whose paths are in `files` and `files_without_read`). Above 0, `files`
+    /// is partial: those handles were not measured, never "not held". A
+    /// missing field (a sender that predates it) reads as `None`: that sender
+    /// waited on every name query instead.
     pub unanswered_names: Option<u32>,
+    /// Of `files`, those the process was not shown to hold through a
+    /// descriptor opened to read the file's content, each once, sorted
+    /// (`flodbadd::open_files::OpenFilesRead::without_read`). The detector
+    /// reads them as open files of the process; the content scan does not
+    /// read them. A missing field (a sender that predates it) reads as
+    /// `None`: the scan reads none of the process's files.
+    pub files_without_read: Option<Vec<String>>,
 }
 
 /// The name queries of the reader that measured a batch
-/// (`flodbadd::open_files::name_queries_*`). All 0 where naming a file does
-/// not wait on its I/O (Linux, macOS).
+/// (`flodbadd::open_files::name_queries_*`), on Linux its walks of a
+/// descriptor's path. All 0 on macOS.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameQueryCounts {
     /// Queries given up on that still waited when the batch ended, each
@@ -97,6 +108,12 @@ pub struct ProcessOpenFilesBatch {
     /// The reader's name queries when the batch ended. A missing field (a
     /// sender that predates it) reads as `None`: unknown.
     pub name_queries: Option<NameQueryCounts>,
+    /// Whether the reader's kernel prints no inode or mount in a
+    /// descriptor's fdinfo record
+    /// (`flodbadd::open_files::kernel_hides_descriptor_inodes`), named here
+    /// by the side that measures; `Some(false)` where it does not apply. A
+    /// missing field (a sender that predates it) reads as `None`: unknown.
+    pub read_mode_hidden_by_kernel: Option<bool>,
 }
 
 /// Read the open files of each pid now, bypassing the per-pid cache the
@@ -118,9 +135,10 @@ pub fn collect_process_open_files(pids: &[u32], lock_material: &[String]) -> Pro
     let mut batch = collect_with(
         &measured,
         MEASUREMENT_BUDGET,
-        flodbadd::open_files::read_open_files_fresh,
+        flodbadd::open_files::read_open_files_fresh_by,
         read_occupant,
     );
+    batch.read_mode_hidden_by_kernel = Some(flodbadd::open_files::kernel_hides_descriptor_inodes());
     let capped_in_batch = batch
         .name_queries
         .map_or(0, |counts| counts.capped_in_batch);
@@ -218,10 +236,12 @@ fn agreed_occupant(before: Option<Occupant>, after: Occupant) -> Occupant {
     }
 }
 
+/// The open files of each pid, `read` given the moment each process's read
+/// must end: its share of what is left of `budget`.
 fn collect_with(
     pids: &[u32],
     budget: Duration,
-    mut read: impl FnMut(u32) -> OpenFilesRead,
+    mut read: impl FnMut(u32, Instant) -> OpenFilesRead,
     mut occupant: impl FnMut(u32) -> Occupant,
 ) -> ProcessOpenFilesBatch {
     let mut seen: HashSet<u32> = HashSet::new();
@@ -240,6 +260,7 @@ fn collect_with(
             requested: Some(unique.len()),
             lock_holders: HashMap::new(),
             name_queries: Some(NameQueryCounts::default()),
+            read_mode_hidden_by_kernel: None,
         };
     }
 
@@ -252,17 +273,23 @@ fn collect_with(
     let mut processes = Vec::new();
     let mut read_count = 0usize;
     let mut capped_in_batch: u32 = 0;
-    for pid in measured {
-        if started.elapsed() >= budget {
+    for (index, pid) in measured.iter().enumerate() {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
             truncated = true;
             break;
         }
         read_count += 1;
+        // At least one process is left (this one): the share is never
+        // divided by zero.
+        let processes_left = u32::try_from(measured.len() - index).unwrap_or(u32::MAX);
+        let deadline = Instant::now() + left / processes_left;
         let OpenFilesRead {
             paths,
             unanswered,
             capped,
-        } = read(*pid);
+            without_read,
+        } = read(*pid, deadline);
         capped_in_batch = capped_in_batch.saturating_add(u32::try_from(capped).unwrap_or(u32::MAX));
         if !paths.is_empty() || unanswered > 0 {
             processes.push(ProcessOpenFiles {
@@ -271,6 +298,7 @@ fn collect_with(
                 start_ms: None,
                 image_path: None,
                 unanswered_names: Some(u32::try_from(unanswered).unwrap_or(u32::MAX)),
+                files_without_read: Some(without_read),
             });
         }
     }
@@ -290,6 +318,7 @@ fn collect_with(
             capped_in_batch,
             ..NameQueryCounts::default()
         }),
+        read_mode_hidden_by_kernel: None,
     }
 }
 
@@ -307,7 +336,7 @@ mod tests {
         let batch = collect_with(
             &[7, 0, 7, 9],
             MEASUREMENT_BUDGET,
-            |pid| {
+            |pid, _| {
                 asked.push(pid);
                 if pid == 7 {
                     complete(vec!["/home/user/.ssh/id_ed25519".to_string()])
@@ -327,12 +356,14 @@ mod tests {
                     start_ms: None,
                     image_path: None,
                     unanswered_names: Some(0),
+                    files_without_read: Some(Vec::new()),
                 }],
                 truncated: false,
                 measured: Some(2),
                 requested: Some(2),
                 lock_holders: HashMap::new(),
                 name_queries: Some(NameQueryCounts::default()),
+                read_mode_hidden_by_kernel: None,
             }
         );
     }
@@ -342,7 +373,7 @@ mod tests {
         let batch = collect_with(
             &[1, 2, 3],
             Duration::ZERO,
-            |_| complete(vec!["/x".to_string()]),
+            |_, _| complete(vec!["/x".to_string()]),
             |_| Occupant::default(),
         );
         assert!(batch.processes.is_empty());
@@ -362,7 +393,7 @@ mod tests {
         let batch = collect_with(
             &pids,
             MEASUREMENT_BUDGET,
-            |_| {
+            |_, _| {
                 count += 1;
                 complete(Vec::new())
             },
@@ -383,6 +414,7 @@ mod tests {
                 start_ms: Some(1_794_839_456_000),
                 image_path: Some("C:\\Program Files\\Tool\\tool.exe".to_string()),
                 unanswered_names: Some(2),
+                files_without_read: Some(vec!["C:\\Users\\u\\AppData\\Local\\x.db".to_string()]),
             }],
             truncated: true,
             measured: Some(1),
@@ -397,6 +429,7 @@ mod tests {
                 capped_total: 5,
                 capped_in_batch: 2,
             }),
+            read_mode_hidden_by_kernel: Some(true),
         };
         let json = serde_json::to_string(&batch).unwrap();
         assert_eq!(
@@ -429,7 +462,7 @@ mod tests {
         let batch = collect_with(
             &[11, 12, 13, 14],
             MEASUREMENT_BUDGET,
-            |_| complete(vec!["/Library/Keychains/system-keychain-2.db".to_string()]),
+            |_, _| complete(vec!["/Library/Keychains/system-keychain-2.db".to_string()]),
             |pid| readings.get_mut(&pid).unwrap().remove(0),
         );
         assert!(readings.values().all(Vec::is_empty), "two readings each");
@@ -453,7 +486,49 @@ mod tests {
         assert_eq!(batch.processes[0].start_ms, None);
         assert_eq!(batch.processes[0].image_path, None);
         assert_eq!(batch.processes[0].unanswered_names, None);
+        assert_eq!(batch.processes[0].files_without_read, None);
         assert_eq!(batch.name_queries, None);
+        assert_eq!(batch.read_mode_hidden_by_kernel, None);
+    }
+
+    /// The files a process held through no descriptor opened
+    /// for reading are reported apart, and only for that process; its
+    /// files stay listed whole for the detector.
+    #[test]
+    fn the_files_held_without_read_are_reported_apart() {
+        let batch = collect_with(
+            &[41, 42],
+            MEASUREMENT_BUDGET,
+            |pid, _| match pid {
+                41 => OpenFilesRead {
+                    paths: vec![
+                        "/etc/ssh/ssh_host_ed25519_key".to_string(),
+                        "/x".to_string(),
+                    ],
+                    unanswered: 0,
+                    capped: 0,
+                    without_read: vec!["/etc/ssh/ssh_host_ed25519_key".to_string()],
+                },
+                _ => complete(vec!["/y".to_string()]),
+            },
+            |_| Occupant::default(),
+        );
+        let reported: Vec<(u32, usize, Option<Vec<String>>)> = batch
+            .processes
+            .iter()
+            .map(|p| (p.pid, p.files.len(), p.files_without_read.clone()))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                (
+                    41,
+                    2,
+                    Some(vec!["/etc/ssh/ssh_host_ed25519_key".to_string()])
+                ),
+                (42, 1, Some(Vec::new())),
+            ]
+        );
     }
 
     /// A process some of whose handles went unnamed is reported, with their
@@ -464,16 +539,18 @@ mod tests {
         let batch = collect_with(
             &[21, 22, 23],
             MEASUREMENT_BUDGET,
-            |pid| match pid {
+            |pid, _| match pid {
                 21 => OpenFilesRead {
                     paths: vec!["C:\\Users\\u\\.ssh\\id_ed25519".to_string()],
                     unanswered: 1,
                     capped: 0,
+                    without_read: Vec::new(),
                 },
                 22 => OpenFilesRead {
                     paths: Vec::new(),
                     unanswered: 3,
                     capped: 0,
+                    without_read: Vec::new(),
                 },
                 _ => complete(Vec::new()),
             },
@@ -496,17 +573,19 @@ mod tests {
         let batch = collect_with(
             &[31, 32, 33],
             MEASUREMENT_BUDGET,
-            |pid| match pid {
+            |pid, _| match pid {
                 31 => complete(vec!["C:\\Users\\u\\a.txt".to_string()]),
                 32 => OpenFilesRead {
                     paths: Vec::new(),
                     unanswered: 4,
                     capped: 4,
+                    without_read: Vec::new(),
                 },
                 _ => OpenFilesRead {
                     paths: Vec::new(),
                     unanswered: 3,
                     capped: 2,
+                    without_read: Vec::new(),
                 },
             },
             |_| Occupant::default(),
@@ -534,7 +613,7 @@ mod tests {
         let batch = collect_with(
             &[own],
             MEASUREMENT_BUDGET,
-            flodbadd::open_files::read_open_files_fresh,
+            flodbadd::open_files::read_open_files_fresh_by,
             read_occupant,
         );
         drop(held);
@@ -629,12 +708,59 @@ mod tests {
         let batch = collect_with(
             &asked_twice,
             MEASUREMENT_BUDGET,
-            |_| complete(Vec::new()),
+            |_, _| complete(Vec::new()),
             |_| Occupant::default(),
         );
         assert!(batch.truncated);
         assert_eq!(batch.measured, Some(MAX_PROCESSES));
         assert_eq!(batch.requested, Some(MAX_PROCESSES + 1));
+    }
+
+    /// Each process is read with a share of what is left of the budget: a
+    /// process that spends the whole of its share leaves the processes after
+    /// it their time, and the batch is not truncated; a process that took
+    /// less leaves the rest to the others.
+    #[test]
+    fn each_process_is_read_within_its_share_of_the_budget() {
+        let budget = Duration::from_millis(400);
+        let mut shares: Vec<Duration> = Vec::new();
+        let batch = collect_with(
+            &[1, 2, 3, 4],
+            budget,
+            |pid, deadline| {
+                shares.push(deadline.saturating_duration_since(Instant::now()));
+                if pid == 1 {
+                    // Holds its read until its deadline, then reads partial.
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    OpenFilesRead {
+                        paths: vec!["/a".to_string()],
+                        unanswered: 1,
+                        capped: 0,
+                        without_read: Vec::new(),
+                    }
+                } else {
+                    complete(vec!["/b".to_string()])
+                }
+            },
+            |_| Occupant::default(),
+        );
+        assert!(!batch.truncated, "{batch:?}");
+        assert_eq!(batch.measured, Some(4));
+        assert_eq!(batch.processes.len(), 4);
+        assert!(shares[0] <= budget / 4, "{shares:?}");
+        // The second process is given a third of what the first left.
+        assert!(
+            shares[1] <= budget * 3 / 4 / 3 + Duration::from_millis(20),
+            "{shares:?}"
+        );
+        // The others took nothing: the last is given nearly all that is left.
+        assert!(shares[3] >= shares[1], "{shares:?}");
+        let partial: Vec<(u32, Option<u32>)> = batch
+            .processes
+            .iter()
+            .map(|p| (p.pid, p.unanswered_names))
+            .collect();
+        assert_eq!(partial[0], (1, Some(1)));
     }
 
     /// The measuring process is not asked for: it is neither read nor

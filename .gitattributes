@@ -1,0 +1,3 @@
+# Tests read the sources (`include_str!`) and look for text across lines: the
+# same line endings on every system.
+*.rs text eol=lf

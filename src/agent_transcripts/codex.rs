@@ -1,6 +1,6 @@
 //! Codex CLI transcript adapter.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 
@@ -358,7 +358,18 @@ pub(crate) fn gather_jsonl_transcripts(
     root: &Path,
     options: &CollectOptions,
 ) -> Vec<GenericTranscriptCandidate> {
-    let mut files = walk_files_with_suffix(root, &[".jsonl", ".txt"], 4);
+    active_transcripts(
+        walk_files_with_suffix(root, &[".jsonl", ".txt"], 4),
+        options,
+    )
+}
+
+/// The transcripts among `files` that match the hints and changed within the
+/// active window, most recent first.
+pub(crate) fn active_transcripts(
+    mut files: Vec<PathBuf>,
+    options: &CollectOptions,
+) -> Vec<GenericTranscriptCandidate> {
     files.retain(|path| matches_hint(path, &options.project_hints));
 
     let now = Utc::now().timestamp() as u64;
@@ -558,16 +569,15 @@ fn read_threads_as_sessions(
     options: &CollectOptions,
 ) -> anyhow::Result<Vec<CollectedRawSession>> {
     use rusqlite::types::Value;
-    use rusqlite::{Connection, OpenFlags};
     use std::collections::HashMap;
 
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = super::database::Database::open(db_path)?;
 
     // The threads table may be absent on an older/newer schema; treat that as
     // "nothing to ingest" rather than an error.
+    if !conn.has_table("threads") {
+        return Ok(Vec::new());
+    }
     let mut stmt = match conn.prepare("SELECT * FROM threads") {
         Ok(stmt) => stmt,
         Err(_) => return Ok(Vec::new()),
@@ -579,9 +589,11 @@ fn read_threads_as_sessions(
         .collect();
 
     let rows = stmt.query_map([], |row| {
-        let mut map: HashMap<String, Value> = HashMap::with_capacity(column_names.len());
+        let mut map: HashMap<String, Value> = HashMap::with_capacity(THREAD_COLUMNS.len());
         for (idx, name) in column_names.iter().enumerate() {
-            map.insert(name.clone(), row.get::<_, Value>(idx)?);
+            if THREAD_COLUMNS.contains(&name.as_str()) {
+                map.insert(name.clone(), row.get::<_, Value>(idx)?);
+            }
         }
         Ok(map)
     })?;
@@ -589,9 +601,10 @@ fn read_threads_as_sessions(
     let now = Utc::now().timestamp() as u64;
     let active_cutoff = now.saturating_sub(options.active_window_minutes.saturating_mul(60));
 
-    // Filter to the active window, then keep only the most recent `limit`
-    // threads so we bound the number of rollout-file reads below.
-    let mut qualifying: Vec<(u64, HashMap<String, Value>)> = Vec::new();
+    // Filter to the active window, and keep only the most recent `limit`
+    // threads: this bounds what is held while the table is read, and the
+    // number of rollout-file reads below.
+    let mut newest = NewestThreads::new(options.limit.max(1));
     for row in rows {
         let map = match row {
             Ok(map) => map,
@@ -601,19 +614,99 @@ fn read_threads_as_sessions(
         if updated > 0 && updated < active_cutoff {
             continue;
         }
-        qualifying.push((updated, map));
+        newest.push(updated, map);
     }
-    qualifying.sort_by(|a, b| b.0.cmp(&a.0));
-    qualifying.truncate(options.limit.max(1));
+    newest.keep_to_the_limit();
 
     let workspace_root = home.to_string_lossy().to_string();
     let mut out = Vec::new();
-    for (_, map) in qualifying {
+    for (_, map) in newest.threads {
         if let Some(session) = thread_row_to_session(&map, codex_home, &workspace_root) {
             out.push(session);
         }
     }
     Ok(out)
+}
+
+/// The columns of a thread that are read.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const THREAD_COLUMNS: [&str; 11] = [
+    "id",
+    "rollout_path",
+    "created_at",
+    "created_at_ms",
+    "updated_at",
+    "updated_at_ms",
+    "first_user_message",
+    "preview",
+    "title",
+    "cwd",
+    "model",
+];
+
+/// Text of the threads held at once.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const MAX_THREADS_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+type ThreadRow = std::collections::HashMap<String, rusqlite::types::Value>;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn text_bytes(row: &ThreadRow) -> usize {
+    row.values()
+        .map(|value| match value {
+            rusqlite::types::Value::Text(text) => text.len(),
+            rusqlite::types::Value::Blob(bytes) => bytes.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The most recent threads of a table while it is read, and when each changed.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+struct NewestThreads {
+    limit: usize,
+    threads: Vec<(u64, ThreadRow)>,
+    text_bytes: usize,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl NewestThreads {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            threads: Vec::new(),
+            text_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, updated: u64, row: ThreadRow) {
+        self.text_bytes += text_bytes(&row);
+        self.threads.push((updated, row));
+        if self.threads.len() > self.limit.saturating_mul(2)
+            || self.text_bytes > MAX_THREADS_TEXT_BYTES
+        {
+            self.keep_to_the_limit();
+        }
+    }
+
+    /// Leaves the `limit` most recent, fewer when their text passes
+    /// [`MAX_THREADS_TEXT_BYTES`].
+    fn keep_to_the_limit(&mut self) {
+        self.threads
+            .sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
+        self.threads.truncate(self.limit);
+        let mut held = 0;
+        self.threads.retain(|(_, row)| {
+            let bytes = text_bytes(row);
+            let fits = held + bytes <= MAX_THREADS_TEXT_BYTES;
+            if fits {
+                held += bytes;
+            }
+            fits
+        });
+        self.text_bytes = held;
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1155,5 +1248,73 @@ mod sqlite_tests {
         assert!(result.payload.sessions[0]
             .user_text
             .contains("refactor the auth module"));
+    }
+
+    /// Only a table's own rows are threads.
+    #[test]
+    fn sqlite_ingest_reads_no_view() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let codex_home = temp.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).expect("create codex home");
+        let conn = Connection::open(codex_home.join("state_5.sqlite")).expect("open state db");
+        conn.execute_batch(
+            "CREATE VIEW threads AS
+             SELECT 't1' AS id, 'go' AS first_user_message, 0 AS updated_at_ms",
+        )
+        .expect("create the view");
+        drop(conn);
+        let read = collect_sqlite_sessions(&codex_home, temp.path(), &CollectOptions::default());
+        assert!(read.is_empty());
+    }
+
+    /// Of a long table the most recent threads are kept, wherever they are.
+    #[test]
+    fn sqlite_ingest_keeps_the_most_recent_threads_of_many() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let codex_home = temp.path().join(".codex");
+        let conn = Connection::open(create_state_db(&codex_home)).expect("open state db");
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE c(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM c WHERE x < 999)
+             INSERT INTO threads (id, first_user_message, updated_at_ms)
+             SELECT 't' || x, 'go', {} - abs(x - 700) * 1000 FROM c",
+            now_ms()
+        ))
+        .expect("insert the threads");
+        drop(conn);
+        let options = CollectOptions {
+            limit: 3,
+            ..CollectOptions::default()
+        };
+        let read = collect_sqlite_sessions(&codex_home, temp.path(), &options);
+        let mut keys: Vec<String> = read.into_iter().map(|s| s.session_key).collect();
+        keys.sort();
+        assert_eq!(keys, ["t699", "t700", "t701"]);
+    }
+
+    #[test]
+    fn the_threads_held_at_once_are_bounded() {
+        let row = |bytes: usize| -> ThreadRow {
+            let text = rusqlite::types::Value::Text("x".repeat(bytes));
+            [("title".to_string(), text)].into()
+        };
+        let times = |newest: &NewestThreads| -> Vec<u64> {
+            newest.threads.iter().map(|(at, _)| *at).collect()
+        };
+        let mut newest = NewestThreads::new(2);
+        for at in 0..100 {
+            newest.push(at, row(1));
+            assert!(newest.threads.len() <= 4);
+        }
+        newest.keep_to_the_limit();
+        assert_eq!(times(&newest), [99, 98]);
+
+        let third = MAX_THREADS_TEXT_BYTES / 3 + 1;
+        let mut newest = NewestThreads::new(9);
+        for (at, bytes) in [(1, third), (3, third), (2, third), (0, 5)] {
+            newest.push(at, row(bytes));
+            assert!(newest.text_bytes <= MAX_THREADS_TEXT_BYTES);
+        }
+        assert_eq!(times(&newest), [3, 2, 0]);
+        assert_eq!(newest.text_bytes, 2 * third + 5);
     }
 }

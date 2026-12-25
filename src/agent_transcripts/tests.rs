@@ -1508,3 +1508,71 @@ fn a_port_a_tool_result_lists_is_not_a_port_hint() {
         "only the port of the agent's own command is a hint"
     );
 }
+
+/// What is found where a store's file belongs, and is no file, is passed over:
+/// the sessions beside it are read.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn what_is_no_regular_file_is_no_transcript() {
+    use crate::regular_file::testing::{answers, put_a_pipe_at};
+    use std::path::PathBuf;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().to_path_buf();
+    let project = home.join(".claude/projects/-work-app");
+    let line = r#"{"type":"user","cwd":"/work/app","message":{"role":"user","content":"hello"}}"#;
+    write(&project.join("read.jsonl"), &format!("{line}\n"));
+    let pipe = project.join("pipe.jsonl");
+    put_a_pipe_at(&pipe);
+
+    let read = answers("a store", {
+        let home = home.clone();
+        move || collect("claude_code", &home, &options()).expect("collect")
+    });
+    assert_eq!(read.payload.sessions.len(), 1);
+
+    type Reader = fn(&Path) -> bool;
+    let readers: [(&str, Reader); 5] = [
+        ("whole", |path| super::read_transcript_capped(path).is_ok()),
+        ("a session", |path| {
+            super::read_transcript_for_session(path).is_ok()
+        }),
+        ("with its end", |path| {
+            super::read_transcript_capped_tailed(path).is_ok()
+        }),
+        ("its launches", super::launch::reads),
+        ("a database", |path| {
+            super::database::Database::open(path).is_ok()
+        }),
+    ];
+    for (what, read) in readers {
+        let pipe = pipe.clone();
+        assert!(!answers(what, move || read(&pipe)), "{what}");
+    }
+
+    // SQLite opens the files beside a database by their names.
+    let database = home.join("state.sqlite");
+    let written = rusqlite::Connection::open(&database).expect("create");
+    written
+        .execute_batch("CREATE TABLE threads (id TEXT)")
+        .expect("write");
+    drop(written);
+    let read = |database: &Path| {
+        let opened = super::database::Database::open(database)?;
+        let rows = opened.query_row("SELECT count(*) FROM threads", [], |row| {
+            row.get::<_, i64>(0)
+        });
+        anyhow::Ok(rows?)
+    };
+    assert_eq!(read(&database).expect("a database"), 0);
+    for beside in ["-wal", "-journal"] {
+        let pipe = PathBuf::from(format!("{}{beside}", database.display()));
+        put_a_pipe_at(&pipe);
+        let database = database.clone();
+        assert!(
+            answers(beside, move || read(&database).is_err()),
+            "{beside}"
+        );
+        std::fs::remove_file(&pipe).expect("remove");
+    }
+}

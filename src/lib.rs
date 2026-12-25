@@ -63,6 +63,8 @@ pub mod helper_tx;
 pub mod helper_watchdog;
 pub mod history;
 pub mod llm_client;
+/// Retention of the rolling file logs (the logger's).
+mod log_retention;
 pub mod logger;
 /// Whether a Windows path only SYSTEM and the Administrators can change
 /// (read from one handle that follows no link); refuses elsewhere.
@@ -81,6 +83,9 @@ pub mod order;
 pub mod order_type;
 pub mod owner_only_fs;
 pub mod peer_ids;
+/// The connections a local TLS server holds before their handshake ends:
+/// a deadline and a cap (the helper and the core's RPC server).
+pub mod pre_handshake;
 /// Operator hard kill of a process by pid (standalone + helper order).
 pub mod process_control;
 pub mod process_credential_signals;
@@ -95,6 +100,7 @@ mod prompt_injection_corpus;
 pub mod publisher_attestation;
 pub mod pwned;
 pub mod redaction;
+pub mod regular_file;
 /// Who is on the other end of a local RPC connection (the
 /// `resolve_rpc_peer` order and its shared function).
 pub mod rpc_peer;

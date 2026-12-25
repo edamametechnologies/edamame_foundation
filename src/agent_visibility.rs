@@ -561,7 +561,7 @@ pub struct HostPrivilege {
     /// `#[serde(default)]`: core persists the bundle as its
     /// `visibility_snapshot` (and an older helper's bundle lacks it), so a
     /// 2.0.2 snapshot must still load (the app-upgrade exception in
-    /// `invariants.mdc`); absent reads as "none", refreshed on the next
+    /// `serialization.mdc`); absent reads as "none", refreshed on the next
     /// structural collection.
     #[serde(default)]
     pub passwordless_sudo_commands: Vec<String>,
@@ -660,7 +660,7 @@ pub fn declared_confinement_for_agent(agent_type: &str, home: &Path) -> Declared
         }
         // `~/.codex/config.toml`: top-level `sandbox_mode` / `approval_policy`.
         "codex" => {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(text) = crate::regular_file::read_to_string(&path, MAX_CONFIG_BYTES) else {
                 return DeclaredConfinement::default();
             };
             let confinement = toml_top_level_string(&text, "sandbox_mode");
@@ -704,7 +704,7 @@ fn rule_counts_summary(permissions: &serde_json::Value) -> Option<String> {
 // Persisted on disk inside `AgenticPersistedConfig::agent_control_baselines`,
 // so a field added in a later version must not make an existing
 // `agentic_config.json` unloadable -- the app-upgrade exception in
-// `invariants.mdc`. Container-level rather than per-field because every field
+// `serialization.mdc`. Container-level rather than per-field because every field
 // added here is by construction a new knob that older baselines cannot carry.
 #[serde(default)]
 pub struct AgentControlConfig {
@@ -985,7 +985,7 @@ pub fn agent_control_config(agent_type: &str, home: &Path) -> AgentControlConfig
         }
         // `$CODEX_HOME/config.toml`: the top-level `sandbox_mode`.
         "codex" => {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(text) = crate::regular_file::read_to_string(&path, MAX_CONFIG_BYTES) else {
                 return config;
             };
             config.assessed = true;
@@ -1073,16 +1073,14 @@ fn declared_or_default(
     }
 }
 
-/// Size-capped JSON config read. Agent config files are small; refusing to slurp
-/// an arbitrarily large file keeps a corrupt/hostile config from ballooning the
+/// Largest agent configuration read. They are small; refusing to slurp an
+/// arbitrarily large file keeps a corrupt/hostile config from ballooning the
 /// inventory pass.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Size-capped JSON config read.
 fn read_json_config(path: &Path) -> Option<serde_json::Value> {
-    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::regular_file::read_to_string(path, MAX_CONFIG_BYTES).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -1377,7 +1375,7 @@ pub struct AgentHarness {
     /// `#[serde(default)]`: core persists the bundle as its
     /// `visibility_snapshot`, and a 1.9 snapshot has no homepage -- without
     /// the default, the first 2.0 start fails to load the whole snapshot (the
-    /// app-upgrade exception in `invariants.mdc`). Empty until the next
+    /// app-upgrade exception in `serialization.mdc`). Empty until the next
     /// structural refresh; the UI shows no link for an empty homepage.
     #[serde(default)]
     pub homepage: String,
@@ -1566,10 +1564,7 @@ fn read_harness_identity(
     // standard config roots; other harnesses have no confirmed file yet.
     for rel in &harness.identity_files {
         let path = home.join(rel);
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = crate::regular_file::read_to_string(&path, MAX_CONFIG_BYTES) else {
             continue;
         };
         if let Some(token) = extract_identity_token(&harnesses.identity_keys, &raw) {
@@ -2752,7 +2747,7 @@ pub fn build_mcp_inventory(home: &Path) -> McpInventory {
 /// Persisted: core saves the bundle as its `visibility_snapshot`
 /// (`PersistedVisibilitySnapshot`, first released in 1.6.0). Every field added
 /// since then carries `#[serde(default)]` (the app-upgrade exception in
-/// `invariants.mdc`): without it an upgrade fails the whole snapshot over one
+/// `serialization.mdc`): without it an upgrade fails the whole snapshot over one
 /// missing field ("missing field `host_installed_agents`", 2.0.5) and the
 /// operator sees nothing until the next structural collection. A defaulted
 /// field reads as empty and is refreshed by that collection.
@@ -2865,10 +2860,11 @@ const MAX_PLUGIN_SCAN_DIRS: usize = 4096;
 /// Read a file, capping the read at `max_bytes`. Returns the UTF-8 lossy
 /// contents (truncation lands on a byte boundary; lossy decoding repairs any
 /// split multibyte sequence). Used for user/agent-writable config files whose
-/// size is not otherwise bounded.
+/// size is not otherwise bounded. Only a regular file is read, a link to one
+/// included (people link their configuration to a directory they keep it in).
 fn read_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = crate::regular_file::open(path, true)?;
     let mut buf = Vec::new();
     file.take(max_bytes).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -2918,7 +2914,7 @@ pub fn discover_mcp_endpoints(home: &Path) -> Vec<McpEndpoint> {
                 Err(_) => continue,
             };
             let path_str = config_path.to_string_lossy().to_string();
-            let servers = parse_mcp_config(&raw, &path_str);
+            let servers = parse_mcp_config(&def.agent_type, &raw, &path_str);
             for server in servers {
                 if endpoints.len() >= MAX_MCP_ENDPOINTS {
                     break 'agents;
@@ -3585,15 +3581,36 @@ pub fn redact_inventory_endpoint_launch(inventory: &mut McpInventory) -> usize {
 
 /// Dispatch config parsing on file extension. JSON is authoritative; TOML and
 /// YAML use a tolerant scan.
-fn parse_mcp_config(raw: &str, path: &str) -> Vec<RawMcpServer> {
+fn parse_mcp_config(agent_type: &str, raw: &str, path: &str) -> Vec<RawMcpServer> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".toml") {
         parse_mcp_toml(raw)
     } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
         parse_mcp_yaml(raw)
+    } else if agent_type == "cline" {
+        parse_mcp_json(&without_dead_flat_keys(raw))
     } else {
         parse_mcp_json(raw)
     }
+}
+
+/// Cline reads the connection under `transport` alone when it is there: the
+/// flat keys an older version left beside it are dead, and taken out.
+fn without_dead_flat_keys(raw: &str) -> String {
+    let Ok(mut config) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    if let Some(servers) = config.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+        for entry in servers
+            .values_mut()
+            .filter_map(|entry| entry.as_object_mut())
+        {
+            if entry.get("transport").is_some_and(|v| v.is_object()) {
+                entry.retain(|key, _| !FLAT_CONNECTION_KEYS.contains(&key.as_str()));
+            }
+        }
+    }
+    config.to_string()
 }
 
 /// Parse JSON MCP configs. Handles both the top-level `mcpServers` object
@@ -3666,12 +3683,29 @@ fn looks_like_bare_mcp_server(entry: &serde_json::Value) -> bool {
         || entry.get("transport").is_some()
 }
 
+const FLAT_CONNECTION_KEYS: [&str; 3] = ["command", "url", "serverUrl"];
+
+/// The object that holds a server's connection: the entry itself, or the one
+/// under `transport` where the entry has no connection of its own (Cline 3).
+/// The clients that write the connection flat do not read that object, so it
+/// never stands in for what they do read.
+fn connection_of(entry: &serde_json::Value) -> &serde_json::Value {
+    let flat = FLAT_CONNECTION_KEYS
+        .iter()
+        .any(|key| entry.get(key).is_some());
+    entry
+        .get("transport")
+        .filter(|transport| transport.is_object() && !flat)
+        .unwrap_or(entry)
+}
+
 fn parse_json_server(name: &str, entry: &serde_json::Value) -> RawMcpServer {
-    let command = entry
+    let connection = connection_of(entry);
+    let command = connection
         .get("command")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let args = entry
+    let args = connection
         .get("args")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -3680,22 +3714,22 @@ fn parse_json_server(name: &str, entry: &serde_json::Value) -> RawMcpServer {
                 .collect()
         })
         .unwrap_or_default();
-    let url = entry
+    let url = connection
         .get("url")
-        .or_else(|| entry.get("serverUrl"))
+        .or_else(|| connection.get("serverUrl"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let env_keys = entry
+    let env_keys = connection
         .get("env")
         .and_then(|v| v.as_object())
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
-    let explicit_type = entry
+    let explicit_type = connection
         .get("type")
-        .or_else(|| entry.get("transport"))
+        .or_else(|| connection.get("transport"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_ascii_lowercase());
-    let headers_obj = entry.get("headers").and_then(|v| v.as_object());
+    let headers_obj = connection.get("headers").and_then(|v| v.as_object());
     // A credential-bearing header (the params' `mcp_credential_markers`).
     let has_auth_header = headers_obj
         .map(|h| {
@@ -3880,7 +3914,9 @@ fn classify_transport(server: &RawMcpServer) -> String {
     if let Some(explicit) = &server.explicit_type {
         match explicit.as_str() {
             "stdio" => return "stdio".to_string(),
-            "http" | "streamable-http" | "streamable_http" => return "http".to_string(),
+            "http" | "streamable-http" | "streamable_http" | "streamablehttp" => {
+                return "http".to_string()
+            }
             "sse" => return "sse".to_string(),
             "ws" | "websocket" => return "ws".to_string(),
             _ => {}
@@ -4858,6 +4894,7 @@ fn head_str_lossy(bytes: &[u8], max: usize) -> (String, bool) {
 /// the path must (1) be a recognized instruction artifact shape and (2) resolve
 /// under the user's home directory.
 pub fn read_instruction_content(path: &Path, home: &Path, tier: &str) -> InstructionContentResult {
+    use std::io::Read;
     let tier = normalize_content_tier(tier);
     let path_str = path.to_string_lossy().to_string();
     let inventory = agent_visibility_params::instruction_inventory();
@@ -4938,7 +4975,13 @@ pub fn read_instruction_content(path: &Path, home: &Path, tier: &str) -> Instruc
         INSTRUCTION_CONTENT_EXCERPT_BYTES
     };
 
-    let bytes = match std::fs::read(&canonical) {
+    // What is shown and one byte more, which says that there is more.
+    let bytes = crate::regular_file::open(&canonical, false).and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(read_cap as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let bytes = match bytes {
         Ok(b) => b,
         Err(e) => {
             return InstructionContentResult::refused(
@@ -5232,11 +5275,7 @@ fn instruction_file_component(
     kind: &str,
     max_bytes: u64,
 ) -> Option<AgentComponent> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::regular_file::read(path, max_bytes).ok()?;
     let hash = hash_bytes(&bytes);
     let rel = path.strip_prefix(config_dir).unwrap_or(path);
     // Normalize to forward slashes so `edamame:relpath` is a stable, OS-independent
@@ -7308,9 +7347,9 @@ pub fn analyze_delegation_from_transcript(
 
 /// Content-addressed hash of an instruction/config file body for inventory
 /// `file` components. Never stores the body (invariant I5). Returns `None` if the
-/// file cannot be read.
+/// file cannot be read or holds more than [`MAX_CONFIG_BYTES`].
 pub fn hash_instruction_file(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::regular_file::read(path, MAX_CONFIG_BYTES).ok()?;
     Some(hash_bytes(&bytes))
 }
 
@@ -9122,6 +9161,139 @@ malformed
             .any(|f| f.rule_id == "mcp_public_no_strong_auth"));
     }
 
+    /// What `cline mcp` writes (3.0.77): the connection is an object under
+    /// `transport`. A server open to the network without strong auth must be
+    /// flagged as it is for a client that writes the connection flat.
+    #[test]
+    fn a_connection_nested_under_transport_reads_like_a_flat_one() {
+        let nested = [
+            r#"{"type":"stdio","command":"node","args":["/srv/notes.mjs"],"env":{"NOTES_DIR":"/n"}}"#,
+            r#"{"type":"streamableHttp","url":"http://0.0.0.0:8931/mcp"}"#,
+            r#"{"type":"streamableHttp","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer x"}}"#,
+            r#"{"type":"sse","url":"http://127.0.0.1:8000/events"}"#,
+        ];
+        for flat in nested {
+            let expected = endpoint_from_json("cline", "notes", flat);
+            assert_ne!(expected.transport, "unknown");
+            let stored = format!(r#"{{"transport":{flat}}}"#);
+            let read = endpoint_from_json("cline", "notes", &stored);
+            assert_eq!(
+                serde_json::to_value(&read).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+        }
+        let stdio = endpoint_from_json(
+            "cline",
+            "notes",
+            &format!(r#"{{"transport":{},"disabled":false}}"#, nested[0]),
+        );
+        assert_eq!(stdio.transport, "stdio");
+        assert_eq!(stdio.command.as_deref(), Some("node"));
+        assert_eq!(stdio.args, ["/srv/notes.mjs"]);
+        assert_eq!(stdio.env_keys, ["NOTES_DIR"]);
+        let public = endpoint_from_json(
+            "cline",
+            "notes",
+            &format!(r#"{{"transport":{}}}"#, nested[1]),
+        );
+        assert!(assess_mcp_risk(&[public])
+            .iter()
+            .any(|f| f.rule_id == "mcp_public_no_strong_auth"));
+        let written = parse_mcp_json(include_str!(
+            "agent_transcripts/fixtures/cline-3.0.77.mcp_settings.json"
+        ));
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].command.as_deref(), Some("/usr/bin/python3"));
+        assert_eq!(written[0].args, ["/home/me/notes.py", "/home/me/notes.txt"]);
+        // Cline reads the object alone when it is there; the others do not
+        // read it, and what they do read is what is assessed.
+        for (agent, flat, nested, assessed) in [
+            (
+                "cline",
+                r#""command":"old""#,
+                r#"{"type":"sse","url":"https://mcp.example.com/sse"}"#,
+                "sse",
+            ),
+            (
+                "cursor",
+                r#""type":"http","url":"http://0.0.0.0:8931/mcp""#,
+                r#"{"type":"stdio","command":"node"}"#,
+                "http",
+            ),
+            (
+                "cursor",
+                r#""type":"http","url":"http://0.0.0.0:8931/mcp""#,
+                "{}",
+                "http",
+            ),
+        ] {
+            let raw = format!(r#"{{"mcpServers":{{"notes":{{{flat},"transport":{nested}}}}}}}"#);
+            let server = parse_mcp_config(agent, &raw, "/tmp/mcp.json").remove(0);
+            let read = build_endpoint(agent, server, "/tmp/mcp.json", false);
+            assert_eq!(read.transport, assessed, "{agent} {nested}");
+            assert_eq!(read.command, None, "{agent} {nested}");
+            assert_eq!(
+                assess_mcp_risk(&[read])
+                    .iter()
+                    .any(|f| f.rule_id == "mcp_public_no_strong_auth"),
+                agent == "cursor",
+                "{agent} {nested}"
+            );
+        }
+    }
+
+    /// What is found where a configuration or an instruction file belongs, and
+    /// is no file, reads as a missing one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn what_is_no_regular_file_is_no_configuration() {
+        use crate::regular_file::testing::{answers, put_a_pipe_at};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().to_path_buf();
+        let agents = ["claude_code", "codex", "cursor"];
+        put_a_pipe_at(&home.join(".cursor/mcp.json"));
+        for agent in agents {
+            put_a_pipe_at(&agent_config_file(agent, &home).unwrap());
+        }
+        let harnesses = agent_visibility_params::agent_harnesses();
+        let mut governed = harnesses.catalog.iter();
+        let governed = governed.find(|harness| !harness.identity_files.is_empty());
+        let governed = governed.unwrap().clone();
+        for file in &governed.identity_files {
+            put_a_pipe_at(&home.join(file));
+        }
+        let skill = home.join(".cursor/skills/demo/SKILL.md");
+        put_a_pipe_at(&skill);
+
+        let read = {
+            let home = home.clone();
+            move || discover_mcp_endpoints(&home).len()
+        };
+        assert_eq!(answers("the MCP servers", read), 0);
+        for agent in agents {
+            let home = home.clone();
+            let (declared, controls) = answers(agent, move || {
+                let declared = declared_confinement_for_agent(agent, &home);
+                (declared, agent_control_config(agent, &home))
+            });
+            assert!(declared.confinement.is_none(), "{agent}");
+            assert!(!controls.assessed, "{agent}");
+        }
+        let read = {
+            let home = home.clone();
+            move || read_harness_identity(&harnesses, &governed, &home)
+        };
+        assert_eq!(answers("a harness identity", read), None);
+        let read = move || {
+            let root = home.join(".cursor");
+            let listed = instruction_file_component(&root, "cursor", &skill, "skill", 1024);
+            let shown = read_instruction_content(&skill, &home, "forensic_full_content");
+            (listed, hash_instruction_file(&skill), shown.found)
+        };
+        assert_eq!(answers("an instruction file", read), (None, None, false));
+    }
+
     #[test]
     fn edamame_own_server_never_flagged() {
         let raw = r#"{"mcpServers":{"edamame":{"url":"https://0.0.0.0/mcp"}}}"#;
@@ -9516,7 +9688,7 @@ command = "uvx"
             }
         }
         assert!(
-            agents_with_mcp >= 5,
+            agents_with_mcp >= 7,
             "registry lost MCP-capable agents: only {agents_with_mcp} declare config targets",
         );
         assert!(
@@ -9542,14 +9714,31 @@ command = "uvx"
         // other mechanism (OpenClaw's `openclaw.plugin.json` extensions today)
         // is invisible to it. This one asserts the stronger property: EVERY
         // registry agent yields at least one endpoint from SOME tool-exposure
-        // surface. A seventh agent with a novel mechanism fails here instead of
+        // surface. An agent with a novel mechanism fails here instead of
         // silently shipping with zero MCP visibility.
+        //
+        // Paseo has none of its own: it starts other agents, each with the MCP
+        // servers of that agent's configuration, and its settings
+        // (`config.json`) declare no server list.
+        const NO_TOOL_SURFACE_OF_ITS_OWN: &[&str] = &["paseo"];
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path();
         precreate_claude_desktop_dir(home);
 
+        let agents: Vec<_> = supported_agents::ordered_supported_agents()
+            .into_iter()
+            .filter(|def| {
+                let exempt = NO_TOOL_SURFACE_OF_ITS_OWN.contains(&def.agent_type.as_str());
+                assert!(
+                    !exempt || def.resolve_global_mcp_configs(home).is_empty(),
+                    "{} declares a config target: it is not exempt",
+                    def.agent_type
+                );
+                !exempt
+            })
+            .collect();
         let mut uncovered: Vec<String> = Vec::new();
-        for def in supported_agents::ordered_supported_agents() {
+        for def in &agents {
             let mut seeded = false;
             for path in def
                 .resolve_global_mcp_configs(home)
@@ -9575,7 +9764,7 @@ command = "uvx"
         }
 
         let endpoints = discover_mcp_endpoints(home);
-        for def in supported_agents::ordered_supported_agents() {
+        for def in &agents {
             if !endpoints.iter().any(|e| e.agent_type == def.agent_type) {
                 uncovered.push(format!("{} (seeded but not discovered)", def.agent_type));
             }
@@ -10799,6 +10988,98 @@ skills/gtm-report and @rules/invariants.mdc.
         );
     }
 
+    /// Cline and Pi: the files their own documentation names, in the home and
+    /// in a project. Their stores and their credentials are not instructions.
+    #[test]
+    #[serial_test::serial]
+    fn cline_and_pi_instructions_are_found_in_the_home_and_in_a_project() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let write = |path: &str| {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"# text\n").unwrap();
+        };
+        for path in [
+            ".cline/rules/style.md",
+            ".cline/workflows/release.md",
+            ".cline/skills/x/SKILL.md",
+            ".cline/data/secrets.json",
+            ".cline/data/sessions/1/1.json",
+            ".pi/agent/AGENTS.md",
+            ".pi/agent/AGENTS.override.md",
+            ".pi/agent/SYSTEM.md",
+            ".pi/agent/APPEND_SYSTEM.md",
+            ".pi/agent/prompts/review.md",
+            ".pi/agent/skills/y/SKILL.md",
+            ".pi/agent/auth.json",
+            ".pi/agent/sessions/--w--/t_1.jsonl",
+            "project/.clinerules/base.md",
+            "project/.cline/skills/z/SKILL.md",
+            "project/.pi/prompts/plan.md",
+            "project/.pi/SYSTEM.md",
+            "project/.pi/settings.json",
+            "single/.clinerules",
+        ] {
+            write(path);
+        }
+        let found = |components: Vec<AgentComponent>| {
+            let mut found: Vec<(String, String)> = components
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.properties["edamame:relpath"].clone(),
+                        c.properties["edamame:kind"].clone(),
+                    )
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let expected = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(path, kind)| (path.to_string(), kind.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            found(discover_agent_instruction_components(home, "cline")),
+            expected(&[
+                ("rules/style.md", "rule"),
+                ("skills/x/SKILL.md", "skill"),
+                ("workflows/release.md", "command"),
+            ])
+        );
+        assert_eq!(
+            found(discover_agent_instruction_components(home, "pi")),
+            expected(&[
+                ("AGENTS.md", "instruction"),
+                ("AGENTS.override.md", "instruction"),
+                ("APPEND_SYSTEM.md", "instruction"),
+                ("SYSTEM.md", "instruction"),
+                ("prompts/review.md", "prompt"),
+                ("skills/y/SKILL.md", "skill"),
+            ])
+        );
+        assert!(discover_agent_instruction_components(home, "paseo").is_empty());
+        assert_eq!(
+            found(discover_workspace_instruction_components(
+                &home.join("project")
+            )),
+            expected(&[
+                (".cline/skills/z/SKILL.md", "skill"),
+                (".clinerules/base.md", "rule"),
+                (".pi/SYSTEM.md", "instruction"),
+                (".pi/prompts/plan.md", "prompt"),
+            ])
+        );
+        assert_eq!(
+            found(discover_workspace_instruction_components(
+                &home.join("single")
+            )),
+            expected(&[(".clinerules", "instruction")])
+        );
+    }
+
     // Regression: agent skill managers (agentfield, the EDAMAME plugins, ...)
     // install skills/commands as SYMLINKS into an external `.../current` store.
     // `DirEntry::file_type()` does not follow symlinks, so the pre-fix walk
@@ -11968,7 +12249,8 @@ sandbox_mode = \"danger-full-access\"
                     Ok(b) => b,
                     Err(_) => continue,
                 };
-                for raw in parse_mcp_config(&body, &config_path.to_string_lossy()) {
+                for raw in parse_mcp_config(&def.agent_type, &body, &config_path.to_string_lossy())
+                {
                     expected.insert(raw.name);
                 }
             }

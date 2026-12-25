@@ -2,6 +2,9 @@ on:
   push:
     branches: [ dev, main ]
   pull_request:
+  # A required check of main's ruleset: the merge queue needs it reported
+  # on the merge group too.
+  merge_group:
 
 # Auto cancel previous runs if they were not completed.
 concurrency:
@@ -9,6 +12,9 @@ concurrency:
   cancel-in-progress: true
 
 name: Rust format
+
+permissions:
+  contents: read
 
 jobs:
   fmt:
@@ -18,14 +24,33 @@ jobs:
     steps:
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
+
+      # Every continue-on-error carries a `# soft: <class>, <reason>` line
+      # (diagnostic, judged-elsewhere or matrix-experimental); a
+      # judged-elsewhere step needs a later step or job that fails on its
+      # outcome. A gate made soft without one looks green when it failed.
+      - name: Check soft (continue-on-error) steps
+        run: |
+          python3 -m unittest discover -s ci -p 'test_soft_step_lint.py'
+          python3 ci/soft_step_lint.py
+
+      # The steps that give a job the private-crate token, run offline as
+      # GitHub runs them, and a lint: a secret does not go on a command line.
+      - name: Check the git credential steps
+        run: bash ci/test_git_credentials_steps.sh
 
       - run: rustup component add rustfmt
-
-      - name: Install protobuf
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
 
       - name: Check code format
         run: |
@@ -41,10 +66,44 @@ jobs:
         run: |
           python3 tools/cfg_fallback_check.py
 
+  # The merge queue's half of the required checks. cargo hack check takes most
+  # of this workflow's time: it runs on merge groups and on pushes, and the
+  # job's `if:` skips it on pull requests. A job skipped by its `if:` reports
+  # success, so the required check "Check all features" passes on the pull
+  # request, and the queue checks the merged result before main moves. Keep
+  # this job out of the `needs:` of a job that must run on pull requests: a
+  # skipped job skips its dependents. Both jobs are required checks of main's
+  # ruleset, which names each by its `name:` (renaming a job renames its
+  # check).
+  all_features:
+    name: Check all features
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
+
+      - name: Install protobuf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
       - name: Install cargo-hack
         run: |
-          cargo install -f cargo-hack
+          cargo install -f cargo-hack --version 0.6.48 --locked
 
       - name: Check all features
         run: |
-          cargo hack check --all-features --all-targets
+          cargo hack check --locked --all-features --all-targets

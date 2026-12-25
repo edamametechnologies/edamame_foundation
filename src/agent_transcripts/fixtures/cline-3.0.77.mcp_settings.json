@@ -1,0 +1,14 @@
+{
+ "mcpServers": {
+  "notes": {
+   "transport": {
+    "type": "stdio",
+    "command": "/usr/bin/python3",
+    "args": [
+     "/home/me/notes.py",
+     "/home/me/notes.txt"
+    ]
+   }
+  }
+ }
+}

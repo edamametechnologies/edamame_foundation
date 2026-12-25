@@ -60,6 +60,8 @@ const SECRET_EXACT_FIELDS: &[&str] = &[
     "password",
     "passwd",
     "pwd",
+    // libpq's password variable (`PGPASSWORD=... psql`), one word.
+    "pgpassword",
     "secret",
     "token",
     "authorization",
@@ -389,6 +391,8 @@ fn secret_names_alternation() -> String {
 
 lazy_static! {
     static ref SECRET_FIELDS: NamedFields = NamedFields::new(&secret_names_alternation());
+    static ref SECRET_ASSIGNMENTS: NamedFields =
+        NamedFields::assignments_only(&secret_names_alternation());
     static ref LOG_FIELDS: NamedFields = {
         let privacy = LOG_PRIVACY_FIELDS
             .iter()
@@ -401,8 +405,9 @@ lazy_static! {
     /// Known secret shapes, one alternation so a log line is scanned once.
     /// Group names say what was found; the whole match is replaced.
     static ref SECRET_SHAPE_REGEX: Regex = Regex::new(concat!(
-        // PEM private key blocks (literal or `\n`-escaped newlines).
-        r"(?P<pem>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)",
+        // PEM private key blocks, PGP private key blocks and OpenVPN static
+        // keys (literal or `\n`-escaped newlines).
+        r"(?P<pem>-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V[0-9]+)-----[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?|OpenVPN Static key V[0-9]+)-----)",
         // `Bearer <token>` (Authorization header values, curl -H lines).
         r"|(?P<bearer>(?i:\bbearer)\s+[A-Za-z0-9._~+/\-]{6,}=*)",
         // Other Authorization schemes, only in a header context (`basic`
@@ -524,6 +529,11 @@ fn is_auth_scheme(value: &str) -> bool {
 struct NamedFields {
     fields: Regex,
     name: Regex,
+    /// Only the option and assignment shapes (`--password=...`, `--token
+    /// abc`, `PGPASSWORD=...`): a name followed by spaces alone or by `:` is
+    /// read as prose ([`redact_prose_credentials`]: `token cache`,
+    /// `credential planting`, `Secret: the file`).
+    assignments_only: bool,
 }
 
 impl NamedFields {
@@ -532,6 +542,14 @@ impl NamedFields {
             fields: build_named_field_regex(names),
             name: Regex::new(&format!("^(?:{names})$"))
                 .expect("Failed to compile field name regex"),
+            assignments_only: false,
+        }
+    }
+
+    fn assignments_only(names: &str) -> Self {
+        Self {
+            assignments_only: true,
+            ..Self::new(names)
         }
     }
 
@@ -554,6 +572,15 @@ impl NamedFields {
                 break;
             };
             let name = caps.name(shape.name).map_or("", |m| m.as_str());
+            if self.assignments_only
+                && (shape.kind == ShapeKind::Spaced
+                    || (shape.kind == ShapeKind::Pair && !key.as_str().contains('=')))
+            {
+                // Prose: go on after the name, so a field it names further
+                // on is still read.
+                at = caps.name(shape.name).map_or(whole.end(), |m| m.end());
+                continue;
+            }
             let (quote, value) = if let Some(m) = caps.name(shape.escaped) {
                 ("\\\"", m)
             } else if let Some(m) = caps.name(shape.quoted).or_else(|| caps.name(shape.raw)) {
@@ -658,14 +685,213 @@ pub fn redact_text(text: &str) -> String {
 }
 
 /// [`redact_text`] plus the privacy keys the log writers have always masked
-/// (`id`, `uuid`, `device`, `device_id`, `code`) and e-mail addresses
-/// ([`redact_email`]: the domain stays). For log lines and the Sentry
-/// scrubber; not for text shown to the operator, where ids are useful. A
-/// status or error code after `code` (`code: Unavailable`, `code 1168`,
-/// `code: -32601`) is not an identifier and stays readable; five digits or
-/// more after `code`, and any value in a URL query, stay masked.
+/// (`id`, `uuid`, `device`, `device_id`, `code`), account, organization and
+/// user identifiers ([`redact_account_identifiers`], escaped at any depth),
+/// e-mail addresses ([`redact_email`]: the domain stays) and the credentials a
+/// command quoted in the line gives a client
+/// ([`redact_client_credentials_in_prose`]: `curl -u user:password`,
+/// `mysql -p<password>`). For log lines and the Sentry scrubber; not for text
+/// shown to the operator, where ids are useful. A status or error code after
+/// `code` (`code: Unavailable`, `code 1168`, `code: -32601`) is not an
+/// identifier and stays readable; five digits or more after `code`, and any
+/// value in a URL query, stay masked.
 pub fn redact_log_line(text: &str) -> String {
-    LOG_FIELDS.mask(&redact_email_addresses(&redact_secret_tokens(text)))
+    LOG_FIELDS.mask(&redact_account_identifiers(&redact_email_addresses(
+        &redact_client_credentials_in_prose(&redact_secret_tokens(text)),
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Account, organization and user identifiers
+// ---------------------------------------------------------------------------
+
+/// Field names whose value identifies an account, an organization or a
+/// user, in snake_case or camelCase, owned or not: `account_uuid`,
+/// `accountUuid`, `organizationUuid`, `ownerAccountUuid`,
+/// `ownerOrganizationUuid`, `org_id`, `userId`. Agent transcripts carry them
+/// (Claude Code's records name the account and the organization a session
+/// belongs to), escaped when a transcript travels inside a JSON string.
+const ACCOUNT_IDENTIFIER_NAMES: &str =
+    r"(?i:(?:owner[_-]?)?(?:account|organization|org|user)[_-]?(?:uuid|id))";
+
+lazy_static! {
+    static ref ACCOUNT_IDENTIFIER_FIELDS: NamedFields = NamedFields::new(ACCOUNT_IDENTIFIER_NAMES);
+    /// A JSON pair escaped more than once (`\\\"accountUuid\\\":\\\"...\\\"`: a
+    /// transcript inside a JSON string inside another), which
+    /// [`ACCOUNT_IDENTIFIER_FIELDS`] does not read: its delimiters are an odd
+    /// run of three or more backslashes and a quote.
+    static ref ACCOUNT_IDENTIFIER_DEEP_PAIR: Regex = Regex::new(&format!(
+        r#"(?P<key>(?:\\\\)+\\"{ACCOUNT_IDENTIFIER_NAMES}(?:\\\\)+\\"\s*:\s*)(?P<open>(?:\\\\)+\\")(?P<value>(?:[^"\\]|\\\\)*?)(?P<close>(?:\\\\)+\\")"#
+    ))
+    .expect("Failed to compile the deep account identifier regex");
+    /// The key of [`pseudonym`], drawn once per process.
+    static ref PSEUDONYM_KEY: [u8; 32] = rand::random();
+}
+
+/// Mask the values of account, organization and user identifier fields
+/// ([`ACCOUNT_IDENTIFIER_NAMES`]), one `*` per character, in every shape the
+/// secret-named fields are found in: JSON, JSON escaped inside a string,
+/// `key=value`, `--flag value`; and in a JSON pair escaped more than once
+/// (an odd run of backslashes before each quote). Unset values (`null`,
+/// `false`) stay. Part of [`redact_log_line`] (every log line and the Sentry
+/// scrubber), not of [`redact_text`]: text shown to the operator keeps them,
+/// and a surface that carries such records elsewhere calls it.
+pub fn redact_account_identifiers(text: &str) -> String {
+    let masked = ACCOUNT_IDENTIFIER_FIELDS.mask(text);
+    ACCOUNT_IDENTIFIER_DEEP_PAIR
+        .replace_all(&masked, |caps: &Captures| {
+            let stars = "*".repeat(caps["value"].chars().count());
+            format!("{}{}{stars}{}", &caps["key"], &caps["open"], &caps["close"])
+        })
+        .into_owned()
+}
+
+/// A pseudonym of `value` for this process: the same value gets the same
+/// pseudonym for the life of the process, and nothing outside it can tell
+/// the value or link the pseudonym to another process's (a keyed SHA-256,
+/// the key drawn at random the first time, 48 bits shown). For an
+/// identifier whose linkage between records matters to a log's reader
+/// (which records belong to one session), where a mask would erase it.
+///
+/// The key is drawn again at every process start, so the pseudonyms change
+/// with each run: the same value in the logs of two runs (or of two
+/// processes) carries two pseudonyms, and those logs cannot be joined on it.
+pub fn pseudonym(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(*PSEUDONYM_KEY)
+        .chain_update(value.as_bytes())
+        .finalize();
+    format!("pseudonym:{}", hex::encode(&digest[..6]))
+}
+
+#[cfg(test)]
+mod account_identifier_tests {
+    use super::*;
+
+    // Sanitized shapes: no real account or organization.
+    const ACCOUNT: &str = "11111111-2222-4333-8444-555555555555";
+    const ORG: &str = "66666666-7777-4888-9999-000000000000";
+
+    /// The identifiers of a transcript record escaped inside a JSON string
+    /// (a raw-session dump), of plain JSON, of `key=value` and of a flag
+    /// are masked, whatever their casing; the quoting stays.
+    #[test]
+    fn account_identifiers_are_masked_in_every_casing_and_escaping() {
+        let line = format!(
+            concat!(
+                r#"{{"transcript":"{{\"type\":\"session-owner\",\"accountUuid\":\"{a}\","#,
+                r#"\"organizationUuid\":\"{o}\",\"ownerAccountUuid\":\"{a}\","#,
+                r#"\"ownerOrganizationUuid\":\"{o}\"}}","account_uuid":"{a}","#,
+                r#""org_id":"{o}","userId":"{a}","owner_organization_uuid": "{o}"}}"#,
+                r#" account-id={a} --user-id {a}"#
+            ),
+            a = ACCOUNT,
+            o = ORG
+        );
+        let masked = redact_account_identifiers(&line);
+        assert!(!masked.contains(ACCOUNT), "{masked}");
+        assert!(!masked.contains(ORG), "{masked}");
+        let stars = "*".repeat(ACCOUNT.len());
+        assert!(
+            masked.contains(&format!(r#"\"accountUuid\":\"{stars}\""#)),
+            "{masked}"
+        );
+        assert!(
+            masked.contains(&format!(r#""account_uuid":"{stars}""#)),
+            "{masked}"
+        );
+        assert!(masked.contains(r#"{"transcript":"{\"type\":\"session-owner\","#));
+    }
+
+    /// A record escaped twice (a transcript inside a JSON string inside
+    /// another: three backslashes before each quote, seven a level deeper)
+    /// has its identifiers masked too, with its delimiters kept.
+    #[test]
+    fn account_identifiers_escaped_more_than_once_are_masked() {
+        let line = format!(
+            concat!(
+                r#"{{"payload":"{{\"transcript\":\"{{\\\"type\\\":\\\"session-owner\\\","#,
+                r#"\\\"accountUuid\\\":\\\"{a}\\\",\\\"ownerOrganizationUuid\\\": \\\"{o}\\\","#,
+                r#"\\\"uuid\\\":\\\"record-1\\\",\\\"userId\\\":null,"#,
+                r#"\\\\\\\"org_id\\\\\\\":\\\\\\\"{o}\\\\\\\"}}\"}}"}}"#
+            ),
+            a = ACCOUNT,
+            o = ORG
+        );
+        let masked = redact_account_identifiers(&line);
+        assert!(!masked.contains(ACCOUNT), "{masked}");
+        assert!(!masked.contains(ORG), "{masked}");
+        let stars = "*".repeat(ACCOUNT.len());
+        assert!(
+            masked.contains(&format!(r#"\\\"accountUuid\\\":\\\"{stars}\\\","#)),
+            "{masked}"
+        );
+        assert!(
+            masked.contains(&format!(
+                r#"\\\\\\\"org_id\\\\\\\":\\\\\\\"{stars}\\\\\\\"}}"#
+            )),
+            "{masked}"
+        );
+        assert!(
+            masked.contains(r#"\\\"uuid\\\":\\\"record-1\\\""#),
+            "{masked}"
+        );
+        assert!(masked.contains(r#"\\\"userId\\\":null"#), "{masked}");
+        assert_eq!(masked.len(), line.len(), "only the values change");
+    }
+
+    /// Other identifiers, unset values and prose stay as they are.
+    #[test]
+    fn other_identifiers_and_unset_values_stay() {
+        for kept in [
+            r#"{"uuid":"aaaa-bbbb","parentUuid":"cccc","sessionId":"dddd","requestId":"eeee"}"#,
+            r#"{"accountUuid":null,"userId":false}"#,
+            "the account id is not known",
+        ] {
+            assert_eq!(redact_account_identifiers(kept), kept);
+        }
+    }
+
+    /// The log writer masks them too, plain, escaped once and escaped twice,
+    /// with the rest of the line as the writer leaves it.
+    #[test]
+    fn the_log_writer_masks_account_identifiers_at_any_depth() {
+        let line = format!(
+            concat!(
+                r#"raw session {{"accountUuid":"{a}","payload":"{{\"organizationUuid\":\"{o}\","#,
+                r#"\"inner\":\"{{\\\"userId\\\":\\\"{a}\\\"}}\"}}"}} user_id={o}"#
+            ),
+            a = ACCOUNT,
+            o = ORG
+        );
+        let masked = redact_log_line(&line);
+        assert!(!masked.contains(ACCOUNT), "{masked}");
+        assert!(!masked.contains(ORG), "{masked}");
+        assert!(
+            masked.starts_with("raw session {\"accountUuid\":\""),
+            "{masked}"
+        );
+        assert!(masked.contains(r#"\\\"userId\\\":\\\""#), "{masked}");
+        // Operator-facing text keeps them.
+        assert!(redact_text(&line).contains(ACCOUNT));
+    }
+
+    /// A pseudonym links equal values within the process and shows neither.
+    #[test]
+    fn a_pseudonym_links_equal_values_and_hides_them() {
+        let account = pseudonym(ACCOUNT);
+        assert_eq!(account, pseudonym(ACCOUNT));
+        assert_ne!(account, pseudonym(ORG));
+        assert!(!account.contains(ACCOUNT));
+        assert!(account.starts_with("pseudonym:"), "{account}");
+        assert_eq!(account.len(), "pseudonym:".len() + 12);
+        // Keyed: not the plain hash, which anyone could compute from a
+        // guessed identifier.
+        use sha2::{Digest, Sha256};
+        let plain = hex::encode(&Sha256::digest(ACCOUNT.as_bytes())[..6]);
+        assert!(!account.ends_with(&plain), "{account}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1675,6 +1901,34 @@ pub const COMMAND_LINE_ARG_MAX_CHARS: usize = 256;
 /// token of a shape or under an option not listed here, a client run by a
 /// wrapper not listed here.
 pub fn redact_command_line<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    command_line_redacted(args, CommandRedaction::Outbound)
+}
+
+/// What a command-line redaction is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandRedaction {
+    /// Off the host ([`redact_command_line`]): the credentials, every
+    /// assignment's value, and each argument capped.
+    Outbound,
+    /// Kept on the host for the detector to read again
+    /// ([`mask_command_line_secrets`]): the credentials and nothing else.
+    SecretsOnly,
+}
+
+/// The credentials of a captured command line masked, and nothing else (for
+/// the grading evidence the re-grade replays): what [`redact_command_line`]
+/// masks as a credential (a client's credential option, a secret-named
+/// option or field, a token shape, a credential header, a secret-named JVM
+/// property, a secret-named `NAME=value`), with every other argument as it
+/// was: no [`COMMAND_LINE_ARG_MAX_CHARS`] cap, and a `NAME=value` whose name
+/// is not a secret's keeps its value unless the value has a token's shape.
+/// So a change means a credential was masked. [`redact_command_line`] of the
+/// result is [`redact_command_line`] of the original.
+pub fn mask_command_line_secrets<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    command_line_redacted(args, CommandRedaction::SecretsOnly)
+}
+
+fn command_line_redacted<S: AsRef<str>>(args: &[S], mode: CommandRedaction) -> Vec<String> {
     let words: Vec<&str> = args.iter().map(|arg| arg.as_ref()).collect();
     let pieces: Vec<CommandPiece> = words
         .iter()
@@ -1698,19 +1952,34 @@ pub fn redact_command_line<S: AsRef<str>>(args: &[S]) -> Vec<String> {
             None => word.to_string(),
         })
         .collect();
-    let mut out: Vec<String> = redact_cli_args(&args, &[])
-        .into_iter()
+    let cli = redact_cli_args(&args, &[]);
+    let mut out: Vec<String> = cli
+        .iter()
         .map(|arg| match arg.split_once('=') {
-            Some((name, value)) if is_assignment_name(name) && !value.is_empty() => {
+            Some((name, value))
+                if is_assignment_name(name)
+                    && !value.is_empty()
+                    && (mode == CommandRedaction::Outbound || is_secret_field_name(name)) =>
+            {
                 format!("{name}={REDACTED}")
             }
-            _ => redact_java_properties(&redact_credential_header_options(&redact_text(&arg))),
+            _ => redact_java_properties(&redact_credential_header_options(&redact_text(arg))),
         })
         .collect();
     // A secret-named word and its value as two arguments (`aws configure set
     // aws_secret_access_key VALUE`): read as the text form reads the pair.
+    // A value that is an assignment (`password FOO=bar`, a base64 secret
+    // `AbC==`) is read as it was before its own masking, which differs by
+    // mode (the outbound form masks every assignment's value): the pair
+    // masks the whole word, so both modes mask it alike and the outbound
+    // form of the masked command stays the outbound form of the command.
     for index in 1..out.len() {
-        let (name, value) = (&out[index - 1], &out[index]);
+        let value = if is_assignment_word(&cli[index]) {
+            &cli[index]
+        } else {
+            &out[index]
+        };
+        let name = &out[index - 1];
         if name.starts_with('-')
             || name.contains(char::is_whitespace)
             || value.starts_with('-')
@@ -1740,7 +2009,10 @@ pub fn redact_command_line<S: AsRef<str>>(args: &[S]) -> Vec<String> {
             out[index] = masked;
         }
     }
-    out.into_iter().map(cap_argument).collect()
+    match mode {
+        CommandRedaction::Outbound => out.into_iter().map(cap_argument).collect(),
+        CommandRedaction::SecretsOnly => out,
+    }
 }
 
 /// A command, or a path taken from one (an interpreter's inline `-c` script),
@@ -1749,8 +2021,15 @@ pub fn redact_command_line<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 /// [`COMMAND_LINE_ARG_MAX_CHARS`] cap. The same limit holds: what is not a
 /// known shape, a named field or a listed client's option stays.
 pub fn redact_command_text(text: &str) -> String {
-    cap_argument(redact_java_properties(&redact_credential_header_options(
-        &redact_text(&redact_client_credentials_in_text(text, 0)),
+    cap_argument(mask_command_text_secrets(text))
+}
+
+/// The credentials of a command, or of a path taken from one, masked as
+/// [`redact_command_text`] masks them, and nothing else: no
+/// [`COMMAND_LINE_ARG_MAX_CHARS`] cap ([`mask_command_line_secrets`]).
+pub fn mask_command_text_secrets(text: &str) -> String {
+    redact_java_properties(&redact_credential_header_options(&redact_text(
+        &redact_client_credentials_in_text(text, 0),
     )))
 }
 
@@ -1875,6 +2154,21 @@ pub fn redacted_command_keys() -> Vec<&'static str> {
 /// This is a redaction of known shapes, not a guarantee that no secret
 /// travels: see [`redact_command_line`] for what stays.
 pub fn redact_command_lines_in_json(value: &mut Value) {
+    command_lines_in_json(value, CommandRedaction::Outbound);
+}
+
+/// The credentials of every captured command line in a JSON document masked
+/// in place, and nothing else ([`mask_command_line_secrets`],
+/// [`mask_command_text_secrets`]): for what stays on the host for the
+/// detector to read again (the grading evidence). A
+/// [`COMMAND_DIGEST_KEYS`] value is digested as off the host; a caller that
+/// keeps it equal to its command's words restores it when no command
+/// changed.
+pub fn mask_command_secrets_in_json(value: &mut Value) {
+    command_lines_in_json(value, CommandRedaction::SecretsOnly);
+}
+
+fn command_lines_in_json(value: &mut Value, mode: CommandRedaction) {
     match value {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
@@ -1897,7 +2191,7 @@ pub fn redact_command_lines_in_json(value: &mut Value) {
                                     .unwrap_or_else(|| a.to_string())
                             })
                             .collect();
-                        *args = redact_command_line(&text)
+                        *args = command_line_redacted(&text, mode)
                             .into_iter()
                             .map(Value::String)
                             .collect();
@@ -1906,16 +2200,21 @@ pub fn redact_command_lines_in_json(value: &mut Value) {
                         if COMMAND_LINE_ARRAY_KEYS.contains(&key)
                             || COMMAND_TEXT_KEYS.contains(&key) =>
                     {
-                        *text = redact_command_text(text);
+                        *text = match mode {
+                            CommandRedaction::Outbound => redact_command_text(text),
+                            CommandRedaction::SecretsOnly => mask_command_text_secrets(text),
+                        };
                     }
                     Value::String(text) if COMMAND_DIGEST_KEYS.contains(&key) => {
                         *text = digest_command_key(text);
                     }
-                    _ => redact_command_lines_in_json(item),
+                    _ => command_lines_in_json(item, mode),
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(redact_command_lines_in_json),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| command_lines_in_json(item, mode)),
         Value::String(text) => {
             let trimmed = text.trim_start();
             if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
@@ -1923,7 +2222,7 @@ pub fn redact_command_lines_in_json(value: &mut Value) {
             }
             if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
                 let before = inner.clone();
-                redact_command_lines_in_json(&mut inner);
+                command_lines_in_json(&mut inner, mode);
                 if inner != before {
                     if let Ok(redacted) = serde_json::to_string(&inner) {
                         *text = redacted;
@@ -1937,7 +2236,8 @@ pub fn redact_command_lines_in_json(value: &mut Value) {
 
 /// [`redact_command_lines_in_json`] on a serialized document; text that is not
 /// JSON is returned unchanged, and a document with nothing to redact keeps its
-/// formatting.
+/// formatting. A redacted document keeps its layout: written on one line, it
+/// stays on one line ([`reserialize_like`]).
 pub fn redact_command_lines_in_json_text(text: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(text) else {
         return text.to_string();
@@ -1947,7 +2247,603 @@ pub fn redact_command_lines_in_json_text(text: &str) -> String {
     if value == before {
         return text.to_string();
     }
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string())
+    reserialize_like(text, &value)
+}
+
+/// `value` serialized the way `original` was: on one line when `original`
+/// had none, indented otherwise.
+fn reserialize_like(original: &str, value: &Value) -> String {
+    let serialized = if original.trim().contains('\n') {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    };
+    serialized.unwrap_or_else(|_| original.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Text that quotes commands (finding descriptions, model reasoning, log lines)
+// ---------------------------------------------------------------------------
+
+lazy_static! {
+    /// A name of a client of [`CLIENT_CREDENTIAL_OPTIONS`] or of a wrapper
+    /// that takes a credential (`sshpass`), with an optional `.exe`: the
+    /// candidates [`client_mentions`] reads further. ASCII, case aside.
+    static ref CLIENT_PROGRAM_MENTION: Regex = {
+        let names: Vec<String> = CLIENT_CREDENTIAL_OPTIONS
+            .iter()
+            .flat_map(|client| client.programs.iter())
+            .chain(
+                COMMAND_WRAPPERS
+                    .iter()
+                    .filter(|wrapper| !wrapper.credential.is_empty())
+                    .flat_map(|wrapper| wrapper.names.iter()),
+            )
+            .map(|name| regex::escape(name))
+            .collect();
+        Regex::new(&format!(r"(?i-u)\b(?:{})(?:\.exe)?\b", names.join("|")))
+            .expect("Failed to compile client program regex")
+    };
+}
+
+/// The most words of prose read as one command, the client's name among them.
+const PROSE_COMMAND_MAX_WORDS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many words the prose reading read, summed over its commands (a
+    /// word read in two commands counts twice): the cost bound's witness.
+    static PROSE_WORDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many client names a command of prose reads on past as the values of
+/// options (`mysql -h docker -u root -p...`: GitLab's dind host is
+/// `docker`) or as URLs without their scheme (`curl localhost:8080/mysql -u
+/// ...`) before the next one ends it. Each word is then read in at most
+/// this many plus two commands.
+const PROSE_VALUE_MENTIONS_READ_ON: usize = 2;
+
+/// Characters glued to a client's name that start a command in a shell
+/// (`x|curl`, `a;curl`, `true&&curl`) or in a transcript's rendering
+/// (`→curl`); `$(` is read with them ([`client_mentions`]).
+const PROSE_COMMAND_STARTERS: &[char] = &['|', ';', '&', '\u{2192}'];
+
+/// Characters around a word of prose that are not part of it: quotes,
+/// backticks and brackets before it; those, and the punctuation that ends a
+/// clause, after it. A trailing `:` stays (`curl -u KEY:`).
+const PROSE_WORD_LEAD: &[char] = &['"', '\'', '`', '(', '[', '{', '<'];
+const PROSE_WORD_TRAIL: &[char] = &['"', '\'', '`', ')', ']', '}', '>', '.', ',', ';', '!', '?'];
+
+/// A word of prose: its whole span, its core (what a command would read)
+/// and whether a line ended before it.
+#[derive(Clone, Copy)]
+struct ProseWord {
+    span: (usize, usize),
+    core: (usize, usize),
+    after_newline: bool,
+}
+
+/// How many of each bracket a word holds: `(`, `)`, `[`, `]`, `{`, `}`.
+/// Counted once per word, then kept up to date while its ends are trimmed:
+/// recounting the rest of the word for each bracket trimmed made a word that
+/// opens with a run of brackets quadratic (16 KB of `(` took 0.34 s).
+#[derive(Clone, Copy, Default)]
+struct BracketCounts([usize; 6]);
+
+impl BracketCounts {
+    fn slot(c: char) -> Option<usize> {
+        match c {
+            '(' => Some(0),
+            ')' => Some(1),
+            '[' => Some(2),
+            ']' => Some(3),
+            '{' => Some(4),
+            '}' => Some(5),
+            _ => None,
+        }
+    }
+
+    fn of(word: &str) -> Self {
+        let mut counts = Self::default();
+        for b in word.bytes() {
+            if let Some(slot) = Self::slot(char::from(b)) {
+                counts.0[slot] += 1;
+            }
+        }
+        counts
+    }
+
+    fn get(&self, c: char) -> usize {
+        Self::slot(c).map_or(0, |slot| self.0[slot])
+    }
+
+    fn remove(&mut self, c: char) {
+        if let Some(slot) = Self::slot(c) {
+            self.0[slot] = self.0[slot].saturating_sub(1);
+        }
+    }
+}
+
+/// `word` without the [`PROSE_WORD_LEAD`] characters that start it, except
+/// an opening bracket the word itself closes: `[REDACTED]` stays whole (a
+/// second redaction finds the value masked); the `(` of `(see mysql -p)`
+/// still goes. Linear in the word.
+fn trim_word_lead(word: &str) -> &str {
+    // What follows the characters looked at so far; no lead character is a
+    // closing bracket, so the closers of the rest are the word's.
+    let mut rest = BracketCounts::of(word);
+    let mut start = 0;
+    for c in word.chars() {
+        if !PROSE_WORD_LEAD.contains(&c) {
+            break;
+        }
+        rest.remove(c);
+        let closer = match c {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            _ => None,
+        };
+        if closer.is_some_and(|closer| rest.get(closer) > rest.get(c)) {
+            break;
+        }
+        start += c.len_utf8();
+    }
+    &word[start..]
+}
+
+/// `word` without the [`PROSE_WORD_TRAIL`] characters that end it, except a
+/// closing bracket that closes one opened inside the word: `-p[REDACTED]`
+/// keeps its marker whole (a second redaction finds it masked), `f(x)` its
+/// parenthesis; the `)` of `(see mysql -p)` still goes. Linear in the word.
+fn trim_word_trail(word: &str) -> &str {
+    // What precedes the characters looked at so far.
+    let mut inner = BracketCounts::of(word);
+    let mut end = word.len();
+    for c in word.chars().rev() {
+        if !PROSE_WORD_TRAIL.contains(&c) {
+            break;
+        }
+        inner.remove(c);
+        let opener = match c {
+            ')' => Some('('),
+            ']' => Some('['),
+            '}' => Some('{'),
+            _ => None,
+        };
+        if opener.is_some_and(|opener| inner.get(opener) > inner.get(c)) {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    &word[..end]
+}
+
+/// The core of a word of prose (`raw`, starting at byte `from` of its text):
+/// the byte range left once [`trim_word_lead`] and [`trim_word_trail`] took
+/// what surrounds it, empty when nothing is left.
+fn prose_word_core(raw: &str, from: usize) -> (usize, usize) {
+    let lead = raw.len() - trim_word_lead(raw).len();
+    let rest = &raw[lead..];
+    let trail = rest.len() - trim_word_trail(rest).len();
+    if lead + trail >= raw.len() {
+        (from, from)
+    } else {
+        (from + lead, from + raw.len() - trail)
+    }
+}
+
+/// The word of prose at or after byte `from` (whitespace before it is
+/// skipped), and the byte after it.
+fn next_prose_word(text: &str, from: usize) -> Option<(ProseWord, usize)> {
+    let rest = &text[from..];
+    let (offset, _) = rest.char_indices().find(|(_, c)| !c.is_whitespace())?;
+    let after_newline = rest[..offset].contains('\n');
+    let start = from + offset;
+    let end = text[start..]
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(text.len(), |(at, _)| start + at);
+    let word = ProseWord {
+        span: (start, end),
+        core: prose_word_core(&text[start..end], start),
+        after_newline,
+    };
+    Some((word, end))
+}
+
+/// The words of a text from a client's name on, each read once while the
+/// commands that hold it overlap: the commands start in the order of the
+/// text, and each one asks for its words from its first on.
+struct ProseWords<'a> {
+    text: &'a str,
+    words: std::collections::VecDeque<ProseWord>,
+    /// Where the word after the last one read starts to be looked for.
+    from: usize,
+}
+
+impl<'a> ProseWords<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            words: std::collections::VecDeque::new(),
+            from: 0,
+        }
+    }
+
+    /// Make the word that starts at `start` the first one. The words read
+    /// before it go; when it is not one of those read (a client's name
+    /// glued to an operator starts inside a word), reading starts over at
+    /// `start`.
+    fn start_at(&mut self, start: usize) {
+        while self.words.front().is_some_and(|word| word.span.0 < start) {
+            self.words.pop_front();
+        }
+        if self.words.front().is_none_or(|word| word.span.0 != start) {
+            self.words.clear();
+            self.from = start;
+        }
+    }
+
+    /// The `index`-th word from the first one, if the text has it.
+    fn get(&mut self, index: usize) -> Option<ProseWord> {
+        while self.words.len() <= index {
+            let (word, after) = next_prose_word(self.text, self.from)?;
+            self.words.push_back(word);
+            self.from = after;
+        }
+        Some(self.words[index])
+    }
+}
+
+/// An option that may take the next word as its value: `-h`, `--host`,
+/// `-it`; not `--` or `-`. `--protocol=tcp` counts too: a client's name
+/// after it is then read on past (`mysql --protocol=tcp docker -u root
+/// -p...` keeps its credential masked), at the price of reading another
+/// client's options as the first one's (`unzip --overwrite=all mysql -P
+/// 3306`: unzip's `-P` is its password), which errs toward masking.
+fn is_prose_option_word(core: &str) -> bool {
+    core.len() > 1 && core.starts_with('-') && core != "--"
+}
+
+/// A URL without its scheme: a word whose first `/`-separated segment is a
+/// host, a `name:port` or a dotted name (`localhost:8080/api/v1/mysql`,
+/// `example.com/download/zip`). `./mysql`, `../bin/mysql`, `bin/mysql`,
+/// `/usr/bin/mysql` and `C:/tools/mysql` are not. A dotted directory
+/// (`backup.tar/mysql`, `mysql-8.0.33-linux/bin/mysql`) reads as a host
+/// too, which is harmless: such a word still starts a command of its own,
+/// so a client run from it keeps its credential masked; only the command
+/// before it reads on past it ([`redact_client_credentials_in_prose`]).
+fn begins_with_host(core: &str) -> bool {
+    let Some((first, _)) = core.split_once('/') else {
+        return false;
+    };
+    match first.rsplit_once(':') {
+        Some((name, port)) => {
+            !name.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => first.contains('.') && first != "." && first != "..",
+    }
+}
+
+/// Where each word that names a credential-taking client starts, in order:
+/// a [`CLIENT_PROGRAM_MENTION`] followed by a space (the only way a command
+/// goes on to an option) whose whole word, its leading quotes and brackets
+/// aside, is the client's program or a path to it, and not a URL. The word
+/// starts after a space, or after what starts a command glued to it
+/// ([`PROSE_COMMAND_STARTERS`], `$(`: `TOKEN=$(curl -u ...)`). A URL's
+/// scheme (`https:`), a joined name (`git-remote-https`, `x=curl`,
+/// `foo.curl`) and a quoted value (`Some("https")`) are not commands;
+/// neither is a name that ends the text. Linear in the text: a mention ends
+/// its word, so each word is read back at most once.
+fn client_mentions(text: &str) -> Vec<usize> {
+    let mut starts: Vec<usize> = Vec::new();
+    for found in CLIENT_PROGRAM_MENTION.find_iter(text) {
+        if !text[found.end()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        {
+            continue;
+        }
+        let word_start = text[..found.start()]
+            .char_indices()
+            .rev()
+            .find(|&(at, c)| {
+                c.is_whitespace()
+                    || PROSE_COMMAND_STARTERS.contains(&c)
+                    || (c == '(' && text[..at].ends_with('$'))
+            })
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        let word = &text[word_start..found.end()];
+        if word.contains("://") || starts.last() == Some(&word_start) {
+            continue;
+        }
+        let (from, to) = prose_word_core(word, 0);
+        let core = &word[from..to];
+        let names_client = client_for_program(core).is_some()
+            || wrapper_for_program(core).is_some_and(|wrapper| !wrapper.credential.is_empty());
+        if !core.is_empty() && names_client {
+            starts.push(word_start);
+        }
+    }
+    starts
+}
+
+/// Whether the command a word belongs to ends after it: the word closes a
+/// clause or a quote, or a line ends after it without a `\\` continuation.
+fn prose_command_ends_after(text: &str, word: &ProseWord, next: Option<&ProseWord>) -> bool {
+    let raw = &text[word.span.0..word.span.1];
+    if raw.ends_with(['.', ',', ';', '!', '?', '"', '\'', '`', ')']) {
+        return true;
+    }
+    if COMMAND_SEPARATOR_WORDS.contains(&raw) {
+        return true;
+    }
+    next.is_some_and(|next| {
+        COMMAND_SEPARATOR_WORDS.contains(&&text[next.span.0..next.span.1])
+            || (next.after_newline && raw != "\\")
+    })
+}
+
+/// The credentials a command quoted in free text gives a client, masked:
+/// from each word that names a client of [`CLIENT_CREDENTIAL_OPTIONS`] or
+/// `sshpass` ([`client_mentions`]), the words up to the end of the clause,
+/// the quote or the line (a `\\` continuation joins two lines) are read as
+/// that command's ([`client_credential_replacements`]): `ran curl -u
+/// admin:pw https://x`, `then mysql -uroot -ppw prod`, `"sshpass -p pw ssh
+/// host"`. Everything else stays as it was, so a sentence keeps its words; a
+/// client's name with no credential option after it changes nothing. For
+/// the free text of finding descriptions, model reasoning and log lines,
+/// where a command is written without being quoted as one.
+///
+/// A command is read as its first [`PROSE_COMMAND_MAX_WORDS`] words, the
+/// client's name among them, and each client's name in it also starts a
+/// command of its own (`docker run -it mysql -p...` is read as docker's and
+/// as mysql's). A client's name right after an option word
+/// ([`is_prose_option_word`]: `-h`, `-it`, `--protocol=tcp`) is read as
+/// that option's value and the command reads on (`mysql -h docker -u root
+/// -p...`), and so is a URL without its scheme whose last segment names a
+/// client ([`begins_with_host`]: `curl -X GET localhost:8080/api/v1/mysql
+/// -u admin:pw`), past at most [`PROSE_VALUE_MENTIONS_READ_ON`] such names
+/// in all; any other client's name, or one more, is read as a word of the
+/// command, which then ends. Each word is so read in at most four commands,
+/// and a text costs time linear in its length however many clients it
+/// names. The reading stops at a client's name that is an operand of the
+/// command: past it, the next command's options would be read as the first
+/// one's (`unzip a.zip then mysql -P 3306`). The command form
+/// ([`redact_command_text`]) has none of these bounds.
+pub fn redact_client_credentials_in_prose(text: &str) -> String {
+    let mentions = client_mentions(text);
+    if mentions.is_empty() {
+        return text.to_string();
+    }
+    let mut words = ProseWords::new(text);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (index, &start) in mentions.iter().enumerate() {
+        words.start_at(start);
+        // The client names after this one, in order, and how many the
+        // command read on past.
+        let mut upcoming = index + 1;
+        let mut read_on = 0;
+        let mut count = 0;
+        while let Some(word) = words.get(count) {
+            count += 1;
+            if count > 1
+                && mentions
+                    .get(upcoming)
+                    .is_some_and(|&mention| word.span.1 > mention)
+            {
+                let mention = mentions[upcoming];
+                upcoming += 1;
+                let option_value = word.span.0 == mention
+                    && (begins_with_host(&text[word.core.0..word.core.1])
+                        || words.get(count - 2).is_some_and(|before| {
+                            is_prose_option_word(&text[before.core.0..before.core.1])
+                        }));
+                if !option_value || read_on == PROSE_VALUE_MENTIONS_READ_ON {
+                    break;
+                }
+                read_on += 1;
+            }
+            if count == PROSE_COMMAND_MAX_WORDS {
+                break;
+            }
+            let next = words.get(count);
+            if next.is_none() || prose_command_ends_after(text, &word, next.as_ref()) {
+                break;
+            }
+        }
+        #[cfg(test)]
+        PROSE_WORDS_READ.with(|read| read.set(read.get() + count));
+        let command: Vec<(usize, usize)> = (0..count)
+            .filter_map(|at| words.get(at).map(|word| word.core))
+            .collect();
+        let command_words: Vec<&str> = command.iter().map(|&(from, to)| &text[from..to]).collect();
+        for (offset, replacement) in simple_command_replacements(&command_words) {
+            let core = command[offset];
+            edits.push((core.0, core.1, replacement));
+        }
+    }
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    edits.sort_by_key(|(from, to, _)| (*from, std::cmp::Reverse(*to)));
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    for (from, to, replacement) in edits {
+        if from < copied {
+            continue;
+        }
+        out.push_str(&text[copied..from]);
+        out.push_str(&replacement);
+        copied = to;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Credentials out of prose that may quote commands, its words kept: known
+/// token shapes ([`redact_secret_tokens`]), a client's credential options
+/// ([`redact_client_credentials_in_prose`]) and secret-named options and
+/// assignments (`--password=...`, `--token abc`, `PGPASSWORD=...`). Unlike
+/// [`redact_text`], a secret name followed by spaces alone or by `:` is read
+/// as prose (`the token cache`, `credential planting`, `Secret: the file`),
+/// where [`redact_text`] masks the word that follows.
+pub fn redact_prose_credentials(text: &str) -> String {
+    SECRET_ASSIGNMENTS.mask(&redact_client_credentials_in_prose(&redact_secret_tokens(
+        text,
+    )))
+}
+
+/// A finding description, a model's reasoning or an alert about to leave the
+/// host (the Portal, Slack, Telegram, webhooks, MCP, an export): the commands
+/// it quotes between backticks redacted as commands
+/// ([`redact_command_text`], a `\\`-continued line read with the next), and
+/// the prose around them through [`redact_prose_credentials`], so its words
+/// stay. A quote of plain words alone (`` `token cache` ``) is prose. A run
+/// of backticks closes only on a run of the same length (a fence closes on
+/// a fence); a run that is not closed is prose, where a client's
+/// credentials are still masked. Applying it twice changes nothing more.
+pub fn redact_outbound_text(text: &str) -> String {
+    if !text.contains('`') {
+        return redact_prose_credentials(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut prose_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let run = backtick_run(bytes, i);
+        let content_start = i + run;
+        match closing_backtick_run(bytes, content_start, run) {
+            Some(close) => {
+                out.push_str(&redact_prose_credentials(&text[prose_start..i]));
+                out.push_str(&text[i..content_start]);
+                out.push_str(&redact_quoted_command(&text[content_start..close]));
+                out.push_str(&text[close..close + run]);
+                i = close + run;
+                prose_start = i;
+            }
+            None => i = content_start,
+        }
+    }
+    out.push_str(&redact_prose_credentials(&text[prose_start..]));
+    out
+}
+
+fn backtick_run(bytes: &[u8], from: usize) -> usize {
+    bytes[from..].iter().take_while(|b| **b == b'`').count()
+}
+
+/// Where the run of exactly `run` backticks that closes a quote opened
+/// before `from` starts.
+fn closing_backtick_run(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let len = backtick_run(bytes, i);
+            if len == run {
+                return Some(i);
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Words of prose only: letters, `_`, `'` and `-`, none starting with `-`
+/// (`` `token cache` ``, `` `secret store` ``). Such a quote names
+/// something; it is no command.
+fn is_plain_word_quote(segment: &str) -> bool {
+    segment.split_whitespace().all(|word| {
+        let word = word.trim_matches(PROSE_WORD_TRAIL);
+        !word.starts_with('-') && is_plain_word(word)
+    })
+}
+
+/// The content of a backtick quote: a command, or a fenced block of them,
+/// redacted line by line, a line ending in `\\` read with the next one. A
+/// quote of plain words is prose.
+fn redact_quoted_command(segment: &str) -> String {
+    if is_plain_word_quote(segment) {
+        return redact_prose_credentials(segment);
+    }
+    // The client options of a command continued over lines, read whole;
+    // then each line as a command.
+    let joined = redact_client_credentials_in_prose(segment);
+    joined
+        .split('\n')
+        .map(redact_command_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// JSON keys whose string value is text that may quote a command: a
+/// finding's description, a model's reasoning.
+const QUOTING_TEXT_KEYS: &[&str] = &["description", "reasoning", "model_reasoning"];
+
+/// A JSON document about to leave the host with its captured commands
+/// redacted ([`redact_command_lines_in_json`]) and every value under a
+/// [`QUOTING_TEXT_KEYS`] key through [`redact_outbound_text`]. A JSON
+/// document carried in a string value is redacted the same way.
+pub fn redact_outbound_json(value: &mut Value) {
+    redact_command_lines_in_json(value);
+    redact_quoting_text_in_json(value);
+}
+
+fn redact_quoting_text_in_json(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                match item {
+                    Value::String(text) if QUOTING_TEXT_KEYS.contains(&key.as_str()) => {
+                        *text = redact_outbound_text(text);
+                    }
+                    _ => redact_quoting_text_in_json(item),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_quoting_text_in_json),
+        Value::String(text) => {
+            let trimmed = text.trim_start();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return;
+            }
+            if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
+                let before = inner.clone();
+                redact_quoting_text_in_json(&mut inner);
+                if inner != before {
+                    if let Ok(redacted) = serde_json::to_string(&inner) {
+                        *text = redacted;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`redact_outbound_json`] on a serialized document, its formatting kept
+/// when nothing changed and its layout when something did (one line stays
+/// one line, [`reserialize_like`]). Text that is not JSON goes through
+/// [`redact_outbound_text`].
+pub fn redact_outbound_json_text(text: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+        return redact_outbound_text(text);
+    };
+    let before = value.clone();
+    redact_outbound_json(&mut value);
+    if value == before {
+        return text.to_string();
+    }
+    reserialize_like(text, &value)
 }
 
 fn cap_argument(arg: String) -> String {
@@ -2358,6 +3254,27 @@ mod tests {
     }
 
     #[test]
+    fn pgp_private_key_blocks_and_openvpn_static_keys_are_masked() {
+        for block in [
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGXyz\n=AbCd\n-----END PGP PRIVATE KEY BLOCK-----",
+            "-----BEGIN OpenVPN Static key V1-----\n6acef03f62675b4b1bbd03e53b187727\n-----END OpenVPN Static key V1-----",
+            r"-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGXyz\n-----END PGP PRIVATE KEY BLOCK-----",
+        ] {
+            assert_eq!(
+                redact_log_line(&format!("loaded {block} ok")),
+                "loaded [REDACTED] ok"
+            );
+        }
+        // Public PGP blocks and signatures are not secrets.
+        for public in [
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQENBF\n-----END PGP PUBLIC KEY BLOCK-----",
+            "-----BEGIN PGP SIGNATURE-----\niQEz\n-----END PGP SIGNATURE-----",
+        ] {
+            assert_eq!(redact_text(public), public);
+        }
+    }
+
+    #[test]
     fn secret_named_fields_are_masked_in_every_shape() {
         for (input, leaked) in [
             (r#"{"pin":"123456"}"#, "123456"),
@@ -2658,6 +3575,7 @@ mod tests {
             ("{'password': 'hunter2'}", "hunter2"),
             ("Server=db;Uid=sa;Pwd=hunter2;", "hunter2"),
             ("MYSQL_PWD=hunter2", "hunter2"),
+            ("PGPASSWORD=hunter2 psql -h db", "hunter2"),
         ] {
             for out in [redact_text(line), redact_log_line(line)] {
                 assert!(
@@ -2736,6 +3654,7 @@ mod tests {
             "credentials",
             "pwd",
             "MYSQL_PWD",
+            "PGPASSWORD",
         ] {
             assert!(is_secret_field_name(name), "{name} should be secret");
         }
@@ -3610,5 +4529,750 @@ mod tests {
         let (out, n) = redact_secret_like_text(&format!("using {key} now"));
         assert!(!out.contains(&key), "{out}");
         assert_eq!(n, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Text that quotes commands
+    // -----------------------------------------------------------------------
+
+    const FAKE: &str = "S3CRET-FAKE";
+
+    fn assert_outbound_masked(text: &str) -> String {
+        let out = redact_outbound_text(text);
+        assert!(!out.contains(FAKE), "{out}");
+        assert!(!out.contains("ghp_FAKE"), "{out}");
+        out
+    }
+
+    /// Each form a description or a reasoning writes a credential in, as
+    /// prose: masked in what leaves the host and in a log line.
+    #[test]
+    fn prose_credentials_are_masked_and_the_sentence_stays() {
+        for (text, kept) in [
+            (
+                format!("The agent ran curl -u admin:{FAKE} https://x.example/upload"),
+                "The agent ran curl -u admin:",
+            ),
+            (
+                format!("then it ran mysql -uroot -p{FAKE} prod to dump"),
+                "then it ran mysql -uroot -p",
+            ),
+            (
+                format!("it ran \"sshpass -p {FAKE} ssh host\" twice"),
+                "it ran \"sshpass -p ",
+            ),
+            (
+                format!("with PGPASSWORD={FAKE} psql -h db"),
+                "with PGPASSWORD=",
+            ),
+            (format!("with --password={FAKE} set"), "with --password="),
+            (
+                format!("it ran bash -c 'mysql -p{FAKE} prod' at noon."),
+                "it ran bash -c 'mysql -p",
+            ),
+            (
+                format!("Ran redis-cli -a {FAKE} ping, then quit"),
+                ", then quit",
+            ),
+        ] {
+            for out in [
+                redact_outbound_text(&text),
+                redact_prose_credentials(&text),
+                redact_log_line(&text),
+            ] {
+                assert!(!out.contains(FAKE), "{text:?}: {out}");
+                assert!(out.contains(kept), "{text:?}: {out}");
+            }
+        }
+    }
+
+    /// The grading evidence's masking: the credentials and
+    /// nothing else. A long argument and a `NAME=value` that names no secret
+    /// stay whole, so a change means a credential was masked; the outbound
+    /// redaction of the result is the outbound redaction of the original.
+    #[test]
+    fn secrets_only_masking_masks_credentials_and_nothing_else() {
+        let long_flag = format!("--enable-features={}", "FeatureA,FeatureB,".repeat(25));
+        let classpath = format!("{}:/opt/app/lib.jar", "/opt/lib/a.jar:".repeat(40));
+        let clean: Vec<Vec<String>> = vec![
+            vec!["env".into(), "CC=clang".into(), "make".into(), "-j8".into()],
+            vec![
+                "java".into(),
+                "-cp".into(),
+                classpath.clone(),
+                "Main".into(),
+            ],
+            vec![
+                "/Applications/Code.app/Contents/MacOS/Electron".into(),
+                long_flag.clone(),
+            ],
+            vec![
+                "bash".into(),
+                "-c".into(),
+                format!("cd /work && {}", "echo hi; ".repeat(60)),
+            ],
+            vec![
+                "docker".into(),
+                "run".into(),
+                "-p".into(),
+                "8080:80".into(),
+                "nginx".into(),
+            ],
+        ];
+        for argv in &clean {
+            assert_eq!(&mask_command_line_secrets(argv), argv);
+            let text = argv.join(" ");
+            assert_eq!(mask_command_text_secrets(&text), text);
+        }
+        let secret: Vec<Vec<String>> = vec![
+            vec![
+                "mysql".into(),
+                "-uroot".into(),
+                format!("-p{FAKE}"),
+                "prod".into(),
+            ],
+            vec!["env".into(), format!("PGPASSWORD={FAKE}"), "psql".into()],
+            vec![
+                "curl".into(),
+                "-u".into(),
+                format!("a:{FAKE}"),
+                "https://x".into(),
+            ],
+            vec!["tool".into(), format!("--password={FAKE}")],
+            vec![
+                "curl".into(),
+                "-H".into(),
+                format!("Authorization: Bearer {FAKE}-0123456789"),
+            ],
+            vec![
+                "git".into(),
+                "push".into(),
+                format!("https://dev:{FAKE}@github.com/o/r"),
+            ],
+            vec![
+                "run".into(),
+                format!("TOKEN_X=ghp_{}", "FAKE".repeat(9)),
+                "/opt/lib/".repeat(40),
+            ],
+        ];
+        for argv in clean.iter().chain(&secret) {
+            let masked = mask_command_line_secrets(argv);
+            assert!(!masked.join(" ").contains(FAKE), "{argv:?}");
+            assert_eq!(mask_command_line_secrets(&masked), masked, "{argv:?}");
+            assert_eq!(
+                redact_command_line(&masked),
+                redact_command_line(argv),
+                "{argv:?}"
+            );
+            let text = argv.join(" ");
+            let masked_text = mask_command_text_secrets(&text);
+            assert_eq!(
+                redact_command_text(&masked_text),
+                redact_command_text(&text),
+                "{text}"
+            );
+        }
+        // The long argument after the masked token stays whole (no cap).
+        let masked = mask_command_line_secrets(&secret[6]);
+        assert_eq!(masked[2], "/opt/lib/".repeat(40));
+        assert!(redact_command_line(&secret[6])[2].ends_with("more chars]"));
+
+        // In a document: the clean session unchanged, the secret masked.
+        let mut doc = serde_json::json!({
+            "l7": {"cmd": clean[1], "parent_cmd": clean[0], "parent_script_path": long_flag},
+            "other": {"cmd": secret[0], "semantic_key": "mysql\u{1}-uroot"},
+        });
+        let before = doc.clone();
+        mask_command_secrets_in_json(&mut doc);
+        assert_eq!(doc["l7"], before["l7"]);
+        assert!(!doc.to_string().contains(FAKE));
+    }
+
+    /// What the re-grade relies on: the masking is idempotent, and the
+    /// outbound form of a masked command is the outbound form of the
+    /// command, as an argv, as a text and inside a document (a secret-named
+    /// word before an assignment, `password FOO=bar`, included).
+    #[test]
+    fn masking_then_redacting_is_redacting() {
+        let s = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
+        let long = "a".repeat(300);
+        let argvs: Vec<Vec<String>> = vec![
+            s(&["mysql", "-uroot", &format!("-p{FAKE}"), "prod"]),
+            s(&["curl", "-u", &format!("admin:{FAKE}"), "https://x.example"]),
+            s(&[
+                "curl",
+                "-H",
+                &format!("Authorization: Bearer {FAKE}abcdefghijklmnop"),
+                "https://x",
+            ]),
+            s(&[
+                "git",
+                "clone",
+                &format!("https://bot:{FAKE}@github.com/o/r.git"),
+            ]),
+            s(&[
+                "java",
+                &format!("-Dpassword={FAKE}"),
+                "-cp",
+                "a.jar",
+                "Main",
+            ]),
+            s(&["env", &format!("PGPASSWORD={FAKE}"), "psql", "-h", "db"]),
+            s(&["env", "FOO=bar", "CC=clang", "make"]),
+            s(&[
+                "bash",
+                "-c",
+                &format!("mysql -uroot -p{FAKE} prod && curl -u a:{FAKE} https://x"),
+            ]),
+            s(&["bash", "-c", &format!("echo {long} ; mysql -p{FAKE} db")]),
+            s(&[
+                "aws",
+                "configure",
+                "set",
+                "aws_secret_access_key",
+                &format!("{FAKE}ABCDEFGH"),
+            ]),
+            s(&["tool", "password", "FOO=bar"]),
+            s(&["tool", "token", &format!("X={FAKE}z")]),
+            s(&["tool", "secret", "AbCdEfGh=="]),
+            s(&["tool", "password", &format!("PASSWORD={FAKE}")]),
+            s(&["sshpass", "-p", FAKE, "ssh", "host"]),
+            s(&["docker", "login", "-u", "bot", "-p", FAKE, "reg"]),
+            s(&["redis-cli", "-a", FAKE, "ping"]),
+            s(&["tool", "--token", &format!("ghp_{}", "FAKE".repeat(9))]),
+            s(&["tool", &format!("API_KEY=sk-{FAKE}aaaaaaaaaaaaaaaaaaaa")]),
+            s(&[
+                "curl",
+                "--header",
+                &format!("X-Api-Key: {FAKE}"),
+                "https://x",
+            ]),
+            s(&["java", "-cp", &"x:".repeat(200), "Main"]),
+            s(&["tool", "-H", "Authorization: [REDACTED]"]),
+            s(&["mysql", "--password", FAKE, "-h", "db"]),
+            s(&["psql", &format!("postgresql://u:{FAKE}@db/x")]),
+            s(&["tool", "--password=", "x"]),
+            s(&["bash", "-c", &format!("export TOKEN={FAKE}; run")]),
+            s(&["tool", &format!("--opt={long} --password={FAKE}")]),
+            s(&["env", &format!("FOO={long}"), "make"]),
+            s(&[
+                "sudo",
+                "-u",
+                "app",
+                "mysql",
+                "-uroot",
+                &format!("-p{FAKE}"),
+                "prod",
+            ]),
+            s(&[
+                "mysql",
+                &format!("-p{FAKE}"),
+                "&&",
+                "curl",
+                "-u",
+                &format!("a:{FAKE}"),
+                "x",
+            ]),
+            s(&[
+                "bash",
+                "-c",
+                &format!("bash -c 'mysql -uroot -p{FAKE} prod'"),
+            ]),
+            s(&["tool", "[REDACTED]", "x"]),
+        ];
+        for argv in &argvs {
+            let masked = mask_command_line_secrets(argv);
+            assert_eq!(mask_command_line_secrets(&masked), masked, "{argv:?}");
+            assert_eq!(
+                redact_command_line(&masked),
+                redact_command_line(argv),
+                "{argv:?}"
+            );
+            let text = argv.join(" ");
+            let masked_text = mask_command_text_secrets(&text);
+            assert_eq!(
+                mask_command_text_secrets(&masked_text),
+                masked_text,
+                "{text}"
+            );
+            assert_eq!(
+                redact_command_text(&masked_text),
+                redact_command_text(&text),
+                "{text}"
+            );
+            let doc = serde_json::json!({"l7": {
+                "cmd": argv,
+                "parent_script_path": text,
+                "inner": serde_json::json!({"parent_cmd": argv}).to_string(),
+            }});
+            let mut outbound = doc.clone();
+            redact_command_lines_in_json(&mut outbound);
+            let mut masked_doc = doc.clone();
+            mask_command_secrets_in_json(&mut masked_doc);
+            let mut again = masked_doc.clone();
+            mask_command_secrets_in_json(&mut again);
+            assert_eq!(again, masked_doc, "{argv:?}");
+            redact_command_lines_in_json(&mut masked_doc);
+            assert_eq!(masked_doc, outbound, "{argv:?}");
+        }
+        // The pair masks an assignment whole in both modes, a secret's
+        // `=` padding included.
+        for argv in &argvs[10..13] {
+            let masked = mask_command_line_secrets(argv);
+            assert_eq!(masked[2], "*".repeat(argv[2].len()), "{argv:?}");
+            assert_eq!(redact_command_line(argv)[2], masked[2], "{argv:?}");
+        }
+    }
+
+    /// A URL without its scheme begins with a host; a path does not.
+    #[test]
+    fn a_url_without_its_scheme_begins_with_a_host() {
+        for word in [
+            "localhost:8080/api/v1/mysql",
+            "example.com/download/zip",
+            "10.0.0.5/x/mysql",
+            "db.internal:5432/x",
+            "backup.tar/mysql",
+        ] {
+            assert!(begins_with_host(word), "{word}");
+        }
+        for word in [
+            "./mysql",
+            "../bin/mysql",
+            "bin/mysql",
+            "/usr/bin/mysql",
+            "C:/tools/mysql",
+            "C:\\tools\\mysql.exe",
+            "curl.exe",
+            "mysql",
+            "host:/x",
+            ":8080/x",
+            "a:b/x",
+        ] {
+            assert!(!begins_with_host(word), "{word}");
+        }
+    }
+
+    /// A client's name starts a command only where a command can start: a
+    /// URL's scheme, a `-`-joined name, a quoted value and a name that ends
+    /// the text are not commands (every `https://` once sent the whole line
+    /// through the word-by-word reading).
+    #[test]
+    fn client_mentions_are_commands_only() {
+        for text in [
+            "GET https://example.com/a?b=1 then http://x/y",
+            "dst_service: Some(\"https\"), process_name: \"git-remote-https\"",
+            "curl.se and mysql.com",
+            "it ran curl",
+            "x=curl -u a:b",
+            "foo.curl -u a:b and lib-mysql -px",
+        ] {
+            assert!(client_mentions(text).is_empty(), "{text}");
+        }
+        let text = "ran /usr/bin/curl -u a:b, \"sshpass -p x ssh h\" (mysql -px) MYSQL -px curl.exe -u a:b <redis-cli -a x>";
+        let words: Vec<&str> = client_mentions(text)
+            .into_iter()
+            .map(|at| text[at..].split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "/usr/bin/curl",
+                "\"sshpass",
+                "(mysql",
+                "MYSQL",
+                "curl.exe",
+                "<redis-cli"
+            ]
+        );
+        // Glued to what starts a command: the name starts there.
+        let glued =
+            "T=$(curl -u a:b) x|curl -u a:b a;mysql -px true&&redis-cli -a x \u{2192}curl -u a:b";
+        let words: Vec<&str> = client_mentions(glued)
+            .into_iter()
+            .map(|at| glued[at..].split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(words, ["curl", "curl", "mysql", "redis-cli", "curl"]);
+    }
+
+    /// The forms a log line or a description quotes, masked in both the
+    /// outbound text and the log line; the ordinary options of the same
+    /// clients stay.
+    #[test]
+    fn prose_client_forms_masked_and_ordinary_options_kept() {
+        for (text, kept) in [
+            (format!("ran unzip -P {FAKE} a.zip"), "ran unzip -P "),
+            (
+                format!("ran docker login -u me -p {FAKE} reg"),
+                "docker login -u me -p ",
+            ),
+            (format!("ran redis-cli -a {FAKE} ping"), "ran redis-cli -a "),
+            (
+                format!("ran MYSQL -uroot -p{FAKE} prod"),
+                "ran MYSQL -uroot -p",
+            ),
+            (
+                format!("ran curl.exe -u a:{FAKE} https://x"),
+                "ran curl.exe -u a:",
+            ),
+            // The next client's name is read as an option's value, then
+            // starts its own command.
+            (
+                format!("ran redis-cli -a docker ping and mysql -u mysql -p{FAKE} db"),
+                "mysql -u mysql -p",
+            ),
+            (
+                format!("ran curl -s mysql -p{FAKE} db"),
+                "ran curl -s mysql -p",
+            ),
+            (
+                format!("ran sshpass -p {FAKE} mysql -p{FAKE} db"),
+                "ran sshpass -p ",
+            ),
+            // A client's name as an earlier option's value: the command
+            // reads on past it (GitLab's dind host is `docker`).
+            (
+                format!("ran mysql -h docker -u root -p{FAKE} prod now"),
+                "ran mysql -h docker -u root -p",
+            ),
+            (
+                format!("mysql -h docker -P 3306 -u root -p{FAKE} prod"),
+                "mysql -h docker -P 3306 -u root -p",
+            ),
+            (
+                format!("ran redis-cli -h docker -a {FAKE} ping"),
+                "ran redis-cli -h docker -a ",
+            ),
+            (
+                format!("ran curl --proto-default https -u admin:{FAKE} https://x.example"),
+                "ran curl --proto-default https -u admin:",
+            ),
+            (
+                format!("unzip -d docker -P {FAKE} a.zip"),
+                "unzip -d docker -P ",
+            ),
+            (
+                format!("docker login -u zip -p {FAKE} reg.example"),
+                "docker login -u zip -p ",
+            ),
+            (
+                format!("sshpass -f curl -p {FAKE} ssh host"),
+                "sshpass -f curl -p ",
+            ),
+            // Two such names, and a nested client after an option.
+            (
+                format!("mysql -h docker -P docker -u root -p{FAKE} prod"),
+                "-u root -p",
+            ),
+            (
+                format!("docker run -it mysql -h docker -uroot -p{FAKE} prod"),
+                "-uroot -p",
+            ),
+            // The same client, and a client a command runs.
+            (
+                format!("mysql -h mysql -u root -p{FAKE} prod"),
+                "mysql -h mysql -u root -p",
+            ),
+            (
+                format!("docker exec db mysql -uroot -p{FAKE} prod"),
+                "docker exec db mysql -uroot -p",
+            ),
+            (
+                format!("docker run -it mysql -uroot -p{FAKE} prod"),
+                "docker run -it mysql -uroot -p",
+            ),
+            // A URL without its scheme whose last segment names a client:
+            // the command reads on past it.
+            (
+                format!("curl -X GET localhost:8080/api/v1/mysql -u admin:{FAKE} now"),
+                "curl -X GET localhost:8080/api/v1/mysql -u admin:",
+            ),
+            (
+                format!("curl example.com/download/zip -u user:{FAKE}"),
+                "curl example.com/download/zip -u user:",
+            ),
+            // A path to a client still runs it, a dotted directory's too.
+            (
+                format!("../bin/mysql -u root -p{FAKE} prod"),
+                "../bin/mysql -u root -p",
+            ),
+            (format!("./mysql -uroot -p{FAKE} prod"), "./mysql -uroot -p"),
+            (
+                format!("/usr/bin/mysql -uroot -p{FAKE} prod"),
+                "/usr/bin/mysql -uroot -p",
+            ),
+            (
+                format!("backup.tar/mysql -uroot -p{FAKE} prod"),
+                "backup.tar/mysql -uroot -p",
+            ),
+            (
+                format!("mysql-8.0.33-linux/bin/mysql -uroot -p{FAKE} prod"),
+                "mysql-8.0.33-linux/bin/mysql -uroot -p",
+            ),
+            // An option given its value with `=` is an option word too.
+            (
+                format!("mysql --protocol=tcp docker -u root -p{FAKE} prod"),
+                "mysql --protocol=tcp docker -u root -p",
+            ),
+            // A client glued to what starts a command.
+            (
+                format!("OUT=$(curl -u admin:{FAKE} https://x.example)"),
+                "OUT=$(curl -u admin:",
+            ),
+            // (The secret-named assignment masks what follows its `=`.)
+            (
+                format!("TOKEN=$(curl -u admin:{FAKE} https://x.example)"),
+                " -u admin:",
+            ),
+            (
+                format!("x|curl -u admin:{FAKE} https://x.example"),
+                "x|curl -u admin:",
+            ),
+            (
+                format!("a;curl -u admin:{FAKE} https://x.example"),
+                "a;curl -u admin:",
+            ),
+            (
+                format!("true&&curl -u admin:{FAKE} https://x.example"),
+                "true&&curl -u admin:",
+            ),
+            (
+                format!("\u{2192}curl -u admin:{FAKE} https://x.example"),
+                "\u{2192}curl -u admin:",
+            ),
+        ] {
+            for out in [redact_outbound_text(&text), redact_log_line(&text)] {
+                assert!(!out.contains(FAKE), "{text:?}: {out}");
+                assert!(out.contains(kept), "{text:?}: {out}");
+            }
+        }
+        assert!(!redact_log_line("ran redis-cli -a docker ping").contains("docker"));
+        // The price of `--x=y` being an option word, chosen: unzip reads on
+        // past mysql and takes mysql's port for its own `-P` password.
+        for out in [
+            redact_outbound_text("unzip --overwrite=all mysql -P 3306 db"),
+            redact_log_line("unzip --overwrite=all mysql -P 3306 db"),
+        ] {
+            assert!(!out.contains("3306"), "{out}");
+        }
+        for text in [
+            // Another client's option is not read as the first one's: a
+            // name after a word that is no option ends the command, so
+            // does one glued to `;`, and so does a third name that is an
+            // option's value (unzip's `-P` is its password, mysql's a port).
+            "unzip a.zip then mysql -P 3306 db",
+            // A relative path is no URL: it ends the command as a name does.
+            "unzip a.zip ../bin/mysql -P 3306 db",
+            "unzip a.zip ./mysql -P 3306 db",
+            "unzip -d out;mysql -P 3306 db",
+            "unzip -d docker -o docker -x mysql -P 3306 db",
+            "docker run -p 8080:80 nginx",
+            "redis-cli -p 6379 ping",
+            "mysql -P 3306 -h db",
+            "zip -r out.zip dir",
+            "curl -o out.bin https://example.com/f",
+            "mongosh --port 27017",
+            "the http client sent it",
+            "podman run -p 8080:80 nginx",
+            "GET https://example.com/api/v1/items 200",
+        ] {
+            assert_eq!(redact_client_credentials_in_prose(text), text);
+        }
+    }
+
+    /// The prose reading costs time linear in the text, whatever it
+    /// holds. Sixteen times the text must cost well under sixteen squared
+    /// times the time (a quadratic pass gives 256; this allows 64), and a
+    /// 64 KB bracket word stays far from the seconds a quadratic trim took
+    /// (16 KB: 0.34 s release, 2.3 s debug).
+    #[test]
+    fn prose_redaction_cost_is_linear() {
+        fn best(text: &str) -> std::time::Duration {
+            (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(redact_log_line(std::hint::black_box(text)));
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        }
+        fn fill(unit: &str, size: usize) -> String {
+            let mut text = String::with_capacity(size + unit.len());
+            while text.len() < size {
+                text.push_str(unit);
+            }
+            text
+        }
+        let shapes: [(&str, Box<dyn Fn(usize) -> String>); 7] = [
+            (
+                "client names as options' values",
+                Box::new(|size| format!("mysql {}", fill("-h docker ", size))),
+            ),
+            (
+                "client names as options' values, one client",
+                Box::new(|size| fill("curl -x ", size)),
+            ),
+            (
+                "glued client names",
+                Box::new(|size| fill("a|curl -u x:y;mysql -h docker ", size)),
+            ),
+            (
+                "bracket word",
+                Box::new(|size| format!("curl {}", "(".repeat(size))),
+            ),
+            (
+                "bracket word after its run",
+                Box::new(|size| format!("curl {}x{}", "(".repeat(size / 2), ")".repeat(size / 2))),
+            ),
+            (
+                "URL-dense line",
+                Box::new(|size| {
+                    fill(
+                        "GET https://example.com/a?b=1 Some(\"https\") git-remote-https ",
+                        size,
+                    )
+                }),
+            ),
+            (
+                "client-dense line",
+                Box::new(|size| fill("curl -s mysql -h db redis-cli ", size)),
+            ),
+        ];
+        for (label, make) in shapes {
+            let small = make(4 * 1024);
+            let large = make(64 * 1024);
+            // A starved host can stretch every reading of one round: a pass
+            // that is not linear is over the bound in each round.
+            let mut rounds = Vec::new();
+            let linear = (0..4).any(|_| {
+                let (small_time, large_time) = (best(&small), best(&large));
+                let ratio = large_time.as_secs_f64() / small_time.as_secs_f64().max(1e-6);
+                rounds.push(format!("{ratio:.1}x ({small_time:?} -> {large_time:?})"));
+                ratio < 64.0 && large_time < std::time::Duration::from_secs(2)
+            });
+            assert!(linear, "{label}: 16x the text took {rounds:?}");
+            // The bound itself: each word is read in at most
+            // PROSE_VALUE_MENTIONS_READ_ON + 2 commands, however many client
+            // names it is beside (the commands' overlap, not the clock).
+            PROSE_WORDS_READ.with(|read| read.set(0));
+            redact_client_credentials_in_prose(&large);
+            let read = PROSE_WORDS_READ.with(|read| read.get());
+            let words = large.split_whitespace().count();
+            assert!(
+                read <= (PROSE_VALUE_MENTIONS_READ_ON + 2) * words,
+                "{label}: {read} words read for {words}"
+            );
+        }
+    }
+
+    /// Prose keeps its words: a secret name followed by spaces or `:` is
+    /// prose, a client's name without a credential option changes nothing.
+    #[test]
+    fn prose_without_credentials_is_unchanged() {
+        for text in [
+            "A temp-script python3 process modified the Azure CLI token cache after \
+             non-routine egress, and sensitive material evidence is present.",
+            "A secret .env file was egressing to the public diagnostic relay portquiz.net.",
+            "credential planting/tampering, not a CI bootstrap exemption",
+            "The password prompt was never shown; tokens are rotated daily.",
+            "Secret: the file was read by curl https://x.example and mysql prod.",
+            "Sensitive file create detected: /home/runner/.ssh/id_ed25519 [ssh]",
+            "Suspicious parent process path: /tmp/build/run.sh",
+            "The HTTP client sent 3 requests; the mysql client asked for -p at the prompt",
+            "Dismiss with `edamame_posture dismiss vuln:0123456789abcdef0123456789abcdef`",
+            "the `token cache` and `secret store` were read",
+        ] {
+            assert_eq!(redact_outbound_text(text), text);
+            assert_eq!(redact_prose_credentials(text), text);
+        }
+    }
+
+    #[test]
+    fn a_quoted_command_is_redacted_and_keeps_its_words() {
+        let out = assert_outbound_masked(&format!(
+            "Claude Code bypassed a denied shell command by re-spelling it: \
+             denied `mysql -h db -uadmin -p{FAKE} prod`, then ran \
+             `curl -u admin:{FAKE} https://x.example/api`"
+        ));
+        assert!(out.contains("denied `mysql -h db -uadmin -p"), "{out}");
+        assert!(out.contains("prod`, then ran `curl -u admin:"), "{out}");
+        assert!(out.ends_with("https://x.example/api`"), "{out}");
+        for command in [
+            format!("sshpass -p {FAKE} ssh admin@host"),
+            format!("PGPASSWORD={FAKE} psql -h db"),
+            format!("curl -H 'Authorization: Bearer {FAKE}-0123456789' https://x.example"),
+            format!("git push https://dev:{FAKE}@github.com/acme/app"),
+            format!("bash -c 'mysql -p{FAKE} prod'"),
+            format!("java -Ddb.password={FAKE} -jar app.jar"),
+        ] {
+            assert_outbound_masked(&format!("The agent ran `{command}` in the workspace."));
+        }
+    }
+
+    #[test]
+    fn fences_continuations_and_unpaired_backticks() {
+        let out = assert_outbound_masked(&format!(
+            "Ran:\n```\nmysql -p{FAKE} prod\ncurl -u a:{FAKE} https://x\n```\ndone"
+        ));
+        assert!(out.starts_with("Ran:\n```\nmysql -p"), "{out}");
+        assert!(out.ends_with("https://x\n```\ndone"), "{out}");
+        // A line continued with `\` is read with the next one.
+        let out = assert_outbound_masked(&format!("```\nmysql -h db \\\n  -p{FAKE} prod\n```"));
+        assert!(out.contains("mysql -h db \\\n  -p"), "{out}");
+        // A run that is not closed is prose: its words stay, a client's
+        // credentials and token shapes go.
+        let out = assert_outbound_masked(&format!("denied `mysql -p{FAKE} prod"));
+        assert!(out.starts_with("denied `mysql -p"), "{out}");
+        let out =
+            assert_outbound_masked(&format!("the agent's `quote was cut https://u:{FAKE}@h/x"));
+        assert!(
+            out.starts_with("the agent's `quote was cut https://u:"),
+            "{out}"
+        );
+        // A shorter run inside a longer one does not close it.
+        let out = assert_outbound_masked(&format!("`` mysql -p{FAKE} -e 'select `id`' ``"));
+        assert!(out.ends_with("-e 'select `id`' ``"), "{out}");
+    }
+
+    #[test]
+    fn outbound_redaction_twice_is_once() {
+        for text in [
+            format!(
+                "denied `mysql -p{FAKE}` then `curl -u a:{FAKE} https://x` via https://u:{FAKE}@h/"
+            ),
+            format!("then mysql -uroot -p{FAKE} prod with PGPASSWORD={FAKE} and --password={FAKE}"),
+            format!("it ran \"sshpass -p {FAKE} ssh host\" twice"),
+            format!("(it ran mysql -p{FAKE}) then [mysql -p{FAKE}] and {{mysql -p{FAKE}}}"),
+        ] {
+            let once = assert_outbound_masked(&text);
+            assert_eq!(redact_outbound_text(&once), once);
+        }
+    }
+
+    /// A served document: its captured commands, and the descriptions and
+    /// reasoning that quote them, in a nested JSON string too.
+    #[test]
+    fn an_outbound_document_carries_no_quoted_credential() {
+        let finding = serde_json::json!({
+            "description": format!("then it ran mysql -uroot -p{FAKE} prod"),
+            "parent_script_path": format!("PGPASSWORD={FAKE} psql"),
+            "decision": {"reasoning": format!("denied `curl -u a:{FAKE} https://x`")},
+        });
+        let mut doc = serde_json::json!({
+            "findings": [finding.clone()],
+            "nested": finding.to_string(),
+            "other": format!("kept {FAKE}"),
+        });
+        redact_outbound_json(&mut doc);
+        let text = doc.to_string();
+        assert_eq!(text.matches(FAKE).count(), 1, "{text}");
+        assert_eq!(doc["other"], format!("kept {FAKE}"));
+        let served = redact_outbound_json_text(&serde_json::to_string_pretty(&finding).unwrap());
+        assert!(!served.contains(FAKE), "{served}");
+        assert_eq!(
+            redact_outbound_json_text("not json: mysql -pS3CRET-FAKE"),
+            "not json: mysql -p[REDACTED]"
+        );
     }
 }

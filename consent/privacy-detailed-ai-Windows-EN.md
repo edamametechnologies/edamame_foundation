@@ -59,6 +59,9 @@ By reporting a detailed score, you agree to share the following information with
   * AI agent exposes an unprotected MCP server
   * Codex CLI agent unsecured
   * Hermes agent unsecured
+  * Cline agent unsecured
+  * Paseo agent unsecured
+  * Pi agent unsecured
 
 * The AI details of this machine:
   * AI setup of this machine, sent in every report while AI details are shared, even when no AI check is failing

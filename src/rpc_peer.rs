@@ -138,11 +138,13 @@ pub fn sanitized_label(text: &str) -> String {
 }
 
 /// The lines of one key per minute, the lines past it counted. Keys past
-/// `max_keys` in a minute share one key, so a writer of many keys is bounded
-/// too.
+/// `max_keys` in a minute share one key, and a cap over all keys
+/// ([`LineBudget::with_cap`]) bounds the lines of a minute whatever the
+/// number of keys.
 pub struct LineBudget {
     per_minute: u32,
     max_keys: usize,
+    all_per_minute: u32,
     state: undeadlock::CustomMutex<BudgetState>,
     dropped_total: AtomicU64,
 }
@@ -152,31 +154,93 @@ struct BudgetState {
     minute: u64,
     lines: HashMap<String, u32>,
     dropped: HashMap<String, u64>,
+    /// The lines of every key written this minute.
+    all_lines: u32,
+    /// The lines the cap over all keys dropped since the last line written.
+    capped: u64,
+}
+
+/// A line a [`LineBudget`] lets through, and what was dropped before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Taken {
+    /// The lines of this line's key dropped since that key's last line.
+    pub dropped: u64,
+    /// The lines of every key the cap over all keys dropped since the last
+    /// line written.
+    pub capped: u64,
+    /// This line is the last the cap over all keys lets through this
+    /// minute.
+    pub cap_reached: bool,
+}
+
+impl Taken {
+    /// What a log line says of the lines dropped around it (empty when
+    /// nothing was): `key_lines` names the lines of its key ("lines of this
+    /// image"), `cap` is the budget's cap over all keys.
+    pub fn note(&self, key_lines: &str, cap: u32) -> String {
+        let mut said = Vec::new();
+        if self.dropped > 0 {
+            said.push(format!("{} {} dropped before", self.dropped, key_lines));
+        }
+        if self.capped > 0 {
+            said.push(format!(
+                "{} lines dropped before at the cap of {} a minute",
+                self.capped, cap
+            ));
+        }
+        if self.cap_reached {
+            said.push(format!(
+                "the cap of {} lines a minute is reached: the next ones this minute are counted",
+                cap
+            ));
+        }
+        if said.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", said.join("; "))
+        }
+    }
 }
 
 /// The key the keys past a budget's bound share.
 pub const OTHER_KEYS: &str = "<other images>";
 
 impl LineBudget {
+    /// `per_minute` lines of each key, no cap over all keys but the bound
+    /// of keys.
     pub fn new(per_minute: u32, max_keys: usize) -> Self {
+        Self::with_cap(per_minute, max_keys, u32::MAX)
+    }
+
+    /// `per_minute` lines of each key, and at most `all_per_minute` lines
+    /// of every key together in a minute.
+    pub fn with_cap(per_minute: u32, max_keys: usize, all_per_minute: u32) -> Self {
         Self {
             per_minute,
             max_keys: max_keys.max(1),
+            all_per_minute: all_per_minute.max(1),
             state: undeadlock::CustomMutex::new(BudgetState::default()),
             dropped_total: AtomicU64::new(0),
         }
     }
 
-    /// Whether a line of `key` may be written at `now_ms`: `Some(n)`, with
-    /// the lines of that key dropped since its last line written; `None`
-    /// when the line is dropped (and counted).
-    pub async fn take(&self, key: &str, now_ms: u64) -> Option<u64> {
+    /// The cap over all keys per minute.
+    pub fn cap(&self) -> u32 {
+        self.all_per_minute
+    }
+
+    /// Whether a line of `key` may be written at `now_ms`: `Some`, with
+    /// what was dropped before it ([`Taken`]); `None` when the line is
+    /// dropped and counted: under its key past the key's lines, as capped
+    /// past the cap over all keys.
+    pub async fn take(&self, key: &str, now_ms: u64) -> Option<Taken> {
         let mut guard = self.state.lock().await;
         let state = &mut *guard;
         let minute = now_ms / 60_000;
         if state.minute != minute {
             state.minute = minute;
             state.lines.clear();
+            state.all_lines = 0;
         }
         let key = if state.lines.contains_key(key) || state.lines.len() < self.max_keys {
             key
@@ -194,9 +258,18 @@ impl LineBudget {
             };
             *state.dropped.entry(kept_key.to_string()).or_insert(0) += 1;
             None
+        } else if state.all_lines >= self.all_per_minute {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+            state.capped += 1;
+            None
         } else {
             *count += 1;
-            Some(state.dropped.remove(key).unwrap_or(0))
+            state.all_lines += 1;
+            Some(Taken {
+                dropped: state.dropped.remove(key).unwrap_or(0),
+                capped: std::mem::take(&mut state.capped),
+                cap_reached: state.all_lines == self.all_per_minute,
+            })
         }
     }
 
@@ -330,10 +403,10 @@ pub async fn log_resolution(request: &RpcPeerRequest, resolution: &RpcPeerResolu
         .first()
         .and_then(|(_, _, image)| image.clone())
         .unwrap_or_else(|| "<none>".to_string());
-    let Some(dropped) = budget.take(&image, entry.at_ms).await else {
+    let Some(taken) = budget.take(&image, entry.at_ms).await else {
         return;
     };
-    entry.dropped_before = dropped;
+    entry.dropped_before = taken.dropped;
     let _guard = LOG_LOCK.lock().await;
     let written = tokio::task::spawn_blocking(move || append_to_log(file, &entry))
         .await
@@ -519,19 +592,53 @@ mod tests {
     async fn the_line_budget_caps_each_key_per_minute() {
         let budget = LineBudget::new(2, 2);
         let t = 60_000 * 1_000;
-        assert_eq!(budget.take("/bin/a", t).await, Some(0));
-        assert_eq!(budget.take("/bin/a", t + 1).await, Some(0));
-        assert_eq!(budget.take("/bin/a", t + 2).await, None);
-        assert_eq!(budget.take("/bin/a", t + 3).await, None);
-        assert_eq!(budget.take("/bin/b", t + 4).await, Some(0));
+        let dropped = |taken: Option<Taken>| taken.map(|taken| taken.dropped);
+        assert_eq!(dropped(budget.take("/bin/a", t).await), Some(0));
+        assert_eq!(dropped(budget.take("/bin/a", t + 1).await), Some(0));
+        assert_eq!(dropped(budget.take("/bin/a", t + 2).await), None);
+        assert_eq!(dropped(budget.take("/bin/a", t + 3).await), None);
+        assert_eq!(dropped(budget.take("/bin/b", t + 4).await), Some(0));
         // Past the bound, every new key shares one budget.
-        assert_eq!(budget.take("/bin/c", t + 5).await, Some(0));
-        assert_eq!(budget.take("/bin/d", t + 6).await, Some(0));
-        assert_eq!(budget.take("/bin/e", t + 7).await, None);
+        assert_eq!(dropped(budget.take("/bin/c", t + 5).await), Some(0));
+        assert_eq!(dropped(budget.take("/bin/d", t + 6).await), Some(0));
+        assert_eq!(dropped(budget.take("/bin/e", t + 7).await), None);
         assert_eq!(budget.dropped_total(), 3);
         // The next minute: the dropped count comes with the next line.
-        assert_eq!(budget.take("/bin/a", t + 60_000).await, Some(2));
-        assert_eq!(budget.take("/bin/a", t + 60_001).await, Some(0));
+        assert_eq!(dropped(budget.take("/bin/a", t + 60_000).await), Some(2));
+        assert_eq!(dropped(budget.take("/bin/a", t + 60_001).await), Some(0));
+    }
+
+    /// The cap over all keys: however many keys a writer makes (one binary
+    /// under many paths), a minute writes at most the cap; the line that
+    /// reaches it says so, and the next line written says how many the cap
+    /// dropped.
+    #[tokio::test]
+    async fn the_cap_over_all_keys_bounds_a_minute_of_many_keys() {
+        let budget = LineBudget::with_cap(20, 256, 60);
+        let t = 60_000 * 2_000;
+        let mut written = Vec::new();
+        for line in 0..5u64 {
+            for key in 0..1_000u64 {
+                if let Some(taken) = budget.take(&format!("/tmp/link-{key}"), t + line).await {
+                    written.push(taken);
+                }
+            }
+        }
+        assert_eq!(written.len(), 60, "the cap of the minute");
+        assert_eq!(written.iter().filter(|taken| taken.cap_reached).count(), 1);
+        assert!(written.last().unwrap().cap_reached);
+        assert!(written.iter().all(|taken| taken.capped == 0));
+        assert_eq!(budget.dropped_total(), 5_000 - 60);
+        // The next minute: the first line written carries the count.
+        let next = budget.take("/tmp/link-0", t + 60_000).await.unwrap();
+        assert_eq!(next.capped, 5_000 - 60);
+        assert_eq!(next.dropped, 0, "the key's own budget dropped none");
+        assert!(next
+            .note("lines of this image", budget.cap())
+            .contains("4940 lines dropped before at the cap of 60 a minute"));
+        let after = budget.take("/tmp/link-0", t + 60_001).await.unwrap();
+        assert_eq!(after, Taken::default());
+        assert_eq!(after.note("lines of this image", budget.cap()), "");
     }
 
     /// The log is bounded (moved to `.1` once it reached its bound).

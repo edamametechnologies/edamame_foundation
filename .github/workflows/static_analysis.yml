@@ -1,0 +1,134 @@
+name: Static analysis
+
+# Clippy, shellcheck and actionlint, each held by a ratchet: a count may fall, never rise
+# (ci/clippy_ratchet.py, ci/lint_ratchet.py). The Python tools are the same
+# files, byte for byte, in every repository that runs them.
+
+on:
+  push:
+    branches: [ dev, main ]
+  pull_request:
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    name: Clippy ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Test the clippy ratchet
+        run: python3 -m unittest discover -s ci -p 'test_clippy_ratchet.py'
+
+      # The features of the test suite (tests.yml). --cap-lints warn keeps the
+      # deny-by-default lints countable, so cargo exits non-zero only when the
+      # code does not compile. The ratchet runs either way: with
+      # --message-format=json rustc's errors are only in the JSON, and it prints
+      # them (exit 2); the step then ends with cargo's status and the JSON is
+      # uploaded (artifact clippy-json).
+      # The two -W lints (allow-by-default in edition 2021) count the unsafe
+      # blocks without a `// SAFETY:` comment and the unsafe operations of an
+      # unsafe fn's body outside an unsafe block.
+      - name: Clippy ratchet
+        env:
+          CARGO_INCREMENTAL: 0
+        run: |
+          set -euo pipefail
+          mkdir -p target/clippy
+          version="$(cargo clippy --version)"
+          echo "$version"
+          rc=0
+          cargo clippy --locked --all-targets --features packetcapture,fim \
+            --message-format=json -- --cap-lints warn \
+            -W clippy::undocumented_unsafe_blocks -W unsafe_op_in_unsafe_fn \
+            > target/clippy/clippy.json || rc=$?
+          status=0
+          python3 ci/clippy_ratchet.py check --clippy-version "$version" target/clippy/clippy.json || status=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=cargo clippy::cargo clippy exited $rc (a compile error, or cargo did not finish): the messages are above, the JSON is the clippy-json artifact"
+            exit "$rc"
+          fi
+          exit "$status"
+
+      - name: Upload the clippy counts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clippy-baseline
+          path: target/clippy_baseline.json
+          if-no-files-found: ignore
+
+      - name: Upload the clippy messages
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clippy-json
+          path: target/clippy/
+          if-no-files-found: ignore
+
+  lint:
+    name: Shell and workflow lint ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The versions ci/lint_baseline.json was counted with; a bump changes
+      # the findings, so it goes with `python3 ci/lint_ratchet.py update`.
+      - name: Install shellcheck and actionlint
+        env:
+          SHELLCHECK_VERSION: "0.11.0"
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/lint-bin"
+          mkdir -p "$bin"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$bin" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$bin" actionlint
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/shellcheck" --version
+          "$bin/actionlint" --version
+
+      - name: Test the lint ratchet
+        run: python3 -m unittest discover -s ci -p 'test_lint_ratchet.py'
+
+      - name: Shell and workflow lint ratchet
+        run: python3 ci/lint_ratchet.py check

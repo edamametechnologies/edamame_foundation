@@ -1,3 +1,4 @@
+use crate::log_retention;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use chrono::{DateTime, Utc};
 use fmt::MakeWriter;
@@ -8,7 +9,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     env::{current_exe, var},
-    fs::{create_dir_all, read_dir, remove_file, File},
+    fs::{create_dir_all, File},
     io::{self, Write},
     mem::forget,
     path::{Path, PathBuf},
@@ -29,73 +30,77 @@ use tracing_subscriber::prelude::*;
 
 const MAX_LOG_LINES: usize = 20000;
 
-/// Days of rolling log history to keep, matching the `max_log_files` window
-/// on the daily appender below.
-const LOG_RETENTION_DAYS: u64 = 7;
+/// The rolling file appender with the retention pass of
+/// [`crate::log_retention`] run at every hour this process logs in (the daily
+/// roll included). It runs on the non-blocking writer's own thread, after the
+/// line is written, so the appender has rolled to the day's file first.
+struct RetainingAppender {
+    inner: RollingFileAppender,
+    dir: PathBuf,
+    stem: &'static str,
+    pid: u32,
+    hour: u64,
+}
 
-/// Delete this executable type's rolling log files older than
-/// [`LOG_RETENTION_DAYS`], regardless of which PID wrote them.
-///
-/// `RollingFileAppender::max_log_files` only prunes files matching the
-/// appender's own `filename_prefix`, and that prefix carries the PID. Each
-/// process therefore sees exactly one file and can never reclaim what earlier
-/// PIDs left behind, so a host that restarts the daemon often accumulates them
-/// without bound -- a CI runner starting one per job reached 7234 files and
-/// 17 GB in a week. The appender's own window still covers the single
-/// long-lived process that spans more than a week.
-fn prune_stale_logs(log_dir: &Path, stem: &str, current_pid: u32) {
-    let cutoff = match SystemTime::now()
-        .checked_sub(Duration::from_secs(LOG_RETENTION_DAYS * 24 * 60 * 60))
-    {
-        Some(cutoff) => cutoff,
-        None => return,
-    };
-    let entries = match read_dir(log_dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
+/// Hours since the epoch, the pass's clock.
+fn current_hour() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() / 3600)
+        .unwrap_or(0)
+}
 
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let file_name = match file_name.to_str() {
-            Some(name) => name,
-            None => continue,
-        };
-
-        // The appender writes "{stem}_{pid}.{YYYY-MM-DD}". Requiring a
-        // digits-only PID segment rather than a bare prefix match keeps the
-        // "edamame" stem from sweeping "edamame_posture_*" when both land in
-        // the same directory.
-        let head = match file_name.split('.').next() {
-            Some(head) => head,
-            None => continue,
-        };
-        let pid_segment = match head.strip_prefix(stem).and_then(|r| r.strip_prefix('_')) {
-            Some(pid_segment) => pid_segment,
-            None => continue,
-        };
-        if pid_segment.is_empty() || !pid_segment.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+impl Write for RetainingAppender {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf);
+        let hour = current_hour();
+        if hour != self.hour {
+            self.hour = hour;
+            let report = retention_pass(&self.dir, self.stem, self.pid);
+            report_retention(&report);
         }
-        if pid_segment.parse::<u32>() == Ok(current_pid) {
-            continue;
-        }
+        written
+    }
 
-        // Another daemon may be pruning the same directory concurrently, so a
-        // file vanishing between the scan and the unlink is expected. Logging
-        // is not up yet either, so every failure here stays silent.
-        match entry.metadata().and_then(|m| m.modified()) {
-            Ok(modified) if modified < cutoff => {
-                let _ = remove_file(entry.path());
-            }
-            _ => {}
-        }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
-lazy_static! {
-    static ref ANSI_ESCAPE_REGEX: Regex =
-        Regex::new(r"\x1b\[[0-9;]*m").expect("Failed to compile ANSI escape regex");
+/// One retention pass over this logger's files, now.
+fn retention_pass(dir: &Path, stem: &str, pid: u32) -> log_retention::PruneReport {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    log_retention::prune_logs(
+        dir,
+        stem,
+        pid,
+        &today,
+        SystemTime::now(),
+        &log_retention::Retention::DEFAULT,
+    )
+}
+
+/// Whether this run already said that a log file could not be removed.
+static RETENTION_FAILURE_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Log what a retention pass did: what it removed, and once per run what it
+/// could not remove (no path: a log directory is under the user's home).
+fn report_retention(report: &log_retention::PruneReport) {
+    if report.removed > 0 {
+        tracing::info!(
+            "Log retention: removed {} old log file(s), {} MB; {} MB of older logs kept",
+            report.removed,
+            report.removed_bytes / (1024 * 1024),
+            report.kept_bytes / (1024 * 1024)
+        );
+    }
+    if report.failed > 0 && !RETENTION_FAILURE_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "Log retention: {} old log file(s) could not be removed ({:?}); kept",
+            report.failed,
+            report.first_failure
+        );
+    }
 }
 
 // No lock in the logging path. Every log line of every thread goes through
@@ -376,13 +381,15 @@ impl MemoryLayer {
         } else {
             meta.target().to_string()
         };
+        // The span context is redacted where the spans recorded it; the
+        // event's fields here, once for every layer ([`redact_fields_once`]).
         let mut message = span_context;
-        message.push_str(&format_fields_plain(event));
+        message.push_str(&redact_fields_once(format_fields_plain(event)));
         LogEntry {
             ts: ts.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
             level: meta.level().as_str().to_string(),
             target,
-            message: sanitize_keywords(message.trim_end(), &[]),
+            message: message.trim_end().to_string(),
         }
     }
 }
@@ -399,7 +406,9 @@ where
     ) {
         if let Some(span) = ctx.span(id) {
             span.extensions_mut()
-                .insert(MemorySpanFields(format_fields_plain(attrs)));
+                .insert(MemorySpanFields(redact_fields_once(format_fields_plain(
+                    attrs,
+                ))));
         }
     }
 
@@ -410,7 +419,7 @@ where
         ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         if let Some(span) = ctx.span(id) {
-            let recorded = format_fields_plain(values);
+            let recorded = redact_fields_once(format_fields_plain(values));
             if recorded.is_empty() {
                 return;
             }
@@ -446,64 +455,130 @@ where
     }
 }
 
-#[derive(Clone)]
-struct SanitizingMakeWriter<M> {
-    inner: M,
+thread_local! {
+    /// The last fields text the log layers redacted on this thread, and its
+    /// redaction. The layers that write one event (the ring, the file, the
+    /// console) format its fields the same way, one after the other on the
+    /// thread that emitted it: the first one redacts, the others reuse it.
+    /// Emptied after each event by [`RedactionCacheReset`], so a long line
+    /// is not kept.
+    static LAST_FIELD_REDACTION: std::cell::RefCell<(String, String)> =
+        const { std::cell::RefCell::new((String::new(), String::new())) };
 }
 
-impl<M> SanitizingMakeWriter<M> {
-    fn new(inner: M) -> Self {
-        Self { inner }
+#[cfg(test)]
+thread_local! {
+    /// How many times [`redact_fields_once`] ran the redaction on this thread.
+    static FIELD_REDACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `plain` (fields formatted without colours) through
+/// [`crate::redaction::redact_log_line`], once per event whichever layers
+/// write it (a ring, a file and a console).
+fn redact_fields_once(plain: String) -> String {
+    if plain.is_empty() {
+        return plain;
     }
-}
-
-struct SanitizingWriter<W> {
-    inner: W,
-}
-
-impl<'a, M> MakeWriter<'a> for SanitizingMakeWriter<M>
-where
-    M: MakeWriter<'a>,
-{
-    type Writer = SanitizingWriter<M::Writer>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        SanitizingWriter {
-            inner: self.inner.make_writer(),
+    LAST_FIELD_REDACTION.with(|cache| {
+        if let Ok(cache) = cache.try_borrow() {
+            if cache.0 == plain {
+                return cache.1.clone();
+            }
         }
+        #[cfg(test)]
+        FIELD_REDACTIONS.with(|count| count.set(count.get() + 1));
+        let redacted = crate::redaction::redact_log_line(&plain);
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            *cache = (plain, redacted.clone());
+        }
+        redacted
+    })
+}
+
+/// The last layer of every log chain: empties the redaction kept for the
+/// layers of one event once they all ran.
+struct RedactionCacheReset;
+
+impl RedactionCacheReset {
+    fn reset() {
+        LAST_FIELD_REDACTION.with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut() {
+                *cache = (String::new(), String::new());
+            }
+        });
     }
 }
 
-impl<W> Write for SanitizingWriter<W>
+impl<S> tracing_subscriber::Layer<S> for RedactionCacheReset
 where
-    W: Write,
+    S: tracing::Subscriber,
 {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if cfg!(debug_assertions) {
-            self.inner.write(buf)
-        } else {
-            let sanitized = sanitize_painted_line(&String::from_utf8_lossy(buf));
-            self.inner.write_all(sanitized.as_bytes())?;
-            Ok(buf.len())
-        }
+    fn on_new_span(
+        &self,
+        _attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        Self::reset();
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+    fn on_record(
+        &self,
+        _id: &tracing::span::Id,
+        _values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        Self::reset();
     }
+
+    fn on_event(
+        &self,
+        _event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        Self::reset();
+    }
+}
+
+/// The field formatter of the file and console layers: an event's or a
+/// span's fields formatted plain, so no colour code splits a field's name
+/// from its value (a painted `pin=` is not a field the redaction can see),
+/// then redacted ([`redact_fields_once`]). The rest of a line (time, level,
+/// target, span names) is the program's own text.
+#[derive(Clone, Copy, Default)]
+struct RedactingFields;
+
+impl<'writer> fmt::FormatFields<'writer> for RedactingFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        mut writer: fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        std::fmt::Write::write_str(
+            &mut writer,
+            &redact_fields_once(format_fields_plain(fields)),
+        )
+    }
+}
+
+/// A file or console layer: no colours, every field redacted
+/// ([`RedactingFields`]), the same in a debug and in a release build.
+fn log_layer<S, W>(writer: W) -> fmt::Layer<S, RedactingFields, fmt::format::Format, W>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    W: for<'writer> MakeWriter<'writer> + 'static,
+{
+    fmt::layer()
+        .with_ansi(false)
+        .fmt_fields(RedactingFields)
+        .with_writer(writer)
 }
 
 /// Log-line scrubbing: secret shapes, secret-named fields and the privacy
 /// keys, all owned by the shared `redaction` module.
+#[cfg(test)]
 fn sanitize_keywords(input: &str, _keywords: &[&str]) -> String {
     crate::redaction::redact_log_line(input)
-}
-
-/// A line of the file or stdout log, colours removed, then redacted. The
-/// colours go first: tracing paints a structured field's name and its `=`
-/// separately, and a painted `pin=` is not a field the redaction can see.
-fn sanitize_painted_line(line: &str) -> String {
-    sanitize_keywords(&ANSI_ESCAPE_REGEX.replace_all(line, ""), &[])
 }
 
 /// The text form of the legacy calls: each entry's line, newest first, each
@@ -1326,6 +1401,8 @@ fn init_logger_once(
             None
         },
     };
+    // The retention pass at start, reported once the subscriber is up.
+    let mut retention_report = None;
     let (file_writer, file_guard) = if let Some((log_dir, basename)) = file_log_target(
         executable_type,
         is_installed,
@@ -1339,17 +1416,30 @@ fn init_logger_once(
                 e
             );
         }
-        // Add the PID to the basename
+        // Every run writes files of its own (`{stem}_{pid}.{YYYY-MM-DD}`):
+        // the retention pass removes the old ones of every run, now and at
+        // every hour (`RetainingAppender`). No `max_log_files`: the
+        // appender's pruning matches the prefix, which for pid 4007 takes in
+        // pid 40074's files, and it bounds the count, not the size.
+        // Only a process that can write the directory prunes it: a posture
+        // one-shot run by a user finds root's `/var/log/edamame` but cannot
+        // write (or remove) there.
         let pid = std::process::id();
-        prune_stale_logs(&log_dir, basename, pid);
-        let basename = format!("{}_{}", basename, pid);
         match RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
-            .filename_prefix(basename)
-            .max_log_files(7)
+            .filename_prefix(format!("{}_{}", basename, pid))
             .build(log_dir.clone())
         {
-            Ok(file_appender) => tracing_appender::non_blocking(file_appender),
+            Ok(file_appender) => {
+                retention_report = Some(retention_pass(&log_dir, basename, pid));
+                tracing_appender::non_blocking(RetainingAppender {
+                    inner: file_appender,
+                    dir: log_dir.clone(),
+                    stem: basename,
+                    pid,
+                    hour: current_hour(),
+                })
+            }
             Err(e) => {
                 eprintln!(
                     "Warning: Failed to initialize rolling file appender in {}: {}. File logging disabled.",
@@ -1372,8 +1462,8 @@ fn init_logger_once(
         NonBlocking::new(io::stdout())
     };
 
-    let file_make_writer = SanitizingMakeWriter::new(file_writer);
-    let stdout_make_writer = SanitizingMakeWriter::new(stdout_writer);
+    let file_make_writer = file_writer;
+    let stdout_make_writer = stdout_writer;
 
     // Register the proper layers based on sentry availability and platform
     if !url.is_empty() {
@@ -1403,12 +1493,13 @@ fn init_logger_once(
                     #[cfg(feature = "tokio-console")]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(fmt::layer().with_writer(file_make_writer.clone()))
+                        .with(log_layer(file_make_writer.clone()))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                        .with(log_layer(stdout_make_writer.clone()))
                         .with(console_subscriber::spawn())
+                        .with(RedactionCacheReset)
                         .try_init()
                     {
                         Ok(_) => {}
@@ -1417,11 +1508,12 @@ fn init_logger_once(
                     #[cfg(not(feature = "tokio-console"))]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(fmt::layer().with_writer(file_make_writer.clone()))
+                        .with(log_layer(file_make_writer.clone()))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(RedactionCacheReset)
                         .try_init()
                     {
                         Ok(_) => {}
@@ -1432,13 +1524,14 @@ fn init_logger_once(
                     #[cfg(feature = "tokio-console")]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(fmt::layer().with_writer(file_make_writer.clone()))
+                        .with(log_layer(file_make_writer.clone()))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                        .with(log_layer(stdout_make_writer.clone()))
                         // Use console layer for edamame_helper
                         .with(console_subscriber::spawn())
+                        .with(RedactionCacheReset)
                         .try_init()
                     {
                         Ok(_) => {}
@@ -1449,11 +1542,12 @@ fn init_logger_once(
                     #[cfg(not(feature = "tokio-console"))]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(fmt::layer().with_writer(file_make_writer.clone()))
+                        .with(log_layer(file_make_writer.clone()))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(RedactionCacheReset)
                         .try_init()
                     {
                         Ok(_) => {}
@@ -1468,10 +1562,11 @@ fn init_logger_once(
 
                 match tracing_subscriber::registry()
                     .with(filter_layer)
-                    .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                    .with(log_layer(stdout_make_writer.clone()))
                     .with(logger.memory_layer())
                     .with(sentry_layer)
                     .with(android_layer)
+                    .with(RedactionCacheReset)
                     .try_init()
                 {
                     Ok(_) => {}
@@ -1482,11 +1577,12 @@ fn init_logger_once(
             // Windows
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(fmt::layer().with_writer(file_make_writer.clone()))
+                .with(log_layer(file_make_writer.clone()))
                 .with(logger.memory_layer())
                 .with(sentry_layer)
                 // Must be here when using sentry
-                .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                .with(log_layer(stdout_make_writer.clone()))
+                .with(RedactionCacheReset)
                 .try_init()
             {
                 Ok(_) => {}
@@ -1496,11 +1592,12 @@ fn init_logger_once(
             // Linux
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(fmt::layer().with_writer(file_make_writer.clone()))
+                .with(log_layer(file_make_writer.clone()))
                 .with(logger.memory_layer())
                 .with(sentry_layer)
                 // Must be here when using sentry
-                .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                .with(log_layer(stdout_make_writer.clone()))
+                .with(RedactionCacheReset)
                 .try_init()
             {
                 Ok(_) => {}
@@ -1515,9 +1612,10 @@ fn init_logger_once(
                 if !matches!(executable_type, "helper") && !matches!(executable_type, "cli") {
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(fmt::layer().with_writer(stdout_make_writer.clone()))
-                        .with(fmt::layer().with_writer(file_make_writer.clone()))
+                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(log_layer(file_make_writer.clone()))
                         .with(logger.memory_layer())
+                        .with(RedactionCacheReset)
                         .try_init()
                     {
                         Ok(_) => {}
@@ -1526,9 +1624,10 @@ fn init_logger_once(
                 } else {
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(fmt::layer().with_writer(stdout_make_writer.clone()))
-                        .with(fmt::layer().with_writer(file_make_writer.clone()))
+                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(log_layer(file_make_writer.clone()))
                         .with(logger.memory_layer())
+                        .with(RedactionCacheReset)
                         .try_init()
                     {
                         Ok(_) => {}
@@ -1543,9 +1642,10 @@ fn init_logger_once(
 
                 match tracing_subscriber::registry()
                     .with(filter_layer)
-                    .with(fmt::layer().with_writer(stdout_make_writer.clone()))
+                    .with(log_layer(stdout_make_writer.clone()))
                     .with(logger.memory_layer())
                     .with(android_layer)
+                    .with(RedactionCacheReset)
                     .try_init()
                 {
                     Ok(_) => {}
@@ -1556,9 +1656,10 @@ fn init_logger_once(
             // Windows
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(fmt::layer().with_writer(stdout_make_writer.clone()))
-                .with(fmt::layer().with_writer(file_make_writer.clone()))
+                .with(log_layer(stdout_make_writer.clone()))
+                .with(log_layer(file_make_writer.clone()))
                 .with(logger.memory_layer())
+                .with(RedactionCacheReset)
                 .try_init()
             {
                 Ok(_) => {}
@@ -1568,9 +1669,10 @@ fn init_logger_once(
             // Linux
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(fmt::layer().with_writer(stdout_make_writer.clone()))
-                .with(fmt::layer().with_writer(file_make_writer.clone()))
+                .with(log_layer(stdout_make_writer.clone()))
+                .with(log_layer(file_make_writer.clone()))
                 .with(logger.memory_layer())
+                .with(RedactionCacheReset)
                 .try_init()
             {
                 Ok(_) => {}
@@ -1581,6 +1683,10 @@ fn init_logger_once(
 
     forget(stdout_guard);
     forget(file_guard);
+
+    if let Some(report) = retention_report {
+        report_retention(&report);
+    }
 }
 
 /// The entries logged since the previous call by any caller, as text,
@@ -1730,57 +1836,49 @@ mod tests {
         );
     }
 
+    /// The appender runs a retention pass when the hour changes (the daily
+    /// roll is one), not on every line, and its own file of the day stays.
     #[test]
-    fn test_prune_stale_logs() {
+    fn the_file_log_prunes_old_runs_when_the_hour_changes() {
         use std::fs::{self, FileTimes};
 
-        let dir = std::env::temp_dir().join(format!("edamame_prune_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("edamame_retaining_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-
-        let stale = SystemTime::now() - Duration::from_secs((LOG_RETENTION_DAYS + 1) * 86_400);
-        let write = |name: &str, aged: bool| {
-            let path = dir.join(name);
-            let file = File::create(&path).unwrap();
-            if aged {
-                file.set_times(FileTimes::new().set_modified(stale))
-                    .unwrap();
-            }
-            path
+        let stale = dir.join("edamame_test_1.2026-01-01");
+        File::create(&stale)
+            .unwrap()
+            .set_times(
+                FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(30 * 86_400)),
+            )
+            .unwrap();
+        let pid = std::process::id();
+        let inner = RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix(format!("edamame_test_{}", pid))
+            .build(&dir)
+            .unwrap();
+        let mut appender = RetainingAppender {
+            inner,
+            dir: dir.clone(),
+            stem: "edamame_test",
+            pid,
+            hour: current_hour(),
         };
 
-        let old = write("edamame_posture_111.2026-01-01", true);
-        let recent = write("edamame_posture_222.2026-07-27", false);
-        let mine = write(&format!("edamame_posture_{}.2026-01-01", 999), true);
-        // A different executable type sharing the directory, and a name whose
-        // segment after the stem is not a PID: neither is ours to delete.
-        let other_stem = write("edamame_helper_333.2026-01-01", true);
-        let not_a_pid = write("edamame_posture_backup.2026-01-01", true);
+        appender.write_all(b"within the hour\n").unwrap();
+        assert!(stale.exists(), "no pass within the hour");
 
-        prune_stale_logs(&dir, "edamame_posture", 999);
-
-        assert!(!old.exists(), "aged log of a dead PID should be pruned");
-        assert!(recent.exists(), "log inside the retention window must stay");
-        assert!(
-            mine.exists(),
-            "the current PID's own log must never be pruned"
-        );
-        assert!(
-            other_stem.exists(),
-            "another executable type must be left alone"
-        );
-        assert!(
-            not_a_pid.exists(),
-            "non-PID segment must not match the stem"
-        );
-
-        // The "edamame" stem must not sweep the longer "edamame_posture_*"
-        // names that share its prefix.
-        prune_stale_logs(&dir, "edamame", 0);
-        assert!(
-            not_a_pid.exists() && other_stem.exists(),
-            "shorter stem must not cross-match longer executable names"
-        );
+        appender.hour -= 1;
+        appender.write_all(b"the next hour\n").unwrap();
+        assert!(!stale.exists(), "the pass at the hour change");
+        assert_eq!(appender.hour, current_hour());
+        let own = dir.join(format!(
+            "edamame_test_{}.{}",
+            pid,
+            Utc::now().format("%Y-%m-%d")
+        ));
+        assert!(own.exists(), "the own file of the day stays");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2050,13 +2148,112 @@ mod tests {
         assert!(!joined.contains('\x1b'), "{joined}");
     }
 
+    /// A sink for a log layer: its bytes over a channel, no lock to hold.
+    #[derive(Clone)]
+    struct Sink(std::sync::mpsc::Sender<Vec<u8>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .send(buf.to_vec())
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sink() -> (
+        impl for<'w> MakeWriter<'w> + 'static,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let (sender, received) = std::sync::mpsc::channel::<Vec<u8>>();
+        let sink = Sink(sender);
+        (move || sink.clone(), received)
+    }
+
+    fn written(received: &std::sync::mpsc::Receiver<Vec<u8>>) -> String {
+        String::from_utf8(received.try_iter().flatten().collect()).unwrap()
+    }
+
+    /// The file and console layers redact in every build, this test's debug
+    /// build included: a URL's password, a GitHub token and a client's
+    /// password never reach the file as written; a structured field is
+    /// redacted, and no colour code is written.
     #[test]
-    fn a_painted_file_line_loses_its_colours_before_redaction() {
-        // What tracing's ANSI formatter writes for `info!(pin = "482913", ...)`.
-        let painted = "\x1b[2m2026-11-12T10:00:00.000001Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2medamame\x1b[0m\x1b[2m:\x1b[0m connected \x1b[3mpin\x1b[0m\x1b[2m=\x1b[0m\"482913\"";
-        let out = sanitize_painted_line(painted);
-        assert!(!out.contains("482913"), "{out}");
-        assert!(!out.contains('\x1b'), "{out}");
+    fn the_file_writer_redacts_in_every_build() {
+        let token = format!("ghp_{}", "FAKE".repeat(9));
+        let (make, received) = sink();
+        let subscriber = tracing_subscriber::registry()
+            .with(log_layer(make))
+            .with(RedactionCacheReset);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("fetch", url = "https://dev:S3CRET-FAKE-0123456789@h/x");
+            let _guard = span.enter();
+            tracing::debug!(
+                "cached l7 for https://dev:S3CRET-FAKE-0123456789@github.com/acme/app {} \
+                 then mysql -uroot -pS3CRET-FAKE prod",
+                token
+            );
+            tracing::info!(pin = "482913", "connected");
+        });
+        let written = written(&received);
+        assert!(written.contains("cached l7 for https://dev:"), "{written}");
+        assert!(written.contains("@github.com/acme/app"), "{written}");
+        assert!(written.contains("mysql -uroot -p"), "{written}");
+        assert!(written.contains("fetch{url="), "{written}");
+        assert!(!written.contains("S3CRET-FAKE"), "{written}");
+        assert!(!written.contains(&token), "{written}");
+        assert!(!written.contains("482913"), "{written}");
+        assert!(!written.contains('\x1b'), "{written}");
+        assert!(written.ends_with('\n'), "{written}");
+    }
+
+    /// One event written by the ring, the file and the console layers is
+    /// redacted once, and each of the three carries the redaction.
+    #[test]
+    fn an_event_is_redacted_once_for_every_layer() {
+        let logger = Logger::new();
+        let (file, file_received) = sink();
+        let (console, console_received) = sink();
+        let subscriber = tracing_subscriber::registry()
+            .with(log_layer(file))
+            .with(logger.memory_layer())
+            .with(log_layer(console))
+            .with(RedactionCacheReset);
+        let before = FIELD_REDACTIONS.with(std::cell::Cell::get);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!("then mysql -uroot -pS3CRET-FAKE prod via https://u:S3CRET-FAKE@h/x");
+        });
+        assert_eq!(FIELD_REDACTIONS.with(std::cell::Cell::get) - before, 1);
+        let ring = logger.get_all_logs();
+        for (label, text) in [
+            ("file", written(&file_received)),
+            ("console", written(&console_received)),
+            ("ring", ring),
+        ] {
+            assert!(text.contains("mysql -uroot -p"), "{label}: {text}");
+            assert!(!text.contains("S3CRET-FAKE"), "{label}: {text}");
+        }
+        // Emptied after the event: a long line is not kept.
+        LAST_FIELD_REDACTION.with(|cache| assert!(cache.borrow().0.is_empty()));
+    }
+
+    /// Every file and console layer the logger builds goes through
+    /// [`log_layer`]: a `fmt::layer()` built anywhere else would write its
+    /// fields raw.
+    #[test]
+    fn every_log_layer_is_built_by_log_layer() {
+        // Git may check the file out with Windows line endings.
+        let source = include_str!("logger.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let built = production.matches(&format!("{}::layer()", "fmt")).count();
+        assert_eq!(built, 1, "fmt::layer() outside log_layer");
+        let chains = production.matches(".try_init()").count();
+        let reset = production.matches(".with(RedactionCacheReset)").count();
+        assert!(chains > 0);
+        assert_eq!(chains, reset, "a log chain without RedactionCacheReset");
     }
 
     #[test]

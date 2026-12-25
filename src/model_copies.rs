@@ -94,7 +94,7 @@ pub fn copies_home(
 
 /// The directory of `owner`'s copies of the models downloaded from `branch`,
 /// in this process's account. `None` where no account directory is known
-/// (Android: the core gives its files directory to [`start_in`]).
+/// (Android: the core gives its storage directory to [`start_in`]).
 pub fn copies_dir(owner: CopiesOwner, branch: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = {

@@ -13,7 +13,7 @@
 //! | iOS | Data-protection Keychain | Always entitled (default access group) |
 //! | Windows (app as the user, posture as SYSTEM or as the caller) | [`DpapiFileStore`]: `CryptProtectData`, user scope; machine scope where the session cannot use the user scope (below) | The blob decrypts only for the account that wrote it (SYSTEM's own master key for posture as a service) |
 //! | Linux (posture as root, app as the user) | [`OwnerOnlyFileStore`] `0600` in a `0700` dir | The Secret Service needs a D-Bus user session: absent for a root daemon, a headless host or a CI runner |
-//! | Android | [`OwnerOnlyFileStore`] in the app's private files dir | Per-app UID sandbox; Keystore-backed encryption is not wired (no JNI path in the storage layer yet) |
+//! | Android | [`OwnerOnlyFileStore`] in the app's private no-backup files dir | Per-app UID sandbox; Keystore-backed encryption is not wired (no JNI path in the storage layer yet) |
 //!
 //! File-backed stores of a root process live in root's own home from the user
 //! database, never under an inherited `$HOME` ([`secrets_location`]).

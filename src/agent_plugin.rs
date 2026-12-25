@@ -9,6 +9,8 @@ use crate::agent_plugin_icons::{
 use crate::supported_agents::{self, SupportedAgentDefinition};
 
 const GITHUB_ORG: &str = "edamametechnologies";
+/// Largest file of a plugin read: its manifest, its icon.
+const MAX_PACKAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Directory name of EDAMAME's own OpenClaw extension under
 /// `~/.openclaw/extensions/`, and the `id` its `openclaw.plugin.json` declares.
@@ -57,6 +59,10 @@ pub fn find_plugin_def(agent_type: &str) -> Option<AgentPluginDef> {
 }
 
 pub fn repo_url(repo_name: &str) -> String {
+    // An agent EDAMAME ships no plugin for has no repository.
+    if repo_name.is_empty() {
+        return String::new();
+    }
     format!("https://github.com/{}/{}", GITHUB_ORG, repo_name)
 }
 
@@ -173,7 +179,7 @@ pub fn resolve_state_dir_with_home(agent_type: &str, home: &Path) -> Option<Path
 
 pub fn read_package_version(install_path: &Path) -> Option<String> {
     let pkg_path = install_path.join("package.json");
-    let content = std::fs::read_to_string(&pkg_path).ok()?;
+    let content = crate::regular_file::read_to_string(&pkg_path, MAX_PACKAGE_FILE_BYTES).ok()?;
     let v: serde_json::Value = serde_json::from_str(&content).ok()?;
     v["version"].as_str().map(|s| s.to_string())
 }
@@ -196,40 +202,36 @@ pub fn embedded_icon_payload(agent_type: &str) -> Option<(String, String)> {
         "openclaw" => (OPENCLAW_ICON_BASE64, "image/png"),
         "codex" => (CODEX_ICON_SVG_BASE64, "image/svg+xml"),
         "hermes" => (HERMES_ICON_SVG_BASE64, "image/svg+xml"),
+        "cline" => return Some(svg_icon(CLINE_ICON_SVG)),
+        "paseo" => return Some(svg_icon(PASEO_ICON_SVG)),
+        "pi" => return Some(svg_icon(PI_ICON_SVG)),
         _ => return None,
     };
     Some((base64.to_string(), mime.to_string()))
 }
 
+// Drawn for EDAMAME: none of the three copies the product's own logo.
+const CLINE_ICON_SVG: &str = include_str!("../supported_agents/cline/icon.svg");
+const PASEO_ICON_SVG: &str = include_str!("../supported_agents/paseo/icon.svg");
+const PI_ICON_SVG: &str = include_str!("../supported_agents/pi/icon.svg");
+
+fn svg_icon(source: &str) -> (String, String) {
+    (
+        BASE64_STANDARD.encode(source.as_bytes()),
+        "image/svg+xml".to_string(),
+    )
+}
+
 fn encode_icon_file(path: &Path) -> Option<(String, String)> {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("svg") => {
-            let svg = std::fs::read_to_string(path).ok()?;
-            Some((
-                BASE64_STANDARD.encode(svg.as_bytes()),
-                "image/svg+xml".to_string(),
-            ))
-        }
-        Some("png") => {
-            let bytes = std::fs::read(path).ok()?;
-            Some((BASE64_STANDARD.encode(bytes), "image/png".to_string()))
-        }
-        Some("jpg") | Some("jpeg") => {
-            let bytes = std::fs::read(path).ok()?;
-            Some((BASE64_STANDARD.encode(bytes), "image/jpeg".to_string()))
-        }
-        Some("webp") => {
-            let bytes = std::fs::read(path).ok()?;
-            Some((BASE64_STANDARD.encode(bytes), "image/webp".to_string()))
-        }
-        _ => {
-            let bytes = std::fs::read(path).ok()?;
-            Some((
-                BASE64_STANDARD.encode(bytes),
-                "application/octet-stream".to_string(),
-            ))
-        }
-    }
+    let mime = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    };
+    let bytes = crate::regular_file::read(path, MAX_PACKAGE_FILE_BYTES).ok()?;
+    Some((BASE64_STANDARD.encode(bytes), mime.to_string()))
 }
 
 fn registry_entry_from_definition(definition: &AgentPluginDef) -> AgentPluginStatus {
@@ -366,7 +368,7 @@ mod tests {
                 "{agent} payload must be a JPEG"
             );
         }
-        for agent in ["codex", "hermes"] {
+        for agent in ["codex", "hermes", "cline", "paseo", "pi"] {
             let (b64, mime) =
                 embedded_icon_payload(agent).unwrap_or_else(|| panic!("{agent} icon missing"));
             assert_eq!(mime, "image/svg+xml", "{agent} must be svg");
@@ -394,5 +396,18 @@ mod tests {
         let json = serde_json::to_string(&result).unwrap();
         let parsed: AgentPluginProvisionResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.version, "1.2.3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_regular_file_describes_no_plugin() {
+        use crate::regular_file::testing::{answers, put_a_pipe_at};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let icon = root.join("icon.png");
+        put_a_pipe_at(&root.join("package.json"));
+        put_a_pipe_at(&icon);
+        let read = move || (read_package_version(&root), encode_icon_file(&icon));
+        assert_eq!(answers("a plugin", read), (None, None));
     }
 }

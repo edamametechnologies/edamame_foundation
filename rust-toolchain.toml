@@ -1,0 +1,15 @@
+# The Rust toolchain this repository builds with: every cargo command run in
+# this tree uses it, whatever `dtolnay/rust-toolchain@stable` or `rustup
+# default` picked, so two releases cut on different days are built by the same
+# compiler. Install it with `rustup toolchain install` (no argument, rustup
+# 1.28 or later) in this directory: each CI job that builds does so first, as
+# rustup's implicit install on the first cargo command is deprecated. A job
+# that needs another toolchain says so explicitly (RUSTUP_TOOLCHAIN, as the
+# nightly test legs do, or `cargo +<toolchain>`), which wins over this file.
+#
+# Bump it on purpose, together with ci/clippy_baseline.json: a new clippy adds
+# and renames lints (python3 ci/clippy_ratchet.py update <clippy JSON>).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

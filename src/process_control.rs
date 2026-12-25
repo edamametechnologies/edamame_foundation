@@ -13,9 +13,15 @@
 //! Guards, in order:
 //! - refuse system-critical and EDAMAME processes (pid 0/1, the caller, the
 //!   helper / posture / app / CLI images, Windows session-critical images),
-//! - `expected_path` must match the pid's current image when given (the
-//!   pid the operator saw in a finding may have been recycled),
+//! - refuse a kill without an expected image path: a bare pid names
+//!   whatever process holds that number now,
+//! - `expected_path` must match the pid's current image (the pid the
+//!   operator saw in a finding may have been recycled),
 //! - the kill is confirmed by re-probing the pid for up to two seconds.
+//!
+//! The path check protects the operator against pid reuse: the process they
+//! saw is the one killed. A mismatch reply does not name the pid's actual
+//! image; it is in the local debug log.
 
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -35,6 +41,9 @@ pub enum KillProcessOutcome {
     IdentityMismatch {
         pid: u32,
         expected_path: String,
+        /// Always empty: the pid's actual image is logged locally at debug.
+        /// Kept because released cores (2.3.5 and earlier) require the field
+        /// in the helper's reply.
         observed_path: String,
     },
     Refused {
@@ -133,14 +142,26 @@ pub fn process_is_alive(pid: u32) -> bool {
     platform::is_alive(pid)
 }
 
-/// Hard-kill `pid`. `expected_path` (empty = no check) must match the pid's
-/// current image, so a finding's pid that was recycled by another program
-/// is never acted on.
+/// Why [`kill_process`] refuses a request that names no image: the reason
+/// of its `Refused` outcome.
+pub const KILL_WITHOUT_IMAGE_PATH_REASON: &str =
+    "no expected image path: the process behind the pid cannot be checked";
+
+/// Hard-kill `pid`. `expected_path` must match the pid's current image, so
+/// a finding's pid that was recycled by another program is never acted on;
+/// an empty `expected_path` is refused.
 pub fn kill_process(pid: u32, expected_path: &str) -> KillProcessOutcome {
     // Structural refusals first: they do not depend on being able to
     // observe the process at all.
     if let Some(reason) = refusal_reason(pid, None) {
         return KillProcessOutcome::Refused { pid, reason };
+    }
+    let expected = expected_path.trim();
+    if expected.is_empty() {
+        return KillProcessOutcome::Refused {
+            pid,
+            reason: KILL_WITHOUT_IMAGE_PATH_REASON.to_string(),
+        };
     }
     if !process_is_alive(pid) {
         return KillProcessOutcome::NotRunning { pid };
@@ -149,24 +170,19 @@ pub fn kill_process(pid: u32, expected_path: &str) -> KillProcessOutcome {
     if let Some(reason) = refusal_reason(pid, observed.as_deref()) {
         return KillProcessOutcome::Refused { pid, reason };
     }
-    let expected = expected_path.trim();
-    if !expected.is_empty() {
-        match observed.as_deref() {
-            Some(observed_path) if paths_match(expected, observed_path) => {}
-            Some(observed_path) => {
-                return KillProcessOutcome::IdentityMismatch {
-                    pid,
-                    expected_path: expected.to_string(),
-                    observed_path: observed_path.to_string(),
-                }
-            }
-            None => {
-                return KillProcessOutcome::IdentityMismatch {
-                    pid,
-                    expected_path: expected.to_string(),
-                    observed_path: String::new(),
-                }
-            }
+    match observed.as_deref() {
+        Some(observed_path) if paths_match(expected, observed_path) => {}
+        observed_path => {
+            tracing::debug!(
+                "kill_process: pid {} runs {:?}, not the expected image; not killed",
+                pid,
+                observed_path
+            );
+            return KillProcessOutcome::IdentityMismatch {
+                pid,
+                expected_path: expected.to_string(),
+                observed_path: String::new(),
+            };
         }
     }
     match platform::terminate(pid) {
@@ -426,9 +442,14 @@ mod tests {
                 .expect("spawn sleep");
             let pid = child.id();
             let outcome = kill_process(pid, "/definitely/not/sleep");
-            assert!(
-                matches!(outcome, KillProcessOutcome::IdentityMismatch { .. }),
-                "{outcome:?}"
+            // The reply does not name the pid's actual image.
+            assert_eq!(
+                outcome,
+                KillProcessOutcome::IdentityMismatch {
+                    pid,
+                    expected_path: "/definitely/not/sleep".to_string(),
+                    observed_path: String::new(),
+                }
             );
             assert!(process_is_alive(pid), "mismatch must not kill");
             let _ = child.kill();
@@ -457,8 +478,45 @@ mod tests {
         assert!(!status.success());
         assert!(!process_is_alive(pid) || child.try_wait().is_ok());
         assert_eq!(
-            kill_process(pid, ""),
+            kill_process(pid, &expected),
             KillProcessOutcome::NotRunning { pid }
         );
+    }
+
+    /// A request without the image the operator saw is refused before the
+    /// process is even looked at, and kills nothing.
+    #[test]
+    fn a_kill_without_an_expected_image_path_is_refused_and_kills_nothing() {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        #[cfg(target_os = "windows")]
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let pid = child.id();
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                kill_process(pid, blank),
+                KillProcessOutcome::Refused {
+                    pid,
+                    reason: KILL_WITHOUT_IMAGE_PATH_REASON.to_string(),
+                },
+                "expected path {blank:?}"
+            );
+            assert!(process_is_alive(pid), "a refused kill must not kill");
+        }
+        // A pid nobody has is refused the same way: the refusal does not
+        // depend on the process table.
+        assert!(matches!(
+            kill_process(u32::MAX - 7, ""),
+            KillProcessOutcome::Refused { .. }
+        ));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

@@ -433,40 +433,34 @@ fn read_cursor_context_usage(
     sessions: &mut [CollectedRawSession],
 ) -> anyhow::Result<()> {
     use rusqlite::types::ValueRef;
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = super::database::Database::open(db_path)?;
+    if !conn.has_table("cursorDiskKV") {
+        return Ok(());
+    }
     let mut stmt = conn.prepare("SELECT value FROM cursorDiskKV WHERE key = ?1 LIMIT 1")?;
 
     for session in sessions.iter_mut() {
         let key = format!("composerData:{}", session.session_key);
         // The value column may be TEXT or BLOB depending on Cursor build; read
         // either into raw bytes and parse as JSON.
-        let raw: Option<Vec<u8>> = stmt
-            .query_row(rusqlite::params![key], |row| match row.get_ref(0)? {
-                ValueRef::Text(b) | ValueRef::Blob(b) => Ok(Some(b.to_vec())),
-                _ => Ok(None),
-            })
-            .optional()?
-            .flatten();
-        let bytes = match raw {
-            Some(b) => b,
-            None => continue,
+        let raw = stmt.query_row(rusqlite::params![key], |row| match row.get_ref(0)? {
+            ValueRef::Text(b) | ValueRef::Blob(b) => Ok(Some(b.to_vec())),
+            _ => Ok(None),
+        });
+        // Missing, or longer than what is read: this session has no numbers.
+        let Ok(Some(bytes)) = raw else {
+            continue;
         };
-        let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(doc) = serde_json::from_slice::<ContextUsage>(&bytes) else {
+            continue;
         };
 
-        let used = doc.get("contextTokensUsed").and_then(json_non_negative_u64);
-        let limit = doc.get("contextTokenLimit").and_then(json_non_negative_u64);
+        let tokens = |count: Option<f64>| count.filter(|c| *c >= 0.0).map(|c| c as u64);
+        let (used, limit) = (tokens(doc.used), tokens(doc.limit));
         let pct = doc
-            .get("contextUsagePercent")
-            .and_then(serde_json::Value::as_f64)
-            .filter(|p| p.is_finite() && *p >= 0.0)
+            .percent
+            .filter(|p| *p >= 0.0)
             // Some builds store only used+limit; derive percent when missing.
             .or_else(|| match (used, limit) {
                 (Some(u), Some(l)) if l > 0 => Some((u as f64 / l as f64) * 100.0),
@@ -483,14 +477,108 @@ fn read_cursor_context_usage(
     Ok(())
 }
 
-/// Read a JSON number as a non-negative `u64`, accepting both integer and
-/// float encodings (some Cursor builds store these as floats).
+/// What is read of a `composerData` document. The rest of it, the whole
+/// conversation, is passed over without being kept. Some Cursor builds store
+/// the counts as floats.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn json_non_negative_u64(v: &serde_json::Value) -> Option<u64> {
-    if let Some(u) = v.as_u64() {
-        return Some(u);
+#[derive(serde::Deserialize)]
+struct ContextUsage {
+    #[serde(rename = "contextTokensUsed")]
+    used: Option<f64>,
+    #[serde(rename = "contextTokenLimit")]
+    limit: Option<f64>,
+    #[serde(rename = "contextUsagePercent")]
+    percent: Option<f64>,
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod context_usage_tests {
+    use super::*;
+
+    const ID: &str = "0a0a0a0a-0000-4000-8000-000000000001";
+
+    /// The context numbers of the session `ID`, with `schema` in the database.
+    fn context_of(schema: &str) -> (Option<u64>, Option<u64>, Option<f64>) {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join(format!(
+            ".cursor/projects/w/agent-transcripts/{ID}/{ID}.jsonl"
+        ));
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(
+            session,
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .unwrap();
+        let options = CollectOptions::default();
+        let read = |home: &Path| collect(home, &options).unwrap().payload.sessions;
+        let mut sessions = read(temp.path());
+        assert_eq!(sessions.len(), 1);
+        // Another one, looked up first.
+        sessions.insert(0, sessions[0].clone());
+        sessions[0].session_key = "other".to_string();
+        let database = temp.path().join("state.vscdb");
+        let written = rusqlite::Connection::open(&database).unwrap();
+        written.execute_batch(schema).unwrap();
+        drop(written);
+        read_cursor_context_usage(&database, &mut sessions).unwrap();
+        let session = &sessions[1];
+        (
+            session.context_tokens_used,
+            session.context_token_limit,
+            session.context_usage_percent,
+        )
     }
-    v.as_f64()
-        .filter(|f| f.is_finite() && *f >= 0.0)
-        .map(|f| f as u64)
+
+    #[test]
+    #[serial_test::serial]
+    fn the_context_numbers_of_a_conversation_are_read() {
+        let holding = |document: &str| {
+            context_of(&format!(
+                "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+                 INSERT INTO cursorDiskKV VALUES ('composerData:{ID}', '{document}')"
+            ))
+        };
+        for (document, read) in [
+            (
+                r#"{"conversation":[{"a":{}}],"contextTokensUsed":50,"contextTokenLimit":200}"#,
+                (Some(50), Some(200), Some(25.0)),
+            ),
+            (
+                r#"{"contextTokensUsed":50.0,"contextTokenLimit":null,"contextUsagePercent":2.5}"#,
+                (Some(50), None, Some(2.5)),
+            ),
+            (r#"{"contextTokensUsed":-1}"#, (None, None, None)),
+            (r#"{"other":1}"#, (None, None, None)),
+            ("[1]", (None, None, None)),
+        ] {
+            assert_eq!(holding(document), read, "{document}");
+        }
+    }
+
+    /// A document longer than what is read leaves its own session without
+    /// numbers, and no other.
+    #[test]
+    #[serial_test::serial]
+    fn a_document_too_long_to_read_is_one_sessions() {
+        let read = context_of(&format!(
+            "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+             INSERT INTO cursorDiskKV VALUES
+             ('composerData:other', zeroblob(65 * 1024 * 1024)),
+             ('composerData:{ID}', '{{\"contextTokensUsed\":50}}')"
+        ));
+        assert_eq!(read, (Some(50), None, None));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_table_holds_the_context_numbers() {
+        let read = context_of(&format!(
+            "CREATE VIEW cursorDiskKV AS
+             SELECT 'composerData:{ID}' AS key, '{{\"contextTokensUsed\":50}}' AS value"
+        ));
+        assert_eq!(read, (None, None, None));
+    }
 }

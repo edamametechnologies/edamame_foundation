@@ -325,6 +325,9 @@ pub(crate) fn harness_processes(
 /// start and the file.
 type PidFileEntry = (u32, String, Option<u64>, String);
 
+/// Largest pid file read.
+const MAX_PID_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Each `<pid>.json` file, unchecked.
 fn harness_pid_files(home: &Path) -> Vec<PidFileEntry> {
     let mut found: Vec<PidFileEntry> = Vec::new();
@@ -337,10 +340,8 @@ fn harness_pid_files(home: &Path) -> Vec<PidFileEntry> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Some(value) = super::canonical::read_small_json(&path, MAX_PID_FILE_BYTES, false)
+        else {
             continue;
         };
         let pid = value

@@ -70,6 +70,11 @@ pub const KEY_HIDE_AI_SETTINGS: &str = "HideAISettings";
 /// The local RPC caller check's mode (`record` or `enforce`): above the
 /// params' mode and its start rule.
 pub const KEY_CALLER_CHECK_MODE: &str = "CallerCheckMode";
+/// The update channel of the downloaded desktop app (`stable` or `beta`,
+/// 2.4.0). Enforced whenever the policy sets it, with no lock key: the
+/// channel an organization names is the one its devices follow, so the
+/// user cannot move a device off it.
+pub const KEY_UPDATE_CHANNEL: &str = "UpdateChannel";
 
 /// Every key the app reads, in documentation order.
 pub const MANAGED_POLICY_KEYS: &[&str] = &[
@@ -92,6 +97,7 @@ pub const MANAGED_POLICY_KEYS: &[&str] = &[
     KEY_LOCK_MONITORING,
     KEY_HIDE_AI_SETTINGS,
     KEY_CALLER_CHECK_MODE,
+    KEY_UPDATE_CHANNEL,
 ];
 
 /// A raw policy value as the OS store holds it.
@@ -166,6 +172,29 @@ impl ManagedAssistantLevel {
     }
 }
 
+/// The update channel the organization sets (`UpdateChannel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedUpdateChannel {
+    Stable,
+    Beta,
+    /// A value that is neither (or not a string). It is listed in the
+    /// policy's `errors`, and core holds the device on stable and reports
+    /// the key as a policy conflict: a typo must never move a fleet to
+    /// beta, and the organization meant to manage the channel.
+    Unrecognized,
+}
+
+impl ManagedUpdateChannel {
+    /// The policy spelling (`unrecognized` is never a policy value).
+    pub fn policy_name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+            Self::Unrecognized => "unrecognized",
+        }
+    }
+}
+
 /// The validated policy. A key that is absent or invalid is `None` / `false`
 /// and invalid ones are listed in `errors` (never with a secret: the policy
 /// carries none). A lock only covers the values the policy sets: a lock with
@@ -192,6 +221,10 @@ pub struct ManagedPolicy {
     pub hide_ai_settings: bool,
     /// The local RPC caller check's mode, pinned.
     pub caller_check_pin: Option<crate::vuln_detector_params::CallerCheckMode>,
+    /// The update channel, enforced while set. Unlike the other keys, an
+    /// invalid value is kept (as `Unrecognized`) rather than dropped: it
+    /// still manages the channel, on stable.
+    pub update_channel: Option<ManagedUpdateChannel>,
     /// Keys the store held (valid or not), in [`MANAGED_POLICY_KEYS`] order.
     pub present_keys: Vec<String>,
     /// One line per rejected value or ignored lock.
@@ -402,6 +435,29 @@ impl ManagedPolicy {
                 ));
                 None
             }
+        };
+
+        policy.update_channel = match values.get(KEY_UPDATE_CHANNEL) {
+            None => None,
+            // Blank is "not set", as for every string key.
+            Some(ManagedValue::Str(s)) if s.trim().is_empty() => None,
+            Some(_) => match string_value(values, KEY_UPDATE_CHANNEL, &mut errors)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("stable") => Some(ManagedUpdateChannel::Stable),
+                Some("beta") => Some(ManagedUpdateChannel::Beta),
+                Some(other) => {
+                    errors.push(format!(
+                        "{}: '{}' is not one of stable, beta",
+                        KEY_UPDATE_CHANNEL, other
+                    ));
+                    Some(ManagedUpdateChannel::Unrecognized)
+                }
+                // Not a string, too long or not printable: `string_value`
+                // reported it.
+                None => Some(ManagedUpdateChannel::Unrecognized),
+            },
         };
 
         policy.errors = errors;
@@ -993,6 +1049,44 @@ mod tests {
         }
         assert!(MANAGED_POLICY_KEYS.contains(&KEY_CALLER_CHECK_MODE));
         assert_eq!(ManagedPolicy::default().caller_check_pin, None);
+    }
+
+    /// The update channel: `stable` or `beta` in any case; anything else is
+    /// an error that still manages the channel (core holds it on stable),
+    /// and a blank value is not set.
+    #[test]
+    fn the_update_channel_takes_stable_or_beta_and_keeps_anything_else_unrecognized() {
+        for (text, expected) in [
+            ("stable", ManagedUpdateChannel::Stable),
+            ("Beta", ManagedUpdateChannel::Beta),
+            (" BETA ", ManagedUpdateChannel::Beta),
+        ] {
+            let policy = ManagedPolicy::from_values(&values(&[(KEY_UPDATE_CHANNEL, s(text))]));
+            assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+            assert_eq!(policy.update_channel, Some(expected), "{text}");
+            assert!(policy.is_managed());
+        }
+        for wrong in [
+            s("preview"),
+            s("beta-2"),
+            ManagedValue::Bool(true),
+            ManagedValue::Int(1),
+        ] {
+            let policy =
+                ManagedPolicy::from_values(&values(&[(KEY_UPDATE_CHANNEL, wrong.clone())]));
+            assert_eq!(
+                policy.update_channel,
+                Some(ManagedUpdateChannel::Unrecognized),
+                "{wrong:?}"
+            );
+            assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+            assert!(policy.errors[0].starts_with(KEY_UPDATE_CHANNEL));
+        }
+        let blank = ManagedPolicy::from_values(&values(&[(KEY_UPDATE_CHANNEL, s("  "))]));
+        assert_eq!(blank.update_channel, None);
+        assert!(blank.errors.is_empty());
+        assert!(MANAGED_POLICY_KEYS.contains(&KEY_UPDATE_CHANNEL));
+        assert_eq!(ManagedPolicy::default().update_channel, None);
     }
 
     #[test]

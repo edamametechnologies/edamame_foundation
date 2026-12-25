@@ -317,6 +317,9 @@ mod tests {
         "openclaw",
         "codex",
         "hermes",
+        "cline",
+        "paseo",
+        "pi",
     ];
 
     #[test]

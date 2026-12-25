@@ -565,7 +565,13 @@ fn launch_interactive_terminal(ctx: LaunchCtx) -> Result<u32> {
     let child = cmd
         .spawn()
         .map_err(|e| anyhow!("Failed to launch terminal '{}': {}", term_bin.display(), e))?;
-    Ok(child.id())
+    let pid = child.id();
+    // The terminal runs on its own and nobody waits for it here: the reaper
+    // thread waits for it when it ends (a dropped `Child` is never waited
+    // for: each closed terminal stayed `<defunct>` under the helper until it
+    // exited).
+    flodbadd::child_reap::reap_later(child);
+    Ok(pid)
 }
 
 /// First installed terminal emulator (its absolute path in the system

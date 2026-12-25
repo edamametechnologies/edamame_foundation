@@ -1566,6 +1566,13 @@ fn read_usage(usage: &serde_json::Value) -> UsageRead {
     }
 }
 
+/// The counts are the transcript's: a sum past what a count holds stays at it.
+fn sum_of_counts(counts: &[u64]) -> u64 {
+    counts
+        .iter()
+        .fold(0, |sum, count| u64::saturating_add(sum, *count))
+}
+
 fn epoch_to_dt(n: i64) -> Option<chrono::DateTime<chrono::Utc>> {
     use chrono::TimeZone;
     // Values above ~1e12 are milliseconds since epoch; below are seconds.
@@ -1663,6 +1670,9 @@ fn is_edit_tool(lower_name: &str) -> bool {
             | "edit_file"
             | "apply_patch"
             | "applypatch"
+            | "editor"
+            | "write_to_file"
+            | "replace_in_file"
     )
 }
 
@@ -1686,7 +1696,7 @@ const EDIT_PATH_KEYS: &[&str] = &[
 /// their successful results can legitimately CONTAIN error-looking text (e.g.
 /// reading a source file that mentions "error:").
 fn is_exec_tool(lower_name: &str) -> bool {
-    ["bash", "shell", "terminal", "exec", "cmd"]
+    ["bash", "shell", "terminal", "exec", "cmd", "run_command"]
         .iter()
         .any(|t| lower_name.contains(t))
 }
@@ -2236,10 +2246,14 @@ pub fn parse_session_economics(
             if usage.is_object() {
                 let u = read_usage(usage);
                 if u.input > 0 || u.output > 0 || u.cache_creation > 0 || u.cache_read > 0 {
-                    summed_input += u.input;
-                    summed_output += u.output;
-                    summed_cache_creation += u.cache_creation;
-                    summed_cache_read += u.cache_read;
+                    for (sum, count) in [
+                        (&mut summed_input, u.input),
+                        (&mut summed_output, u.output),
+                        (&mut summed_cache_creation, u.cache_creation),
+                        (&mut summed_cache_read, u.cache_read),
+                    ] {
+                        *sum = sum.saturating_add(count);
+                    }
                     // All turns of one session share a provider; latch the shape.
                     summed_cache_inclusive |= u.cache_inclusive;
                     had_usage = true;
@@ -2261,7 +2275,7 @@ pub fn parse_session_economics(
                 let total = if u.total > 0 {
                     u.total
                 } else {
-                    u.input + u.output + u.cache_creation + u.cache_read
+                    sum_of_counts(&[u.input, u.output, u.cache_creation, u.cache_read])
                 };
                 if total >= cum_total {
                     cum_seen = true;
@@ -2617,10 +2631,18 @@ pub fn parse_session_economics(
     // disjoint and all are summed.
     let total_tokens = if authoritative_total > 0 {
         authoritative_total
-    } else if cache_inclusive {
-        input_tokens + output_tokens + cache_creation_input_tokens
     } else {
-        input_tokens + output_tokens + cache_creation_input_tokens + cache_read_input_tokens
+        let cache_read = if cache_inclusive {
+            0
+        } else {
+            cache_read_input_tokens
+        };
+        sum_of_counts(&[
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read,
+        ])
     };
 
     // Per-provider cache cost semantics (G10/G11): Anthropic's `input_tokens`
@@ -2761,7 +2783,15 @@ fn mcp_server_from_tool_name(name: &str) -> Option<&str> {
 fn is_instruction_read_tool(lower_name: &str) -> bool {
     matches!(
         lower_name,
-        "read" | "read_file" | "readfile" | "cat" | "open" | "open_file" | "view" | "view_file"
+        "read"
+            | "read_file"
+            | "read_files"
+            | "readfile"
+            | "cat"
+            | "open"
+            | "open_file"
+            | "view"
+            | "view_file"
     )
 }
 
@@ -3184,6 +3214,24 @@ fn truncate_one_line(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod economics_tests {
     use super::*;
+
+    /// Counts are the transcript's: a sum past what a count holds stays at it.
+    #[test]
+    fn token_counts_past_every_number_are_summed() {
+        let max = u64::MAX;
+        let per_turn = format!(
+            r#"{{"type":"assistant","message":{{"role":"assistant","model":"m","content":[],"usage":{{"input_tokens":{max},"output_tokens":{max},"cache_creation_input_tokens":{max},"cache_read_input_tokens":{max}}}}}}}"#
+        );
+        let cumulative = format!(
+            r#"{{"payload":{{"info":{{"total_token_usage":{{"input_tokens":{max},"output_tokens":{max}}}}}}}}}"#
+        );
+        for line in [per_turn, cumulative] {
+            let read = parse_session_economics("s", "/s.jsonl", &format!("{line}\n{line}\n"));
+            assert_eq!(read.input_tokens, max, "{line}");
+            assert_eq!(read.output_tokens, max, "{line}");
+            assert_eq!(read.total_tokens, max, "{line}");
+        }
+    }
 
     #[test]
     fn parses_claude_per_turn_usage_and_tools() {

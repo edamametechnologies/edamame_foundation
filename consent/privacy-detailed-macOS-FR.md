@@ -63,6 +63,9 @@ En rapportant un score détaillé, vous acceptez de partager les informations su
   * Un agent IA expose un serveur MCP non protege
   * Agent Codex CLI non sécurisé
   * Agent Hermes non sécurisé
+  * Agent Cline non sécurisé
+  * Agent Paseo non sécurisé
+  * Agent Pi non sécurisé
 
 **Qui voit ces informations et combien de temps EDAMAME Hub les conserve**
 * Les administrateurs du domaine auquel vous êtes connecté voient ces informations dans EDAMAME Hub, et le personnel d'EDAMAME peut les consulter depuis la console d'administration d'EDAMAME

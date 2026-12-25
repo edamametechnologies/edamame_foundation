@@ -174,7 +174,7 @@ pub fn digest_for(
 
 fn read_capped(path: &Path) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = crate::regular_file::open(path, true).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_TOOL_DEFINITION_FILE_BYTES)
         .read_to_end(&mut buf)
@@ -641,5 +641,22 @@ mod tests {
                 .findings
                 .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_regular_file_defines_no_tool() {
+        use crate::regular_file::testing::{answers, put_a_pipe_at};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        for file in [
+            claude_desktop_manifest(&home, "notes", "[]"),
+            codex_cache(&home, "a.json", "[]"),
+        ] {
+            std::fs::remove_file(&file).unwrap();
+            put_a_pipe_at(&file);
+        }
+        let read = move || collect_mcp_tool_digests(&home).len();
+        assert_eq!(answers("the tool definitions", read), 0);
     }
 }

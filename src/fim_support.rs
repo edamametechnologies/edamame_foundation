@@ -31,8 +31,10 @@ pub fn current_fim_config() -> FimConfig {
 /// markers), each read bounded by `executable_hash_max_bytes`, measured over
 /// `executable_hash_looks` looks `executable_hash_look_interval_ms` apart.
 /// The attack-pattern detector reads an executable whose content equals its
-/// writer's image as the bundle copying itself. Both startup
-/// paths (standalone core, helper daemon) take it through
+/// writer's image as the bundle copying itself, and one the monitor found to
+/// be the engine copy that image makes of itself, with at most
+/// `engine_copy_max_patched_bytes` bytes rewritten, as the bundle copying its
+/// engine. Both startup paths (standalone core, helper daemon) take it through
 /// [`current_fim_config`]; like the hash threshold, a published change
 /// applies at the next watcher start. The monitor uses it on Windows only.
 pub fn burn_layout_hash_scope() -> fim::FimLayoutHashScope {
@@ -53,6 +55,7 @@ pub fn burn_layout_hash_scope() -> fim::FimLayoutHashScope {
         max_bytes: layout.executable_hash_max_bytes,
         looks: layout.executable_hash_looks,
         look_interval_ms: layout.executable_hash_look_interval_ms,
+        max_patched_bytes: layout.engine_copy_max_patched_bytes,
     }
 }
 
@@ -313,7 +316,7 @@ pub fn delivery_probe_dir() -> Option<PathBuf> {
 /// (`helper_rx_utility`) FIM startup paths call this with the same arguments:
 /// explicit `paths` win, otherwise we delegate to the single shared
 /// `flodbadd::fim` default helpers so the two paths watch exactly the same
-/// directories. See `edamame_core/.cursor/rules/invariants.mdc` --
+/// directories. See `edamame_core/.cursor/rules/detection-data.mdc` --
 /// "Content-Based Detection Heuristics MUST Be Pre-Enriched".
 pub fn resolve_fim_watch_paths(
     paths: &[String],
@@ -1643,6 +1646,11 @@ mod tests {
             layout.executable_hash_look_interval_ms
         );
         assert!(scope.looks > 0 && scope.look_interval_ms > 0);
+        // FP-WIN-58: the bound on the bytes an engine copy rewrites.
+        assert_eq!(
+            scope.max_patched_bytes,
+            layout.engine_copy_max_patched_bytes
+        );
     }
 
     /// The file monitor started while the capture is off: the process

@@ -42,6 +42,78 @@ lazy_static! {
     // dispatcher's warning once, not a line per order.
     static ref UNKNOWN_ORDERS_LOGGED: CustomDashMap<String, ()> =
         CustomDashMap::new("helper_unknown_orders_logged");
+    // The orders in service on each connection, by the peer's address
+    // (`ConnectionOrder`): it tells when a connection reaches
+    // `HELPER_ORDERS_PER_CONNECTION`, which the server's limiter does not say.
+    static ref CONNECTION_ORDERS: CustomDashMap<Option<std::net::SocketAddr>, usize> =
+        CustomDashMap::new("helper_connection_orders");
+}
+
+/// Whether this process has said that a connection reached its limit of
+/// orders in service (once: the count of each later time is at debug).
+static CONNECTION_LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// One order in service on a connection, counted while it lives. Followers
+/// count as the server's limiter counts them: each is a request holding a
+/// slot while it waits for its executor.
+struct ConnectionOrder<'a> {
+    orders: &'a CustomDashMap<Option<std::net::SocketAddr>, usize>,
+    connection: Option<std::net::SocketAddr>,
+}
+
+impl<'a> ConnectionOrder<'a> {
+    /// Count an order on `connection`; also says how many orders that
+    /// connection now has in service.
+    fn enter(
+        orders: &'a CustomDashMap<Option<std::net::SocketAddr>, usize>,
+        connection: Option<std::net::SocketAddr>,
+    ) -> (Self, usize) {
+        let in_service = {
+            let mut count = orders.entry(connection).or_insert(0);
+            *count += 1;
+            *count
+        };
+        (Self { orders, connection }, in_service)
+    }
+}
+
+impl Drop for ConnectionOrder<'_> {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut count) =
+            self.orders.entry(self.connection)
+        {
+            *count.get_mut() = count.get().saturating_sub(1);
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+}
+
+/// The connection an order came on, as the orders in service are counted
+/// (`ConnectionOrder`): the peer's address and port, which tonic records for
+/// a TCP connection with or without TLS. The test server's helper reads it
+/// through this same function.
+fn connection_key<T>(request: &Request<T>) -> Option<SocketAddr> {
+    request.remote_addr()
+}
+
+/// A connection has `in_service` orders in service: at the limit, the next
+/// ones on it wait for a slot. Said once at `warn!` (constant text), and the
+/// count at debug each time. True when this call was the warning.
+fn note_connection_orders(in_service: usize, limit: usize, logged: &AtomicBool) -> bool {
+    if in_service < limit {
+        return false;
+    }
+    debug!(
+        "Helper: a connection has {} orders in service (limit {})",
+        in_service, limit
+    );
+    if logged.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    warn!("Helper: a connection reached its limit of orders in service; its next orders wait for a slot");
+    true
 }
 
 /// Distinct unknown orders remembered for the once-only warning: about 64.
@@ -80,6 +152,14 @@ impl EdamameHelper for Helper {
             .ok_or_else(|| Status::unauthenticated("Client did not send its certificates"))?;
 
         trace!("Got {} peer certs!", certs.len());
+
+        let (_in_service, count) =
+            ConnectionOrder::enter(&CONNECTION_ORDERS, connection_key(&request));
+        note_connection_orders(
+            count,
+            crate::helper_tx::HELPER_ORDERS_PER_CONNECTION,
+            &CONNECTION_LIMIT_LOGGED,
+        );
 
         let req_order = request.into_inner();
         let ordertype = req_order.ordertype;
@@ -161,6 +241,12 @@ fn order_key(ordertype: &str, subordertype: &str, arg1: &str, arg2: &str) -> Str
     format!("{}|{}|{}|{}", ordertype, subordertype, arg1, arg2)
 }
 
+/// The order a key names, for a log line: `ordertype/subordertype`, never
+/// its arguments (homes, path lists, up to the request bound).
+fn order_name_of_key(key: &str) -> String {
+    key.splitn(3, '|').take(2).collect::<Vec<_>>().join("/")
+}
+
 // Per-receiver buffer for the dedup broadcast channel. The executor only ever sends
 // a single value (the order's result) per channel, so capacity 1 would technically
 // be enough; a small headroom keeps things robust if the implementation ever grows
@@ -230,8 +316,8 @@ impl Drop for ExecutorGuard {
             return;
         }
         warn!(
-            "ExecutorGuard dropped without completion (panic or cancellation): key={}",
-            self.key
+            "ExecutorGuard dropped without completion (panic or cancellation): {}",
+            order_name_of_key(&self.key)
         );
         // The dedup slot is always cleared (see `complete`).
         PENDING_ORDERS.remove(&self.key);
@@ -262,22 +348,30 @@ pub async fn rpc_run_safe(
             trace!("Duplicate order joining in-flight execution: {}", key);
             return match rx.recv().await {
                 Ok(Ok(output)) => Ok(Response::new(HelperResponse { output })),
+                // The order's name only: the key carries its arguments
+                // (homes, path lists), up to the request bound.
                 Ok(Err(msg)) => {
                     warn!(
-                        "In-flight order returned error to follower (key={}): {}",
-                        key, msg
+                        "In-flight order returned error to follower ({}/{}): {}",
+                        ordertype, subordertype, msg
                     );
                     Err(Status::new(Code::Internal, msg))
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    warn!("In-flight order channel closed before result (key={})", key);
+                    warn!(
+                        "In-flight order channel closed before result ({}/{})",
+                        ordertype, subordertype
+                    );
                     Err(Status::new(
                         Code::Internal,
                         "in-flight order canceled before completion",
                     ))
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("In-flight order broadcast lagged by {} (key={})", n, key);
+                    warn!(
+                        "In-flight order broadcast lagged by {} ({}/{})",
+                        n, ordertype, subordertype
+                    );
                     Err(Status::new(
                         Code::Internal,
                         "in-flight order broadcast lagged",
@@ -408,9 +502,7 @@ impl ServerControl {
 
         let edamame_server = Helper::default();
 
-        let tls = ServerTlsConfig::new()
-            .identity(server_identity)
-            .client_ca_root(client_ca_cert);
+        let tls = helper_server_tls(server_identity, client_ca_cert);
 
         let addr: &str = server;
         let sock: SocketAddr = addr
@@ -439,14 +531,20 @@ impl ServerControl {
         let server_future = match Server::builder()
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(120)))
+            // The requests in parallel on one connection, each up to
+            // `HELPER_REQUEST_MAX_BYTES`.
+            .concurrency_limit_per_connection(crate::helper_tx::HELPER_ORDERS_PER_CONNECTION)
+            .max_concurrent_streams(crate::helper_tx::HELPER_STREAMS_PER_CONNECTION)
             .tls_config(tls)
         {
             Ok(mut builder) => builder
                 .add_service(
                     EdamameHelperServer::new(edamame_server)
-                        // For session data, the messages can be large
-                        .max_decoding_message_size(1000 * 1024 * 1024)
-                        .max_encoding_message_size(1000 * 1024 * 1024),
+                        // Requests are bounded (`HELPER_REQUEST_MAX_BYTES`, the
+                        // largest path list with a margin); replies carry the
+                        // session list and stay large.
+                        .max_decoding_message_size(crate::helper_tx::HELPER_REQUEST_MAX_BYTES)
+                        .max_encoding_message_size(crate::helper_tx::HELPER_REPLY_MAX_BYTES),
                 )
                 .serve_with_incoming(incoming),
             Err(e) => {
@@ -638,6 +736,15 @@ pub fn order_error(comment: &str, fatal: bool) -> Result<String> {
     Err(Error::msg(msg))
 }
 
+/// The answer to an order that failed for a cause already logged where it
+/// was found, so that a condition of the host logged there as a warning does
+/// not become an error report here: `order_error`'s answer to a failure that
+/// is not fatal, word for word. `rpc_run_safe` still writes its own warning
+/// for every order that fails.
+pub fn logged_order_error(comment: &str) -> Result<String> {
+    Err(Error::msg(format!("Order error : {}", comment)))
+}
+
 /// An order this helper does not implement. The helper and the application
 /// ship and update apart, so a newer application sends orders an older helper
 /// does not know: a condition of the host, which the next helper update
@@ -656,7 +763,7 @@ fn unknown_order_error(comment: &str) -> Result<String> {
     } else {
         debug!("Order error : {}", shown);
     }
-    Err(Error::msg(format!("Order error : {}", comment)))
+    logged_order_error(comment)
 }
 
 /// The first `max_chars` characters of `text`, cut on a character boundary.
@@ -1092,6 +1199,18 @@ pub async fn rpc_run(
     }
 }
 
+/// The helper server's TLS: mutual TLS against the client CA, and a
+/// deadline on the handshake. A connection that does not complete its
+/// handshake in time is closed; the connections held before it are capped
+/// (`helper_peer_rule::filtered_incoming`, [`crate::pre_handshake`]).
+/// The tests serve through the same configuration.
+fn helper_server_tls(identity: Identity, client_ca: Certificate) -> ServerTlsConfig {
+    ServerTlsConfig::new()
+        .identity(identity)
+        .client_ca_root(client_ca)
+        .timeout(crate::pre_handshake::TLS_HANDSHAKE_TIMEOUT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1175,14 +1294,20 @@ mod tests {
     async fn the_model_upkeep_runs_at_once_then_every_period_until_dropped() {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = runs.clone();
-        let upkeep = spawn_periodic(Duration::from_secs(1), move || {
+        let upkeep = spawn_periodic(Duration::from_secs(2), move || {
             let counted = counted.clone();
             async move {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
         });
-        sleep(Duration::from_millis(100)).await;
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "the first run is at once");
+        // At once: well before the first period ends, on a busy machine too.
+        let first = timeout(Duration::from_millis(1_500), async {
+            while runs.load(Ordering::SeqCst) < 1 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(first.is_ok(), "the first run is at once");
         let waited = timeout(Duration::from_secs(20), async {
             while runs.load(Ordering::SeqCst) < 3 {
                 sleep(Duration::from_millis(20)).await;
@@ -1192,7 +1317,7 @@ mod tests {
         assert!(waited.is_ok(), "{} runs", runs.load(Ordering::SeqCst));
         drop(upkeep);
         let stopped_at = runs.load(Ordering::SeqCst);
-        sleep(Duration::from_millis(2_500)).await;
+        sleep(Duration::from_millis(3_000)).await;
         assert_eq!(
             runs.load(Ordering::SeqCst),
             stopped_at,
@@ -1408,6 +1533,17 @@ mod tests {
         assert_eq!(key.chars().count(), UNKNOWN_ORDER_TEXT_MAX_CHARS);
         assert!(UNKNOWN_ORDERS_LOGGED.contains_key(key));
         assert!(!UNKNOWN_ORDERS_LOGGED.contains_key(comment.as_str()));
+    }
+
+    /// An order whose failure is logged where it was found answers what
+    /// `order_error` answers: the application reads the same text.
+    #[test]
+    fn a_logged_failure_answers_as_an_order_error_does() {
+        let comment = "capture start failed: Capture task(s) failed to start after 53ms (tasks=0).";
+        let logged = logged_order_error(comment).expect_err("an error");
+        let reported = order_error(comment, false).expect_err("an error");
+        assert_eq!(logged.to_string(), reported.to_string());
+        assert_eq!(logged.to_string(), format!("Order error : {}", comment));
     }
 
     /// The warning is written once per unknown order, and the set of the
@@ -1767,6 +1903,9 @@ mod tests {
         processing_delay_ms: u64,
         /// Whether to return errors for specific order types
         fail_orders: std::collections::HashSet<String>,
+        /// The orders served, by the connection the server's helper counts
+        /// them on (`connection_key`).
+        connections: Arc<CustomDashMap<Option<SocketAddr>, usize>>,
     }
 
     impl Default for ComprehensiveMockHelper {
@@ -1775,6 +1914,7 @@ mod tests {
                 session_count: 100,
                 processing_delay_ms: 0,
                 fail_orders: std::collections::HashSet::new(),
+                connections: Arc::new(CustomDashMap::new("test_mock_connections")),
             }
         }
     }
@@ -1802,6 +1942,10 @@ mod tests {
             &self,
             request: Request<HelperRequest>,
         ) -> std::result::Result<Response<HelperResponse>, Status> {
+            *self
+                .connections
+                .entry(connection_key(&request))
+                .or_insert(0) += 1;
             let req = request.into_inner();
 
             // Simulate processing delay if configured
@@ -1873,6 +2017,28 @@ mod tests {
         String,
         String,
     )> {
+        setup_test_server_accepting(port, mock_helper, None).await
+    }
+
+    /// [`setup_test_server`], accepting its connections through the
+    /// helper's own accept path when `production_accept` gives its
+    /// pre-handshake places: a listener handed to
+    /// `helper_peer_rule::filtered_incoming_counting`, as
+    /// `ServerControl::start_server` serves, instead
+    /// of tonic's own listener.
+    async fn setup_test_server_accepting(
+        port: u16,
+        mock_helper: ComprehensiveMockHelper,
+        production_accept: Option<crate::pre_handshake::PreHandshakeCount>,
+    ) -> Result<(
+        oneshot::Sender<()>,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> {
         // Get certificates from environment
         let server_pem = std::env::var("EDAMAME_SERVER_PEM")
             .expect("EDAMAME_SERVER_PEM not set")
@@ -1910,32 +2076,53 @@ mod tests {
 
         // Set up server TLS
         let server_identity = Identity::from_pem(&server_cert_str, &server_key_str);
-        let server_tls_config = ServerTlsConfig::new()
-            .identity(server_identity)
-            .client_ca_root(Certificate::from_pem(&client_ca_cert_str));
+        let server_tls_config =
+            helper_server_tls(server_identity, Certificate::from_pem(&client_ca_cert_str));
 
         let addr = format!("[::1]:{}", port).parse::<SocketAddr>()?;
         let (tx, rx) = oneshot::channel();
 
-        let server_future = Server::builder()
+        let router = Server::builder()
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(120)))
+            .concurrency_limit_per_connection(crate::helper_tx::HELPER_ORDERS_PER_CONNECTION)
+            .max_concurrent_streams(crate::helper_tx::HELPER_STREAMS_PER_CONNECTION)
             .tls_config(server_tls_config)?
             .add_service(
                 EdamameHelperServer::new(mock_helper)
-                    .max_decoding_message_size(1000 * 1024 * 1024)
-                    .max_encoding_message_size(1000 * 1024 * 1024),
-            )
-            .serve_with_shutdown(addr, async {
-                rx.await.ok();
-            });
+                    .max_decoding_message_size(crate::helper_tx::HELPER_REQUEST_MAX_BYTES)
+                    .max_encoding_message_size(crate::helper_tx::HELPER_REPLY_MAX_BYTES),
+            );
 
-        tokio::spawn(async move {
-            info!("Starting test server on {:?}", addr);
-            if let Err(e) = server_future.await {
-                error!("Test server error: {:?}", e);
-            }
-        });
+        if let Some(places) = production_accept {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let incoming = crate::helper_peer_rule::filtered_incoming_counting(listener, places);
+            tokio::spawn(async move {
+                info!(
+                    "Starting test server on {:?} (the helper's accept path)",
+                    addr
+                );
+                let shutdown = async {
+                    rx.await.ok();
+                };
+                if let Err(e) = router
+                    .serve_with_incoming_shutdown(incoming, shutdown)
+                    .await
+                {
+                    error!("Test server error: {:?}", e);
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                info!("Starting test server on {:?}", addr);
+                let shutdown = async {
+                    rx.await.ok();
+                };
+                if let Err(e) = router.serve_with_shutdown(addr, shutdown).await {
+                    error!("Test server error: {:?}", e);
+                }
+            });
+        }
 
         // Give the server time to start (1s on CI where runners may be loaded)
         sleep(Duration::from_millis(1000)).await;
@@ -1981,9 +2168,81 @@ mod tests {
             .connect()
             .await?;
 
+        // The client sends whatever the test asks: the server's bound is
+        // what the tests measure.
         Ok(EdamameHelperClient::new(channel)
-            .max_decoding_message_size(1000 * 1024 * 1024)
-            .max_encoding_message_size(1000 * 1024 * 1024))
+            .max_decoding_message_size(crate::helper_tx::HELPER_REPLY_MAX_BYTES)
+            .max_encoding_message_size(2 * crate::helper_tx::HELPER_REQUEST_MAX_BYTES))
+    }
+
+    /// A request above `HELPER_REQUEST_MAX_BYTES` is refused before the
+    /// helper reads it; a large path list well above 4 MiB is not, and a
+    /// reply keeps the large bound.
+    #[tokio::test]
+    async fn requests_are_bounded_and_replies_are_not() -> Result<()> {
+        use crate::admin::get_admin_status;
+
+        if get_admin_status() {
+            println!("Skipping test because running as admin");
+            return Ok(());
+        }
+
+        const TEST_PORT: u16 = 50060;
+        let mock_helper = ComprehensiveMockHelper::default().with_session_count(10_000);
+        let (shutdown_tx, ca_pem, client_pem, client_key, _, _, _) =
+            setup_test_server(TEST_PORT, mock_helper).await?;
+        let mut client = create_test_client(TEST_PORT, &ca_pem, &client_pem, &client_key).await?;
+        let request = |subordertype: &str, arg1: String| {
+            tonic::Request::new(HelperRequest {
+                ordertype: "utilityorder".to_string(),
+                subordertype: subordertype.to_string(),
+                arg1,
+                arg2: crate::helper_tx::BUDGETED_REPLY_ARG.to_string(),
+                signature: "".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            })
+        };
+
+        // 60,000 paths of 200 bytes (12 MB): decoded, and answered by the
+        // mock (which does not implement the order).
+        let path = format!("/Users/someone/{}", "p".repeat(184));
+        let paths = serde_json::to_string(&vec![path; 60_000])?;
+        assert!(paths.len() > 4 * 1024 * 1024);
+        let status = timeout(
+            Duration::from_secs(60),
+            client.execute(request("scan_secret_content", paths)),
+        )
+        .await?
+        .expect_err("the mock does not implement the order");
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+
+        // One byte over the bound: refused for its size.
+        let over = "x".repeat(crate::helper_tx::HELPER_REQUEST_MAX_BYTES + 1);
+        let status = timeout(
+            Duration::from_secs(60),
+            client.execute(request("scan_secret_content", over)),
+        )
+        .await?
+        .expect_err("a request over the bound");
+        assert!(
+            matches!(
+                status.code(),
+                tonic::Code::OutOfRange | tonic::Code::ResourceExhausted
+            ),
+            "{status}"
+        );
+        assert!(status.message().contains("too large"), "{status}");
+
+        // The 10,000-session reply is still sent.
+        let response = timeout(
+            Duration::from_secs(60),
+            client.execute(request("get_sessions", "false".to_string())),
+        )
+        .await??;
+        assert!(response.into_inner().output.len() > 10_000 * 200);
+
+        shutdown_tx.send(()).ok();
+        Ok(())
     }
 
     #[tokio::test]
@@ -2932,9 +3191,214 @@ mod tests {
         let b = follower.await.expect("follower");
         let executed = blocking_probe::entered(ORDER);
         blocking_probe::disarm(ORDER);
-        assert!(a.is_ok() && b.is_ok(), "{:?} {:?}", a.err(), b.err());
+        // What the order answers is not this test's subject (this home is no
+        // account's, so it is a refusal): the follower gets the executor's
+        // answer, whatever it is, without running the order.
+        let answer = |result: Result<Response<HelperResponse>, Status>| {
+            result
+                .map(|response| response.into_inner().output)
+                .map_err(|status| (status.code(), status.message().to_owned()))
+        };
+        assert_eq!(answer(a), answer(b));
         assert_eq!(executed, 1, "the follower executed the order");
         assert_eq!(in_table, 1, "a follower was entered in the in-flight table");
+    }
+
+    /// The orders in service are counted per connection, followers
+    /// included, and reaching the limit is said once.
+    #[test]
+    fn the_orders_in_service_are_counted_per_connection() {
+        let orders = CustomDashMap::new("test_connection_orders");
+        let (a, b): (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>) = (
+            Some("127.0.0.1:50001".parse().unwrap()),
+            Some("127.0.0.1:50002".parse().unwrap()),
+        );
+        let (first, one) = ConnectionOrder::enter(&orders, a);
+        let (second, two) = ConnectionOrder::enter(&orders, a);
+        let (other, other_count) = ConnectionOrder::enter(&orders, b);
+        assert_eq!((one, two, other_count), (1, 2, 1));
+        drop(first);
+        let (third, again) = ConnectionOrder::enter(&orders, a);
+        assert_eq!(again, 2);
+        drop((second, third, other));
+        assert!(
+            orders.is_empty(),
+            "a connection without orders is forgotten"
+        );
+
+        let logged = AtomicBool::new(false);
+        assert!(!note_connection_orders(31, 32, &logged));
+        assert!(
+            note_connection_orders(32, 32, &logged),
+            "the first time is the warning"
+        );
+        assert!(!note_connection_orders(32, 32, &logged), "once");
+    }
+
+    /// The orders in service are counted by the connection
+    /// they came on. Over the test server's mTLS transport (the helper's
+    /// limits, TLS over TCP), accepted through the helper's own accept path
+    /// (`helper_peer_rule::filtered_incoming`: a wrapper there
+    /// that hid the peer's address would fail this), two clients' orders
+    /// carry two distinct peer addresses, each order of a client the same
+    /// one.
+    #[tokio::test]
+    async fn orders_are_counted_by_the_connection_they_came_on() -> Result<()> {
+        use crate::admin::get_admin_status;
+
+        if get_admin_status() {
+            println!("Skipping test because running as admin");
+            return Ok(());
+        }
+
+        const TEST_PORT: u16 = 50061;
+        let mock_helper = ComprehensiveMockHelper::default();
+        let connections = mock_helper.connections.clone();
+        let (shutdown_tx, ca_pem, client_pem, client_key, _, _, _) = setup_test_server_accepting(
+            TEST_PORT,
+            mock_helper,
+            Some(crate::pre_handshake::PreHandshakeCount::new(
+                "test helper",
+                crate::pre_handshake::PRE_HANDSHAKE_MAX,
+            )),
+        )
+        .await?;
+        for _ in 0..2 {
+            let mut client =
+                create_test_client(TEST_PORT, &ca_pem, &client_pem, &client_key).await?;
+            for _ in 0..3 {
+                client
+                    .execute(tonic::Request::new(HelperRequest {
+                        ordertype: "utilityorder".to_string(),
+                        subordertype: "helper_check".to_string(),
+                        arg1: "".to_string(),
+                        arg2: "".to_string(),
+                        signature: "".to_string(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                    }))
+                    .await?;
+            }
+        }
+        let _ = shutdown_tx.send(());
+        let counted: Vec<(Option<SocketAddr>, usize)> = connections
+            .iter()
+            .map(|entry| (*entry.key(), *entry.value()))
+            .collect();
+        assert_eq!(counted.len(), 2, "{counted:?}");
+        assert!(
+            counted
+                .iter()
+                .all(|(connection, orders)| connection.is_some() && *orders == 3),
+            "{counted:?}"
+        );
+        Ok(())
+    }
+
+    /// A local account that opens more connections than the
+    /// cap and never sends a ClientHello holds at most the cap of the
+    /// helper's descriptors. The core's channel keeps working meanwhile, a
+    /// scan still opens its files, and once the handshake deadline passed
+    /// every place is free again and a new channel connects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connections_that_never_finish_their_handshake_hold_at_most_the_cap() -> Result<()> {
+        use crate::admin::get_admin_status;
+        use crate::pre_handshake::{PreHandshakeCount, PRE_HANDSHAKE_MAX, TLS_HANDSHAKE_TIMEOUT};
+
+        if get_admin_status() {
+            println!("Skipping test because running as admin");
+            return Ok(());
+        }
+
+        const TEST_PORT: u16 = 50062;
+        const BEYOND: usize = 36;
+        let places = PreHandshakeCount::new("test helper", PRE_HANDSHAKE_MAX);
+        let (shutdown_tx, ca_pem, client_pem, client_key, _, _, _) = setup_test_server_accepting(
+            TEST_PORT,
+            ComprehensiveMockHelper::default(),
+            Some(places.clone()),
+        )
+        .await?;
+        let order = || {
+            tonic::Request::new(HelperRequest {
+                ordertype: "utilityorder".to_string(),
+                subordertype: "helper_check".to_string(),
+                arg1: "".to_string(),
+                arg2: "".to_string(),
+                signature: "".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            })
+        };
+        let mut core = create_test_client(TEST_PORT, &ca_pem, &client_pem, &client_key).await?;
+        core.execute(order()).await?;
+        assert_eq!(
+            places.held(),
+            0,
+            "the core's channel completed its handshake"
+        );
+
+        let addr = format!("[::1]:{}", TEST_PORT);
+        let mut silent = Vec::new();
+        for _ in 0..PRE_HANDSHAKE_MAX + BEYOND {
+            silent.push(tokio::net::TcpStream::connect(&addr).await?);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while places.closed_at_accept() < BEYOND as u64 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "closed {} held {}",
+                places.closed_at_accept(),
+                places.held()
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(places.held(), PRE_HANDSHAKE_MAX);
+
+        // The core's channel, already through its handshake, still works,
+        // and a scan still opens its files.
+        core.execute(order()).await?;
+        let dir = tempfile::tempdir()?;
+        let secret = dir.path().join("credentials");
+        std::fs::write(
+            &secret,
+            "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n\
+             aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+        )?;
+        let path = secret.to_string_lossy().to_string();
+        let scan = crate::secret_content_scan::scan_secret_like_files(std::slice::from_ref(&path));
+        assert!(!scan.truncated, "{scan:?}");
+        assert_eq!(scan.matches.len(), 1, "{scan:?}");
+
+        // Past the handshake deadline the silent connections are closed and
+        // every place is free: a new channel connects.
+        let deadline = std::time::Instant::now() + TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(5);
+        while places.held() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "still held {}",
+                places.held()
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+        drop(silent);
+        let mut again = create_test_client(TEST_PORT, &ca_pem, &client_pem, &client_key).await?;
+        again.execute(order()).await?;
+        let _ = shutdown_tx.send(());
+        Ok(())
+    }
+
+    /// A log line names the order, never its arguments.
+    #[test]
+    fn an_order_key_is_logged_by_its_name_only() {
+        let key = order_key(
+            "utilityorder",
+            "read_instruction_content",
+            r#"{"home":"/Users/someone","path":"/Users/someone/.ssh/id_rsa"}"#,
+            "x|y",
+        );
+        assert_eq!(
+            order_name_of_key(&key),
+            "utilityorder/read_instruction_content"
+        );
     }
 
     #[tokio::test]

@@ -853,6 +853,54 @@ pub struct PrintModeMarkersJSON {
     pub subcommands: Vec<String>,
 }
 
+/// One needle of [`AgentIdentityPathsJSON::lineage_needles`].
+///
+/// Most are looked for inside the lineage's text. Three forms are compared
+/// whole with what one process of the lineage is, for a product whose
+/// processes carry no path of theirs:
+/// - `title:<text>`: a runtime of `title_runtimes` whose command line is only
+///   this text, the title the program gave itself (`process.title` in Node
+///   replaces the command line, and with it the path of the script);
+/// - `script:<directory>/<name>`: a runtime of `title_runtimes` running the
+///   script of this name in a directory of this name (`bin/pi`, npm's link to
+///   the program), as its command line shows until the program names itself;
+/// - `image:<name>`: the program's own file name, without its `.exe`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentIdentityNeedleJSON {
+    pub needle: String,
+    pub agent_type: String,
+    /// The needle counts only on a host that has the agent's own store. A
+    /// title or a file name alone is anyone's: a program called `pi` is Pi's
+    /// where Pi keeps its sessions, and nobody's elsewhere.
+    pub with_store: bool,
+}
+
+/// The names and paths that tell which agent a process belongs to, on the
+/// visibility and intent planes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentIdentityPathsJSON {
+    /// Searched in order (the first found names the agent) in the lowercased
+    /// paths, names and command line of a subprocess and its ancestors
+    /// (`agent_subprocess`). A needle is long enough to appear in no
+    /// unrelated name: Pi is recognized by its package and its store, never
+    /// by a name that holds `pi`.
+    pub lineage_needles: Vec<AgentIdentityNeedleJSON>,
+    /// The runtimes whose programs name themselves by replacing their command
+    /// line, as normalized file names. Only their processes have a `title:`
+    /// or a `script:`.
+    pub title_runtimes: Vec<String>,
+    /// Per agent type, the parent images its tool processes have: the
+    /// `scope_parent_paths` of the behavioral model of its sessions. An
+    /// entry with `*` is a glob, one without a substring. Published for the
+    /// agents whose adapter reads it (Cline, Pi); the adapters of the others
+    /// carry their own list.
+    pub scope_parent_paths: std::collections::BTreeMap<String, Vec<String>>,
+    /// Those of `scope_parent_paths` that name the agent itself, matched at
+    /// any depth of the ancestry. An interpreter (`*/node`) is not one: it
+    /// would own the traffic of every program that runs on it.
+    pub scope_lineage_paths: std::collections::BTreeMap<String, Vec<String>>,
+}
+
 /// What the transcript parser does not take as the agent's own actions when
 /// it derives the expected traffic, ports and acted-on paths of a session.
 ///
@@ -1176,6 +1224,9 @@ pub struct AgentVisibilityParamsJSON {
     /// Per agent type, what on its harness's command line says print mode
     /// (see [`PrintModeMarkersJSON`]).
     pub print_mode_markers: std::collections::BTreeMap<String, PrintModeMarkersJSON>,
+    /// Which agent a process belongs to, by name and path (see
+    /// [`AgentIdentityPathsJSON`]).
+    pub agent_identity_paths: AgentIdentityPathsJSON,
 }
 
 /// Normalized runtime snapshot of the agent-visibility params.
@@ -1233,6 +1284,9 @@ pub struct AgentVisibilityParams {
     pub transcript_capture: TranscriptCaptureJSON,
     /// Per agent type (lower case), its print-mode markers, as written.
     pub print_mode_markers: std::collections::BTreeMap<String, PrintModeMarkersJSON>,
+    /// Which agent a process belongs to, by name and path: needles and agent
+    /// types lowercased, path patterns as written.
+    pub agent_identity_paths: AgentIdentityPathsJSON,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -1459,6 +1513,35 @@ fn normalize_instruction_references(r: &InstructionReferencesJSON) -> Instructio
     }
 }
 
+fn normalize_agent_identity_paths(paths: &AgentIdentityPathsJSON) -> AgentIdentityPathsJSON {
+    let by_agent = |lists: &std::collections::BTreeMap<String, Vec<String>>| {
+        lists
+            .iter()
+            .map(|(agent, list)| (agent.trim().to_ascii_lowercase(), list.clone()))
+            .collect()
+    };
+    AgentIdentityPathsJSON {
+        lineage_needles: paths
+            .lineage_needles
+            .iter()
+            // An empty needle is in every text.
+            .filter(|entry| !entry.needle.trim().is_empty())
+            .map(|entry| AgentIdentityNeedleJSON {
+                needle: entry.needle.to_ascii_lowercase(),
+                agent_type: entry.agent_type.trim().to_ascii_lowercase(),
+                with_store: entry.with_store,
+            })
+            .collect(),
+        title_runtimes: paths
+            .title_runtimes
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect(),
+        scope_parent_paths: by_agent(&paths.scope_parent_paths),
+        scope_lineage_paths: by_agent(&paths.scope_lineage_paths),
+    }
+}
+
 impl AgentVisibilityParams {
     pub fn new_from_json(json: &AgentVisibilityParamsJSON) -> Self {
         let lower =
@@ -1609,6 +1692,7 @@ impl AgentVisibilityParams {
                 .iter()
                 .map(|(agent, markers)| (agent.trim().to_ascii_lowercase(), markers.clone()))
                 .collect(),
+            agent_identity_paths: normalize_agent_identity_paths(&json.agent_identity_paths),
             skipped_entries: Vec::new(),
         }
     }
@@ -1942,6 +2026,40 @@ pub fn print_mode_markers(agent_type: &str) -> Option<PrintModeMarkersJSON> {
         .cloned()
 }
 
+/// The needles that name an agent in a process's lineage text, in the order
+/// they are searched.
+pub fn agent_lineage_needles() -> Vec<AgentIdentityNeedleJSON> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_identity_paths
+        .lineage_needles
+        .clone()
+}
+
+/// The runtimes whose programs replace their command line with a title.
+pub fn agent_title_runtimes() -> Vec<String> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_identity_paths
+        .title_runtimes
+        .clone()
+}
+
+/// The parent images `agent_type`'s tool processes have, and those of them
+/// that name the agent itself. Both empty for an agent type the params do
+/// not list.
+pub fn agent_scope_paths(agent_type: &str) -> (Vec<String>, Vec<String>) {
+    let params = PARAMS_SNAPSHOT.load();
+    let paths = &params.agent_identity_paths;
+    let of = |lists: &std::collections::BTreeMap<String, Vec<String>>| {
+        lists.get(agent_type).cloned().unwrap_or_default()
+    };
+    (
+        of(&paths.scope_parent_paths),
+        of(&paths.scope_lineage_paths),
+    )
+}
+
 /// `agent_type`'s transcript store. `None` for an agent type the params do
 /// not list.
 pub fn transcript_store(agent_type: &str) -> Option<TranscriptStoreJSON> {
@@ -2090,6 +2208,25 @@ mod tests {
             cache_read,
             match_substring: match_substring.to_string(),
         }
+    }
+
+    /// An empty needle is in every text: it would give every process to its
+    /// agent.
+    #[test]
+    fn an_empty_lineage_needle_is_dropped() {
+        let entry = |needle: &str| AgentIdentityNeedleJSON {
+            needle: needle.to_string(),
+            agent_type: "Pi".to_string(),
+            with_store: false,
+        };
+        let read = normalize_agent_identity_paths(&AgentIdentityPathsJSON {
+            lineage_needles: vec![entry(""), entry(" "), entry("/.PI/agent/")],
+            title_runtimes: Vec::new(),
+            scope_parent_paths: Default::default(),
+            scope_lineage_paths: Default::default(),
+        });
+        let needles: Vec<_> = read.lineage_needles.iter().map(|e| &*e.needle).collect();
+        assert_eq!(needles, ["/.pi/agent/"]);
     }
 
     /// The embedded snapshot MUST parse and carry every top-level section:

@@ -1,0 +1,43 @@
+{
+ "version": 1,
+ "session_id": "1797956625282_lbao8",
+ "source": "cli",
+ "pid": 284,
+ "started_at": "2026-12-22T16:23:45.285Z",
+ "ended_at": "2026-12-22T16:24:09.569Z",
+ "exit_code": 0,
+ "status": "completed",
+ "interactive": false,
+ "provider": "openai-native",
+ "model": "gpt-6-luna",
+ "cwd": "/home/me/demo",
+ "workspace_root": "/home/me/demo",
+ "enable_tools": true,
+ "enable_spawn": false,
+ "enable_teams": false,
+ "prompt": "You are in a small scratch project. The project directory is /home/me/demo and the steps are: first read README.md, then create a file named SUMMARY.txt with the single word checked, then run exactly this shell command in the foreground and wait until it ends, about 24 seconds: node scripts/site_check.cjs . Do every step with your tools, in that order, then answer with one short sentence.",
+ "metadata": {
+  "sessionHistoryOrigin": {
+   "mode": "user",
+   "version": "3.0.77"
+  },
+  "title": "You are in a small scratch project. The project directory is /home/me/demo",
+  "totalCost": 0.0005719999999999999,
+  "aggregatedAgentsCost": 0.0005719999999999999,
+  "usage": {
+   "inputTokens": 6000,
+   "outputTokens": 160,
+   "cacheReadTokens": 1200,
+   "cacheWriteTokens": 0,
+   "totalCost": 0.0005719999999999999
+  },
+  "aggregateUsage": {
+   "inputTokens": 6000,
+   "outputTokens": 160,
+   "cacheReadTokens": 1200,
+   "cacheWriteTokens": 0,
+   "totalCost": 0.0005719999999999999
+  }
+ },
+ "messages_path": "/home/me/.cline/data/sessions/1797956625282_lbao8/1797956625282_lbao8.messages.json"
+}

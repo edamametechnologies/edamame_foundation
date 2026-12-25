@@ -1,0 +1,9 @@
+# actionlint configuration (ci/lint_ratchet.py passes it with -config-file).
+# The self-hosted runner labels of the EDAMAME workflows: without them
+# actionlint reports every `runs-on: vm-runner-*` as an unknown label.
+# The file is identical in every EDAMAME repository.
+self-hosted-runner:
+  labels:
+    - vm-runner-linux
+    - vm-runner-macos
+    - vm-runner-windows

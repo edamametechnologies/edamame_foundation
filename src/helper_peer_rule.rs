@@ -44,9 +44,12 @@
 //! `caller-check-test-peers` feature (development and test machines only,
 //! never a shipping build) does the same as `record` whatever the mode.
 
+use crate::pre_handshake::{
+    AcceptErrorLog, ConnectionLimits, KnownPeers, PreHandshakeCount, PreHandshakePlace,
+};
 use crate::rpc_peer::LineBudget;
 use crate::vuln_detector_params::CallerCheckMode;
-use flodbadd::local_peer::{AcceptedPeer, Unresolved};
+use flodbadd::local_peer::{AcceptedPeer, KernelNamed, KernelRecord, Unresolved};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -64,8 +67,9 @@ pub const APPLICATION_TEAM_ID: &str = "WSL782B48J";
 /// carries neither.
 pub const MACOS_DISTRIBUTION_LEAF_MARKERS: &[&str] =
     &["1.2.840.113635.100.6.1.13", "1.2.840.113635.100.6.1.9"];
-/// Where an installed application bundle lies (macOS).
-pub const MACOS_INSTALL_ROOTS: &[&str] = &["/Applications/"];
+/// Where the installed application lies (macOS): its bundle, where the PKG
+/// and the App Store both install it, not all of `/Applications`.
+pub const MACOS_INSTALL_ROOTS: &[&str] = &["/Applications/EDAMAME Security.app"];
 /// The Authenticode signer of the application's executable (Windows).
 pub const WINDOWS_PUBLISHER: &str = "EDAMAME TECHNOLOGIES SAS";
 /// The application's package name (Windows).
@@ -95,6 +99,10 @@ pub const CHECK_DEADLINE: Duration = Duration::from_secs(2);
 /// The warn lines of one peer image per minute; past them the lines are
 /// counted and the count said with the next line written.
 pub const LOG_LINES_PER_IMAGE_PER_MINUTE: u32 = 20;
+/// The warn lines of every peer image together per minute. Past them the
+/// lines are counted, the line that reaches the cap says so, and the next
+/// line written gives the count.
+pub const LOG_LINES_PER_MINUTE: u32 = 60;
 
 /// What the rule did since the helper started.
 #[derive(Debug, Default)]
@@ -398,12 +406,14 @@ pub fn check_accepted_peer(
     (action, accepted, facts)
 }
 
-static LOG_BUDGET: once_cell::sync::Lazy<LineBudget> =
-    once_cell::sync::Lazy::new(|| LineBudget::new(LOG_LINES_PER_IMAGE_PER_MINUTE, 256));
+static LOG_BUDGET: once_cell::sync::Lazy<LineBudget> = once_cell::sync::Lazy::new(|| {
+    LineBudget::with_cap(LOG_LINES_PER_IMAGE_PER_MINUTE, 256, LOG_LINES_PER_MINUTE)
+});
 
 /// Count and log a connection's action: a refusal, or what `enforce` would
 /// have refused, at warn with the processes named (pids, images), within
-/// the lines of its first image per minute; an accepted peer at debug.
+/// the lines of its first image per minute and the lines of all images per
+/// minute; an accepted peer at debug.
 pub async fn log_action(action: &PeerAction, facts: &[PeerFacts]) {
     note_action(action);
     let named: Vec<String> = facts
@@ -424,17 +434,13 @@ pub async fn log_action(action: &PeerAction, facts: &[PeerFacts]) {
         .first()
         .and_then(|fact| fact.image.as_deref())
         .unwrap_or("<none>");
-    let Some(dropped) = LOG_BUDGET
+    let Some(taken) = LOG_BUDGET
         .take(image, flodbadd::process_events::now_ms())
         .await
     else {
         return;
     };
-    let dropped = if dropped > 0 {
-        format!(" ({dropped} lines of this image dropped before)")
-    } else {
-        String::new()
-    };
+    let dropped = taken.note("lines of this image", LOG_BUDGET.cap());
     match action {
         PeerAction::Accept => {}
         PeerAction::AcceptRecorded { would_refuse } => {
@@ -486,12 +492,14 @@ struct Measured {
     version: Option<PeerVersion>,
 }
 
-/// Whether a macOS bundle path lies under an install root.
+/// Whether a macOS path is an install root or lies below one: the bundle
+/// (the running code's path) or a file in it (the process's image).
 pub fn macos_under_install_root(path: &str) -> bool {
     !path.contains("/../")
-        && MACOS_INSTALL_ROOTS
-            .iter()
-            .any(|root| path.starts_with(root))
+        && MACOS_INSTALL_ROOTS.iter().any(|root| {
+            path.strip_prefix(root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
 }
 
 /// The code requirement a macOS peer's running code must pass.
@@ -825,6 +833,236 @@ mod platform {
     }
 }
 
+/// The verdicts of [`known_application_peers`], by (pid, start): whether
+/// the process is the application, and the order the verdict was kept in.
+static JUDGED: once_cell::sync::Lazy<undeadlock::CustomDashMap<(u32, u64), (bool, u64)>> =
+    once_cell::sync::Lazy::new(|| undeadlock::CustomDashMap::new("helper_known_peers"));
+
+/// The order of the next verdict kept in [`JUDGED`].
+static JUDGED_ORDER: AtomicU64 = AtomicU64::new(0);
+
+/// At most this many processes' verdicts are kept; past it the oldest
+/// refusal is dropped (the oldest verdict when none is a refusal), so an
+/// account that starts many processes cannot push the application's out.
+const JUDGED_MAX: usize = 256;
+
+/// Which of the connections accepted on (`server_local`, `peer`) come from
+/// the installed application, for the places the helper keeps for it
+/// ([`crate::pre_handshake`]): the kernel's record of the client end names
+/// processes, and each is the application by the rule's own measure
+/// ([`measure_peer`], [`judge`] at the published minimum). A priority, not
+/// the rule: a connection admitted this way is checked by the rule like any
+/// other. The socket table is read once for the batch; a process's verdict
+/// is kept by (pid, start), and the connections whose verdicts are kept are
+/// named before any process is measured, so a process that connects again
+/// costs a read of the table, not a measure. A process that cannot be the
+/// application is refused before its measure: on macOS an image outside
+/// the install roots, on Windows a process outside the application's
+/// package. Blocking.
+pub fn known_application_peers(pairs: &[(SocketAddr, SocketAddr)], named: &dyn Fn(usize)) {
+    let minimum = minimum_peer_version();
+    let records = flodbadd::local_peer::kernel_client_records(pairs);
+    let mut to_measure = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let KernelRecord::Named { processes } = record else {
+            continue;
+        };
+        if processes.is_empty() {
+            continue;
+        }
+        let kept: Vec<Option<bool>> = processes.iter().map(kept_verdict).collect();
+        if kept.contains(&Some(false)) {
+            continue;
+        }
+        if kept.iter().all(|verdict| *verdict == Some(true)) {
+            named(index);
+        } else {
+            to_measure.push(index);
+        }
+    }
+    for index in to_measure {
+        let KernelRecord::Named { processes } = &records[index] else {
+            continue;
+        };
+        if processes
+            .iter()
+            .all(|process| is_the_application(process, minimum))
+        {
+            named(index);
+        }
+    }
+}
+
+/// The verdict kept for a process the kernel named; a process without a
+/// start time is never the application.
+fn kept_verdict(named: &KernelNamed) -> Option<bool> {
+    let Some(start_ms) = named.start_ms else {
+        return Some(false);
+    };
+    JUDGED.get(&(named.pid, start_ms)).map(|kept| kept.0)
+}
+
+/// Whether a process the kernel named is the application (the kept verdict
+/// first, then a refusal that needs no measure, then the measure); the
+/// verdict is kept.
+fn is_the_application(named: &KernelNamed, minimum: PeerVersion) -> bool {
+    let Some(start_ms) = named.start_ms else {
+        return false;
+    };
+    if let Some(verdict) = kept_verdict(named) {
+        return verdict;
+    }
+    let verdict = !cannot_be_the_application(named)
+        && judge(
+            None,
+            &[measure_peer(named.pid, Some(start_ms), named.image.clone())],
+            minimum,
+        )
+        .is_ok();
+    keep_verdict((named.pid, start_ms), verdict);
+    verdict
+}
+
+/// A process the rule would refuse whatever its measure: on macOS an image
+/// outside the application's bundle, on Windows a process with no package or
+/// another package than the application's (`judge` refuses both as
+/// outside the install root). An unread package is measured.
+fn cannot_be_the_application(named: &KernelNamed) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        named
+            .image
+            .as_deref()
+            .is_some_and(|image| !macos_under_install_root(image))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match platform::package_family(named.pid) {
+            platform::PackageFamily::NoPackage => true,
+            platform::PackageFamily::Named(family) => !windows_family_is_application(&family),
+            platform::PackageFamily::Unread => false,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = named;
+        false
+    }
+}
+
+/// Keep a verdict; past [`JUDGED_MAX`], drop the oldest refusal (the
+/// oldest verdict when every one kept is the application's).
+fn keep_verdict(key: (u32, u64), verdict: bool) {
+    if JUDGED.len() >= JUDGED_MAX && !JUDGED.contains_key(&key) {
+        let mut oldest: Option<((u32, u64), bool, u64)> = None;
+        for entry in JUDGED.iter() {
+            let (kept, order) = *entry.value();
+            let older = match oldest {
+                None => true,
+                // A refusal goes before the application's verdict, then
+                // the older first.
+                Some((_, oldest_kept, oldest_order)) => (kept, order) < (oldest_kept, oldest_order),
+            };
+            if older {
+                oldest = Some((*entry.key(), kept, order));
+            }
+        }
+        if let Some((oldest, _, _)) = oldest {
+            JUDGED.remove(&oldest);
+        }
+    }
+    JUDGED.insert(key, (verdict, JUDGED_ORDER.fetch_add(1, Ordering::Relaxed)));
+}
+
+/// The peers the helper keeps places for: the installed application where
+/// the kernel's record and the rule's measure exist (macOS and Windows,
+/// with the socket tables built in); none elsewhere, where no place is
+/// kept.
+fn known_peers() -> Option<KnownPeers> {
+    if cfg!(all(
+        feature = "packetcapture",
+        any(target_os = "macos", target_os = "windows")
+    )) {
+        Some(Arc::new(known_application_peers))
+    } else {
+        None
+    }
+}
+
+/// A connection the helper accepted, holding one of its listener's places
+/// ([`crate::pre_handshake`]) until it is dropped; its pre-handshake part
+/// comes back when tonic reads its connect info (once its TLS handshake has
+/// completed). Reads and writes go to the TCP stream; the connect info is the TCP
+/// stream's, so the server's handlers read the peer as before.
+pub struct AcceptedConnection {
+    stream: tokio::net::TcpStream,
+    place: PreHandshakePlace,
+}
+
+impl AcceptedConnection {
+    /// The TCP stream (a test reads its options).
+    pub fn tcp(&self) -> &tokio::net::TcpStream {
+        &self.stream
+    }
+}
+
+impl tokio::io::AsyncRead for AcceptedConnection {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for AcceptedConnection {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl tonic::transport::server::Connected for AcceptedConnection {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    /// Read by the server once the TLS handshake completed: the connection
+    /// gives its pre-handshake place back (it keeps its open place).
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.place.release();
+        <tokio::net::TcpStream as tonic::transport::server::Connected>::connect_info(&self.stream)
+    }
+}
+
 /// The connections a listener accepts that the rule lets through, in the
 /// order their checks end. At most [`CHECK_CONCURRENCY`] checks run at once
 /// and at most [`CHECK_QUEUE_MAX`] connections wait for or run one; a
@@ -833,79 +1071,70 @@ mod platform {
 /// `enforce`, accepted and logged in `record`). Each connection waits on
 /// its own task, so a slow check never holds the others. A refused
 /// connection is dropped before the TLS handshake.
+///
+/// Every connection holds a place from its accept until it closes
+/// (`crate::pre_handshake`, [`ConnectionLimits::LOCAL_SERVER`]): one beyond
+/// the places is closed at accept, whatever the mode, but the places kept
+/// for the installed application ([`known_application_peers`]).
 pub fn filtered_incoming(
     listener: tokio::net::TcpListener,
-) -> impl futures::Stream<Item = Result<tokio::net::TcpStream, std::io::Error>> + Send + 'static {
+) -> impl futures::Stream<Item = Result<AcceptedConnection, std::io::Error>> + Send + 'static {
+    filtered_incoming_counting(
+        listener,
+        PreHandshakeCount::with_limits("Helper", ConnectionLimits::LOCAL_SERVER, known_peers()),
+    )
+}
+
+/// [`filtered_incoming`], with the places of `places` (a test gives its
+/// own, and reads them).
+pub fn filtered_incoming_counting(
+    listener: tokio::net::TcpListener,
+    places: PreHandshakeCount,
+) -> impl futures::Stream<Item = Result<AcceptedConnection, std::io::Error>> + Send + 'static {
     let (sender, receiver) =
-        tokio::sync::mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(64);
-    let permits = Arc::new(tokio::sync::Semaphore::new(CHECK_CONCURRENCY));
-    let queued = Arc::new(AtomicUsize::new(0));
+        tokio::sync::mpsc::channel::<Result<AcceptedConnection, std::io::Error>>(64);
+    let checks = PeerChecks {
+        sender,
+        permits: Arc::new(tokio::sync::Semaphore::new(CHECK_CONCURRENCY)),
+        queued: Arc::new(AtomicUsize::new(0)),
+    };
     tokio::spawn(async move {
+        let mut admission = places.admission::<(tokio::net::TcpStream, SocketAddr)>();
+        let mut accept_errors = AcceptErrorLog::default();
         loop {
-            match listener.accept().await {
-                Ok((stream, peer)) => {
-                    // As the server's own listener did (`serve(addr)`): no
-                    // Nagle delay on the helper's side of an order.
-                    if let Err(e) = stream.set_nodelay(true) {
-                        tracing::debug!("Helper: TCP_NODELAY not set on a connection: {}", e);
+            tokio::select! {
+                admitted = admission.checked() => {
+                    for ((stream, peer), place) in admitted {
+                        checks.hand_on(stream, peer, place);
                     }
-                    let sender = sender.clone();
-                    if queued.fetch_add(1, Ordering::AcqRel) >= CHECK_QUEUE_MAX {
-                        queued.fetch_sub(1, Ordering::AcqRel);
-                        let action = unchecked_action("check queue full");
-                        tokio::spawn(async move {
-                            log_action(&action, &[]).await;
-                            if !matches!(action, PeerAction::Refuse { .. }) {
-                                let _ = sender.send(Ok(stream)).await;
-                            }
-                        });
-                        continue;
-                    }
-                    let permits = permits.clone();
-                    let queued = queued.clone();
-                    tokio::spawn(async move {
-                        let checked = match stream.local_addr() {
-                            Ok(local) => {
-                                tokio::time::timeout(CHECK_DEADLINE, async move {
-                                    let permit = permits.acquire_owned().await.ok()?;
-                                    tokio::task::spawn_blocking(move || {
-                                        // The permit is held while the check
-                                        // runs, a check past its deadline
-                                        // included.
-                                        let _permit = permit;
-                                        let (action, _, facts) = check_accepted_peer(local, peer);
-                                        (action, facts)
-                                    })
-                                    .await
-                                    .ok()
-                                })
-                                .await
-                            }
-                            Err(_) => Ok(None),
-                        };
-                        queued.fetch_sub(1, Ordering::AcqRel);
-                        let (action, facts) = match checked {
-                            Ok(Some(checked)) => checked,
-                            // The check itself failed (a panic), or the
-                            // accepted socket could not be read.
-                            Ok(None) => (unchecked_action("the check failed"), Vec::new()),
-                            Err(_) => (
-                                unchecked_action("the check missed its deadline"),
-                                Vec::new(),
-                            ),
-                        };
-                        log_action(&action, &facts).await;
-                        if !matches!(action, PeerAction::Refuse { .. }) {
-                            let _ = sender.send(Ok(stream)).await;
+                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        if let Some(line) = accept_errors.accepted() {
+                            info!("Helper: {}", line);
                         }
-                    });
-                }
-                Err(e) => {
-                    warn!("Helper: accepting a connection failed: {}", e);
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
+                        let local = stream.local_addr().ok();
+                        // No place: the connection is closed here, before
+                        // it costs more than this accept (counted and
+                        // logged by the count), or it waits for a check of
+                        // its peer.
+                        if let Some(((stream, peer), place)) =
+                            admission.offer((stream, peer), local, peer)
+                        {
+                            checks.hand_on(stream, peer, place);
+                        }
+                    }
+                    Err(e) => {
+                        // Out of descriptors fails at every try: logged
+                        // when it is news.
+                        if let Some(line) = accept_errors.failed(&e, std::time::Instant::now()) {
+                            warn!("Helper: {}", line);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                },
             }
-            if sender.is_closed() {
+            if checks.sender.is_closed() {
                 return;
             }
         }
@@ -913,6 +1142,76 @@ pub fn filtered_incoming(
     futures::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))
     })
+}
+
+/// The rule's checks of the connections that have a place, and where the
+/// connections it lets through go.
+struct PeerChecks {
+    sender: tokio::sync::mpsc::Sender<Result<AcceptedConnection, std::io::Error>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl PeerChecks {
+    /// Check a connection that has its place, on a task of its own, and
+    /// hand it on unless the rule refuses it.
+    fn hand_on(&self, stream: tokio::net::TcpStream, peer: SocketAddr, place: PreHandshakePlace) {
+        // As the server's own listener did (`serve(addr)`): no Nagle delay
+        // on the helper's side of an order.
+        if let Err(e) = stream.set_nodelay(true) {
+            tracing::debug!("Helper: TCP_NODELAY not set on a connection: {}", e);
+        }
+        let stream = AcceptedConnection { stream, place };
+        let sender = self.sender.clone();
+        if self.queued.fetch_add(1, Ordering::AcqRel) >= CHECK_QUEUE_MAX {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            let action = unchecked_action("check queue full");
+            tokio::spawn(async move {
+                log_action(&action, &[]).await;
+                if !matches!(action, PeerAction::Refuse { .. }) {
+                    let _ = sender.send(Ok(stream)).await;
+                }
+            });
+            return;
+        }
+        let permits = self.permits.clone();
+        let queued = self.queued.clone();
+        tokio::spawn(async move {
+            let checked = match stream.stream.local_addr() {
+                Ok(local) => {
+                    tokio::time::timeout(CHECK_DEADLINE, async move {
+                        let permit = permits.acquire_owned().await.ok()?;
+                        tokio::task::spawn_blocking(move || {
+                            // The permit is held while the check runs, a
+                            // check past its deadline included.
+                            let _permit = permit;
+                            let (action, _, facts) = check_accepted_peer(local, peer);
+                            (action, facts)
+                        })
+                        .await
+                        .ok()
+                    })
+                    .await
+                }
+                Err(_) => Ok(None),
+            };
+            queued.fetch_sub(1, Ordering::AcqRel);
+            let (action, facts) = match checked {
+                Ok(Some(checked)) => checked,
+                // The check itself failed (a panic), or the accepted socket
+                // could not be read.
+                Ok(None) => (unchecked_action("the check failed"), Vec::new()),
+                Err(_) => (
+                    unchecked_action("the check missed its deadline"),
+                    Vec::new(),
+                ),
+            };
+            log_action(&action, &facts).await;
+            if !matches!(action, PeerAction::Refuse { .. }) {
+                let _ = sender.send(Ok(stream)).await;
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1132,6 +1431,61 @@ mod tests {
         }
     }
 
+    /// Connections from many images, each within its own budget, log at
+    /// most the cap of all images a minute.
+    #[test]
+    fn many_images_log_a_bounded_number_of_lines() {
+        use tracing_subscriber::prelude::*;
+        struct CountWarnings(Arc<AtomicU64>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountWarnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN
+                    && event.metadata().target() == module_path!().trim_end_matches("::tests")
+                {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let warnings = Arc::new(AtomicU64::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                for image in 0..500u32 {
+                    let pid = 40_000 + image;
+                    let facts = [PeerFacts {
+                        pid,
+                        start_ms: None,
+                        image: Some(format!("/tmp/links/agent-{image}")),
+                        signed_as_application: Some(false),
+                        under_install_root: Some(false),
+                        version: None,
+                        same_process_after: Some(true),
+                    }];
+                    let action = PeerAction::AcceptRecorded {
+                        would_refuse: PeerRefusal::NotTheApplication { pid },
+                    };
+                    for _ in 0..3 {
+                        log_action(&action, &facts).await;
+                    }
+                }
+            })
+        });
+        let lines = warnings.load(Ordering::Relaxed);
+        // At most the cap, twice when a minute turned during the loop.
+        assert!(
+            (1..=2 * LOG_LINES_PER_MINUTE as u64).contains(&lines),
+            "{lines}"
+        );
+    }
+
     /// Versions as the platforms write them, and the published minimum as
     /// it is written.
     #[test]
@@ -1152,12 +1506,27 @@ mod tests {
         }
     }
 
-    /// The install roots: an application under `/Applications`, nothing
-    /// else, no climbing out, a user's own `~/Applications` not.
+    /// The install roots: the application's bundle in `/Applications` and
+    /// what lies in it, nothing else (another application there, a bundle
+    /// whose name only begins the same), no climbing out, a user's own
+    /// `~/Applications` not.
     #[test]
     fn the_macos_install_roots_hold_the_application_alone() {
         assert!(macos_under_install_root(
             "/Applications/EDAMAME Security.app"
+        ));
+        assert!(macos_under_install_root(
+            "/Applications/EDAMAME Security.app/Contents/MacOS/EDAMAME Security"
+        ));
+        assert!(!macos_under_install_root(
+            "/Applications/Other.app/Contents/MacOS/Other"
+        ));
+        assert!(!macos_under_install_root("/Applications/agent"));
+        assert!(!macos_under_install_root(
+            "/Applications/EDAMAME Security.app copy/Contents/MacOS/EDAMAME Security"
+        ));
+        assert!(!macos_under_install_root(
+            "/Applications/EDAMAME Security.app/../Other.app/Contents/MacOS/Other"
         ));
         assert!(!macos_under_install_root(
             "/Users/me/Downloads/EDAMAME Security.app"
@@ -1280,7 +1649,206 @@ mod tests {
             .expect("handed on (the embedded mode is record)")
             .unwrap()
             .unwrap();
-        assert!(stream.nodelay().unwrap());
+        assert!(stream.tcp().nodelay().unwrap());
+    }
+
+    /// At most the cap of connections are held between their
+    /// accept and the end of their TLS handshake; one beyond is closed at
+    /// accept and counted; a place comes back when the server reads the
+    /// connect info (after the handshake) or the connection is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connections_beyond_the_pre_handshake_cap_are_closed_at_accept() {
+        use futures::StreamExt;
+        use tokio::io::AsyncReadExt;
+        use tonic::transport::server::Connected;
+        const CAP: usize = 4;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let places = PreHandshakeCount::new("test helper", CAP);
+        let mut incoming = Box::pin(filtered_incoming_counting(listener, places.clone()));
+        let mut clients = Vec::new();
+        for _ in 0..CAP + 6 {
+            clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut handed = Vec::new();
+        for _ in 0..CAP {
+            let connection = tokio::time::timeout(Duration::from_secs(10), incoming.next())
+                .await
+                .expect("handed on (the embedded mode is record)")
+                .unwrap()
+                .unwrap();
+            handed.push(connection);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while places.closed_at_accept() < 6 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}",
+                places.closed_at_accept()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(places.held(), CAP);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), incoming.next())
+                .await
+                .is_err(),
+            "no connection beyond the cap is handed on"
+        );
+        // The clients beyond the cap see their connection closed (the
+        // connections are handed on in the order their checks end, not
+        // necessarily the order they were made).
+        let handed_peers: Vec<SocketAddr> = handed
+            .iter()
+            .map(|connection| connection.tcp().peer_addr().unwrap())
+            .collect();
+        let mut closed = 0;
+        for client in clients.iter_mut() {
+            if handed_peers.contains(&client.local_addr().unwrap()) {
+                continue;
+            }
+            let mut byte = [0u8; 1];
+            if let Ok(Ok(0) | Err(_)) =
+                tokio::time::timeout(Duration::from_secs(5), client.read(&mut byte)).await
+            {
+                closed += 1;
+            }
+        }
+        assert_eq!(closed, 6);
+        // A handshake that completed gives its place back, once.
+        let info = handed[0].connect_info();
+        assert_eq!(info.remote_addr, Some(handed_peers[0]));
+        let _ = handed[0].connect_info();
+        assert_eq!(places.held(), CAP - 1);
+        // So does a dropped connection; a new one is then handed on.
+        handed.truncate(2);
+        assert_eq!(places.held(), 1);
+        let _late = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), incoming.next())
+            .await
+            .expect("a place was free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(places.closed_at_accept(), 6);
+    }
+
+    /// Past its bound the verdict cache drops the oldest refusal: an
+    /// account that starts many processes never pushes the application's
+    /// verdict out while a refusal is kept.
+    #[test]
+    fn the_verdict_cache_keeps_the_application_through_a_flood_of_refusals() {
+        let application = (u32::MAX, 1);
+        keep_verdict(application, true);
+        let refusals = 2 * JUDGED_MAX as u32;
+        for pid in 0..refusals {
+            keep_verdict((u32::MAX - 1 - pid, 7), false);
+        }
+        assert!(JUDGED.len() <= JUDGED_MAX);
+        assert_eq!(JUDGED.get(&application).map(|kept| kept.0), Some(true));
+        assert!(
+            JUDGED.get(&(u32::MAX - 1, 7)).is_none(),
+            "the oldest went first"
+        );
+        assert_eq!(
+            JUDGED.get(&(u32::MAX - refusals, 7)).map(|kept| kept.0),
+            Some(false),
+            "the newest is kept"
+        );
+    }
+
+    /// An account keeps every general place taken and takes each freed one
+    /// back at once (its connections held 1 s, as a silent client's TLS
+    /// deadline would); a known peer that connects meanwhile, every 100 ms,
+    /// still gets a reserved place nearly every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_known_peer_gets_in_while_an_account_refills_the_places() {
+        use futures::StreamExt;
+        use tokio::io::AsyncReadExt;
+        let known_ports: Arc<undeadlock::CustomDashMap<u16, ()>> =
+            Arc::new(undeadlock::CustomDashMap::new("test_known_ports"));
+        let known: KnownPeers = {
+            let known_ports = known_ports.clone();
+            Arc::new(
+                move |pairs: &[(SocketAddr, SocketAddr)], named: &dyn Fn(usize)| {
+                    for (index, (_, peer)) in pairs.iter().enumerate() {
+                        if known_ports.get(&peer.port()).is_some() {
+                            named(index);
+                        }
+                    }
+                },
+            )
+        };
+        let places = PreHandshakeCount::with_limits(
+            "test helper",
+            ConnectionLimits {
+                open: 32,
+                pre_handshake: 16,
+                reserved: 4,
+            },
+            Some(known),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = Box::pin(filtered_incoming_counting(listener, places.clone()));
+        let handed_known = Arc::new(AtomicUsize::new(0));
+        {
+            let known_ports = known_ports.clone();
+            let handed_known = handed_known.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(connection)) = incoming.next().await {
+                    let known = connection
+                        .tcp()
+                        .peer_addr()
+                        .is_ok_and(|peer| known_ports.get(&peer.port()).is_some());
+                    if known {
+                        handed_known.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let hold = Duration::from_millis(if known { 200 } else { 1000 });
+                    tokio::spawn(async move {
+                        tokio::time::sleep(hold).await;
+                        drop(connection);
+                    });
+                }
+            });
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        for _ in 0..48 {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let mut byte = [0u8; 1];
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte))
+                                .await;
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let closed_before = places.closed_at_accept();
+        let mut attempts = 0usize;
+        let mut clients = Vec::new();
+        for _ in 0..40 {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            known_ports.insert(socket.local_addr().unwrap().port(), ());
+            if let Ok(stream) = socket.connect(addr).await {
+                clients.push(stream);
+            }
+            attempts += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stop.store(true, Ordering::Relaxed);
+        let handed = handed_known.load(Ordering::Relaxed);
+        assert!(
+            places.closed_at_accept() > closed_before + 100,
+            "the account kept the places full ({} closed)",
+            places.closed_at_accept() - closed_before
+        );
+        assert!(handed * 4 >= attempts * 3, "{handed} of {attempts}");
+        assert!(places.open() <= 32);
     }
 
     /// A process that is not the application (this test binary) is not

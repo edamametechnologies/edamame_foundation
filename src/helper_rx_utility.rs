@@ -1,3 +1,8 @@
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+use crate::helper_rx::logged_order_error;
 use crate::helper_rx::{order_error, CARGO_PKG_VERSION};
 use crate::logger::get_all_logs;
 #[cfg(all(
@@ -18,6 +23,11 @@ use flodbadd::broadcast::scan_hosts_broadcast;
     feature = "packetcapture"
 ))]
 use flodbadd::capture::FlodbaddCapture;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+use flodbadd::capture_start::CaptureStartError;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
@@ -381,6 +391,24 @@ pub async fn utility_get_managed_secrets() -> Result<String> {
         .map_err(|e| anyhow::anyhow!("Failed to serialize managed secrets: {}", e))
 }
 
+/// The answer to a capture order whose `step` ("start", "restart") failed.
+/// The capture logs why it does not start itself, once per change of cause,
+/// a condition of the host as a warning (`CaptureStartError`): the
+/// application asks again every few minutes, and an error here would report
+/// a host without Npcap at each of them. Any other error is reported.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+fn capture_order_error(step: &str, e: &anyhow::Error) -> Result<String> {
+    let comment = format!("capture {} failed: {}", step, e);
+    if e.is::<CaptureStartError>() {
+        logged_order_error(&comment)
+    } else {
+        order_error(&comment, false)
+    }
+}
+
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
@@ -394,8 +422,7 @@ pub async fn utility_start_capture() -> Result<String> {
     crate::vuln_detector_params::sync_capture_params();
     let capture_start_result = CAPTURE.write().await.start(&interfaces).await;
     if let Err(e) = capture_start_result {
-        error!("Capture start failed: {}", e);
-        return order_error(&format!("capture start failed: {}", e), false);
+        return capture_order_error("start", &e);
     }
     Ok("".to_string())
 }
@@ -424,14 +451,12 @@ pub async fn utility_restart_capture() -> Result<String> {
         info!("Capture not running, starting instead of restarting");
         let result = CAPTURE.write().await.start(&interfaces).await;
         if let Err(e) = result {
-            error!("Capture start failed: {}", e);
-            return order_error(&format!("capture start failed: {}", e), false);
+            return capture_order_error("start", &e);
         }
     } else {
         let result = CAPTURE.write().await.restart(&interfaces).await;
         if let Err(e) = result {
-            error!("Capture restart failed: {}", e);
-            return order_error(&format!("capture restart failed: {}", e), false);
+            return capture_order_error("restart", &e);
         }
     }
     Ok("".to_string())
@@ -822,6 +847,10 @@ pub fn start_interface_monitor() {
                             Ok(outcome) => {
                                 tracing::debug!("Capture not restarted: {:?}", outcome);
                             }
+                            // The capture logged the cause.
+                            Err(e) if e.is::<CaptureStartError>() => {
+                                warn!("Interfaces changed, capture not restarted: {}", e);
+                            }
                             Err(e) => {
                                 error!("Failed to restart capture: {}", e);
                             }
@@ -963,7 +992,7 @@ pub async fn utility_attest_dev_trees(paths_json: &str, reply: &str) -> Result<S
 }
 
 /// Validate the caller-supplied home directory for an agent-surface utility
-/// order.
+/// order, and return the home the order works in.
 ///
 /// The core side is the single authority on which home these orders operate
 /// against: it resolves `real_home_dir()` once and fails there when it is
@@ -972,6 +1001,16 @@ pub async fn utility_attest_dev_trees(paths_json: &str, reply: &str) -> Result<S
 /// it runs as root/SYSTEM, so that fallback silently retargets the whole agent
 /// surface at the privileged account's home and returns a well-formed, empty
 /// result instead of an error.
+///
+/// The home must be an account's, by the decision `account_session` takes for
+/// the programs the helper starts
+/// ([`crate::account_session::account_home`]): on macOS and Linux the home
+/// the user database records for a login account (not root, a system account
+/// or `nobody`) that owns the directory, on Windows a user account's profile
+/// directory (`ProfileList`). The order works in the home the record names.
+/// On macOS `/Users/x` and `/System/Volumes/Data/Users/x` are one directory
+/// (a firmlink): both are accepted, and the order gets `/Users/x` as the
+/// record names it.
 fn require_caller_home(home: &str, order: &str) -> Result<std::path::PathBuf> {
     if home.trim().is_empty() {
         return Err(anyhow::anyhow!(
@@ -979,9 +1018,16 @@ fn require_caller_home(home: &str, order: &str) -> Result<std::path::PathBuf> {
             order
         ));
     }
-    let home = std::path::PathBuf::from(home);
-    restore_edamame_dir_owner_for(&home, order);
-    Ok(home)
+    let decided =
+        crate::account_session::account_home(std::path::Path::new(home)).map_err(|refusal| {
+            anyhow::anyhow!(
+                "{}: not a user account's home directory: {}",
+                order,
+                refusal
+            )
+        })?;
+    restore_edamame_dir_owner_for(&decided, order);
+    Ok(decided)
 }
 
 /// A `~/.edamame` that a root process created with this user's HOME (a
@@ -1050,13 +1096,19 @@ pub async fn utility_collect_agent_transcripts(
 
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse collect_agent_transcripts args: {}", e))?;
-    let agent_type = agent_type.to_string();
-    // Transcript file reads under the user's home.
-    run_blocking("collect_agent_transcripts", move || {
-        let home_path = require_caller_home(&args.home, "collect_agent_transcripts")?;
-        crate::agent_transcripts::collect_to_json(&agent_type, &home_path, &args.options)
-    })
-    .await?
+    let (agent, home) = (agent_type.to_string(), args.home.clone());
+    // Transcript file reads under the user's home, on the blocking pool. Past
+    // its limit the order is answered with an error, for this agent alone.
+    crate::agent_transcripts::time_limit::within(
+        agent_type,
+        &args.home,
+        crate::agent_transcripts::time_limit::HELPER_COLLECTION_LIMIT,
+        move || {
+            let home_path = require_caller_home(&home, "collect_agent_transcripts")?;
+            crate::agent_transcripts::collect_to_json(&agent, &home_path, &args.options)
+        },
+    )
+    .await
 }
 
 /// Which of the given agent types have a detected headless CLI on this host.
@@ -1329,16 +1381,12 @@ pub async fn utility_read_instruction_content(tier: &str, args_json: &str) -> Re
     .await?
 }
 
-/// Reveal a path in the operator's file manager. Crosses the macOS sandbox
-/// boundary so transcript / instruction folders under the real home are
-/// openable from the sandboxed app. `arg1` is the path (absolute or
-/// dash-encoded workspace slug); `arg2` is the target user home (may be
-/// empty -- helper then uses `real_home_dir()`).
 /// Operator hard kill (L2 thin delegate). `arg1` is `{"pid": u32,
 /// "expected_path": String}`; the verdict is
 /// `process_control::KillProcessOutcome` as JSON. No caller home is needed:
 /// the target is identified by pid + image path, and the guards
-/// (protected images, identity check) live in the shared primitive.
+/// (protected images, a required and matching image path) live in the
+/// shared primitive.
 pub async fn utility_kill_process(arg1: &str) -> Result<String> {
     #[derive(serde::Deserialize)]
     struct Args {
@@ -1356,6 +1404,11 @@ pub async fn utility_kill_process(arg1: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("Failed to serialize kill_process outcome: {}", e))
 }
 
+/// Reveal a path in the operator's file manager. Crosses the macOS sandbox
+/// boundary so transcript / instruction folders under the real home are
+/// openable from the sandboxed app. `path` is absolute or a dash-encoded
+/// workspace slug; `user_home` is the target user's home, required
+/// (`require_caller_home`: the helper never falls back to its own).
 pub async fn utility_reveal_path_in_file_manager(path: &str, user_home: &str) -> Result<String> {
     if path.trim().is_empty() {
         return Err(anyhow::anyhow!("reveal_path_in_file_manager: empty path"));
@@ -1703,12 +1756,14 @@ pub struct FimEventsPayload {
 /// the base64 alphabet: a reader built before it fails at its base64 step on
 /// every tagged payload, where a payload of another layout could otherwise
 /// decode by chance and be misread. Change the version with every change of
-/// either layout; the core requires the tag of its own build.
+/// either layout; the core requires the tag of its own build. `fimev4:`
+/// (2.4.0): `LayoutHashMeasurement::writer_image_path` and
+/// `writer_image_prefix_patched_bytes`.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
 ))]
-pub const FIM_EVENTS_PAYLOAD_TAG: &str = "fimev3:";
+pub const FIM_EVENTS_PAYLOAD_TAG: &str = "fimev4:";
 
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -2013,6 +2068,59 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
 
+    /// The error reports a capture order that failed makes: none when the
+    /// capture logged the cause itself, one otherwise. The answer reads the
+    /// same either way, as before the two were told apart.
+    #[cfg(feature = "packetcapture")]
+    #[test]
+    fn a_capture_failure_the_capture_logged_is_no_error_report() {
+        use flodbadd::capture_start::CaptureStartCause;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+
+        struct CountErrors(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountErrors {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::ERROR {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let message = "Capture task(s) failed to start after 53ms (tasks=0).";
+        for (error, reports) in [
+            (
+                CaptureStartError::new(CaptureStartCause::NoMatchingInterface, message).into(),
+                0,
+            ),
+            (
+                CaptureStartError::new(CaptureStartCause::DeviceListFailed, message).into(),
+                0,
+            ),
+            (anyhow::anyhow!(message), 1),
+        ] {
+            let errors = Arc::new(AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry().with(CountErrors(errors.clone()));
+            let answer = tracing::subscriber::with_default(subscriber, || {
+                capture_order_error("start", &error)
+            });
+            assert_eq!(errors.load(Ordering::SeqCst), reports, "{error:?}");
+            assert_eq!(
+                answer.expect_err("a failed order").to_string(),
+                format!("Order error : capture start failed: {message}")
+            );
+        }
+        let restart = capture_order_error("restart", &anyhow::anyhow!("no"));
+        assert_eq!(
+            restart.expect_err("a failed order").to_string(),
+            "Order error : capture restart failed: no"
+        );
+    }
+
     /// The helper's file monitor follows its transcript stores from its
     /// start (the function the standalone core's monitor runs), and its stop
     /// ends the following. Read from this file's source: a start in a test
@@ -2180,25 +2288,136 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_require_caller_home_accepts_absolute_path() {
-        let tmp = std::env::temp_dir();
-        let home = tmp.to_string_lossy().to_string();
-        let got = require_caller_home(&home, "collect_agent_transcripts")
-            .expect("absolute temp dir must be accepted");
-        assert_eq!(got, std::path::PathBuf::from(&home));
-        assert!(got.is_absolute());
+    /// The refusal of a home, with the order's name and the reason.
+    fn refused_home(home: &std::path::Path, order: &str) -> String {
+        let err = require_caller_home(&home.to_string_lossy(), order)
+            .expect_err("not an account's home")
+            .to_string();
+        assert!(
+            err.starts_with(&format!("{order}: not a user account's home directory: ")),
+            "{}",
+            err
+        );
+        err
     }
 
+    /// A directory that is no account's home is refused, whoever the
+    /// process: a directory this process made (root's when it runs as root,
+    /// its own account's otherwise, never a profile on Windows), one that
+    /// does not exist, and the system's own directories.
     #[test]
-    fn test_require_caller_home_does_not_touch_filesystem() {
-        // The helper only validates presence -- the core side already resolved
-        // the real home. A non-existent absolute path is passed through as-is
-        // (and fails later, attributably, when the surface tries to read it).
-        let bogus = std::env::temp_dir().join("edamame-require-caller-home-does-not-exist");
-        assert!(!bogus.exists());
-        let got = require_caller_home(&bogus.to_string_lossy(), "detect_agent_clis").unwrap();
-        assert_eq!(got, bogus);
+    fn test_require_caller_home_refuses_a_directory_that_is_not_an_accounts_home() {
+        let made = tempfile::tempdir().unwrap();
+        refused_home(made.path(), "collect_agent_transcripts");
+        let inside = made.path().join("nested");
+        std::fs::create_dir(&inside).unwrap();
+        refused_home(&inside, "read_instruction_content");
+        let missing = made
+            .path()
+            .join("edamame-require-caller-home-does-not-exist");
+        refused_home(&missing, "detect_agent_clis");
+        #[cfg(unix)]
+        for system in ["/", "/usr", "/etc"] {
+            refused_home(std::path::Path::new(system), "collect_agent_visibility");
+        }
+        #[cfg(windows)]
+        {
+            let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            refused_home(std::path::Path::new(&windows), "collect_agent_visibility");
+            refused_home(std::path::Path::new(r"C:\"), "collect_agent_visibility");
+        }
+    }
+
+    /// The home of root or of a system account is refused.
+    #[test]
+    fn test_require_caller_home_refuses_a_system_accounts_home() {
+        #[cfg(unix)]
+        {
+            use uzers::os::unix::UserExt;
+            // Root, and the first system accounts the user database has
+            // (`daemon` is uid 1 on macOS and Linux).
+            for uid in [0, 1] {
+                let Some(account) = uzers::get_user_by_uid(uid) else {
+                    continue;
+                };
+                let home = account.home_dir();
+                if home.is_dir() {
+                    refused_home(home, "collect_agent_transcripts");
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            // SYSTEM's profile is in the profile list, under a service SID. A
+            // list entry without the account's `Sid` value reads as no
+            // profile: refused as well.
+            let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let profile = std::path::Path::new(&windows).join(r"system32\config\systemprofile");
+            if profile.is_dir() {
+                let err = refused_home(&profile, "collect_agent_transcripts");
+                assert!(
+                    err.contains("is not a user account") || err.contains("no user profile"),
+                    "{}",
+                    err
+                );
+            }
+        }
+    }
+
+    /// The home of this test's own account is accepted, as the record names
+    /// it; as root it is root's, and refused.
+    #[test]
+    fn test_require_caller_home_accepts_the_users_own_home() {
+        #[cfg(unix)]
+        {
+            use uzers::os::unix::UserExt;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            let Some(account) = uzers::get_user_by_uid(euid) else {
+                return;
+            };
+            let home = account.home_dir().to_path_buf();
+            if !home.is_dir() {
+                return;
+            }
+            if euid == 0 {
+                refused_home(&home, "detect_agent_clis");
+                return;
+            }
+            let got = require_caller_home(&home.to_string_lossy(), "detect_agent_clis")
+                .expect("the account's own home");
+            assert_eq!(got, home);
+            // macOS: the same directory through the data volume's firmlink
+            // is the same home, and the order gets the record's path.
+            #[cfg(target_os = "macos")]
+            {
+                let data = std::path::Path::new("/System/Volumes/Data")
+                    .join(home.strip_prefix("/").unwrap_or(&home));
+                if data.is_dir() {
+                    let got = require_caller_home(&data.to_string_lossy(), "detect_agent_clis")
+                        .expect("the firmlinked path of the account's home");
+                    assert_eq!(got, home);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let Some(home) = dirs::home_dir() else {
+                return;
+            };
+            match require_caller_home(&home.to_string_lossy(), "detect_agent_clis") {
+                Ok(got) => assert!(
+                    got.to_string_lossy()
+                        .eq_ignore_ascii_case(&home.to_string_lossy()),
+                    "{} vs {}",
+                    got.display(),
+                    home.display()
+                ),
+                // A test run by a service identity (a runner as SYSTEM) has
+                // a service's profile as its home.
+                Err(e) => assert!(e.to_string().contains("is not a user account"), "{}", e),
+            }
+        }
     }
 
     #[test]
@@ -2528,7 +2747,21 @@ mod tests {
             let (gap, output) = longest_timer_gap_while(handler);
             let entered = blocking_probe::entered(order);
             blocking_probe::disarm(order);
-            assert!(output.is_ok(), "{}: {:?}", order, output.err());
+            if order == "read_instruction_content" {
+                // A directory a test makes is no account's home: the home
+                // check, which reads the user database, refuses it from the
+                // blocking pool.
+                let refused = output.expect_err("a test directory is no account's home");
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("not a user account's home directory"),
+                    "{}",
+                    refused
+                );
+            } else {
+                assert!(output.is_ok(), "{}: {:?}", order, output.err());
+            }
             assert_eq!(
                 entered, 1,
                 "{} did not run its work through run_blocking",
@@ -2976,20 +3209,16 @@ mod tests {
             r#"{"prompt": "unused", "home": ""}"#,
         ));
         let _ = std::fs::remove_dir_all(&home);
-        // The home is checked first: a temporary directory is an account's
-        // home only for a process that is not root on macOS or Linux. On
-        // Windows (not a user profile) and as root (a home root owns) the
-        // order refuses the home before it looks for the CLI.
-        #[cfg(unix)]
-        let refuses_temp_home = unsafe { libc::geteuid() } == 0;
-        #[cfg(not(unix))]
-        let refuses_temp_home = true;
+        // The home is checked first, before the CLI is looked for: a
+        // temporary directory is no account's home, whoever runs the test
+        // (its own account's directory but not its home, root's, or no
+        // profile on Windows).
         let out = out.unwrap_err().to_string();
-        if refuses_temp_home {
-            assert!(out.starts_with("Agent CLI not started: "), "{}", out);
-        } else {
-            assert_eq!(out, "No CLI detected for agent type 'no_such_agent'");
-        }
+        assert!(
+            out.starts_with("run_agent_cli_insight: not a user account's home directory: "),
+            "{}",
+            out
+        );
         assert_eq!(entered, 1);
         assert!(gap < Duration::from_millis(300), "{:?}", gap);
         let refused = refused.unwrap_err().to_string();

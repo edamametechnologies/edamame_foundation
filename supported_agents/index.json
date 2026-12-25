@@ -173,5 +173,80 @@
       "mcp": null,
       "registry_icon_relpath": "openclaw/icon.svg"
     }
+  ],
+  "agents_since_2_4_0": [
+    {
+      "agent_type": "cline",
+      "display_name": "Cline",
+      "description": "Cline (CLI and VS Code extension), read by the host-side transcript observer. No plugin.",
+      "repo_name": "",
+      "strategy_kind": "observer_only",
+      "sort_order": 50,
+      "requires_workspace_arg": false,
+      "install_layout": {
+        "install_base": "none",
+        "install_relative_path": "",
+        "config_kind": "none",
+        "config_slug": null,
+        "state_kind": "none",
+        "state_slug": null,
+        "bundle_icon_relpath": null
+      },
+      "mcp": {
+        "server_key": "edamame",
+        "config_targets": [
+          "cline_mcp_settings"
+        ]
+      },
+      "e2e": null,
+      "registry_icon_relpath": "cline/icon.svg"
+    },
+    {
+      "agent_type": "paseo",
+      "display_name": "Paseo",
+      "description": "Paseo, an orchestrator of coding agents, detected on disk. The sessions it runs are read in the store of the agent that ran them. No plugin.",
+      "repo_name": "",
+      "strategy_kind": "observer_only",
+      "sort_order": 60,
+      "requires_workspace_arg": false,
+      "install_layout": {
+        "install_base": "none",
+        "install_relative_path": "",
+        "config_kind": "none",
+        "config_slug": null,
+        "state_kind": "none",
+        "state_slug": null,
+        "bundle_icon_relpath": null
+      },
+      "mcp": null,
+      "e2e": null,
+      "registry_icon_relpath": "paseo/icon.svg"
+    },
+    {
+      "agent_type": "pi",
+      "display_name": "Pi",
+      "description": "Pi coding agent, read by the host-side transcript observer. No plugin.",
+      "repo_name": "",
+      "strategy_kind": "observer_only",
+      "sort_order": 70,
+      "requires_workspace_arg": false,
+      "install_layout": {
+        "install_base": "none",
+        "install_relative_path": "",
+        "config_kind": "none",
+        "config_slug": null,
+        "state_kind": "none",
+        "state_slug": null,
+        "bundle_icon_relpath": null
+      },
+      "mcp": {
+        "server_key": "edamame",
+        "config_targets": [
+          "pi_mcp_json"
+        ]
+      },
+      "e2e": null,
+      "registry_icon_relpath": "pi/icon.svg"
+    }
   ]
 }

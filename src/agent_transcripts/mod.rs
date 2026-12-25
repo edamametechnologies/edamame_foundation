@@ -23,21 +23,28 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod canonical;
 /// The shell calls read when a transcript grows.
 pub mod capture;
 pub mod capture_wire;
 pub mod claude_code;
 pub mod claude_desktop;
+pub mod cline;
 pub mod codex;
 pub mod craft;
 pub mod cursor;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod database;
 pub mod hermes;
 pub mod launch;
 pub mod openclaw;
 pub mod parsing;
+pub mod paseo;
+pub mod pi;
 mod session_cache;
+pub mod time_limit;
 
-pub(crate) use session_cache::get_or_build_session;
+pub(crate) use session_cache::{cached_session, get_or_build_session, BuiltSession, FileRead};
 
 #[cfg(test)]
 mod tests;
@@ -660,26 +667,45 @@ pub struct ToolErrorDetail {
     pub at: Option<DateTime<Utc>>,
 }
 
+type Adapter = fn(&Path, &CollectOptions) -> anyhow::Result<CollectResult>;
+
+/// The adapter that reads the agent's store.
+fn adapter(agent_type: &str) -> Option<Adapter> {
+    Some(match agent_type {
+        "cursor" => cursor::collect,
+        "claude_code" => claude_code::collect,
+        "claude_desktop" => claude_desktop::collect,
+        "codex" => codex::collect,
+        "hermes" => hermes::collect,
+        "openclaw" => openclaw::collect,
+        "cline" => cline::collect,
+        "paseo" => paseo::collect,
+        "pi" => pi::collect,
+        _ => return None,
+    })
+}
+
+/// Whether this build reads the agent's store: the registry it downloads may
+/// name an agent that a later version added.
+pub(crate) fn has_adapter(agent_type: &str) -> bool {
+    adapter(agent_type).is_some()
+}
+
 /// Dispatch to the per-agent adapter.
 ///
 /// `agent_type` MUST be one of `cursor`, `claude_code`, `claude_desktop`,
-/// `codex`, `hermes`, `openclaw`. Unknown agent types return an empty payload
-/// + diagnostics so upstream callers can surface "no observer for this agent"
-/// cleanly.
+/// `codex`, `hermes`, `openclaw`, `cline`, `paseo`, `pi`. Unknown agent types
+/// return an empty payload + diagnostics so upstream callers can surface "no
+/// observer for this agent" cleanly.
 pub fn collect(
     agent_type: &str,
     home: &Path,
     options: &CollectOptions,
 ) -> anyhow::Result<CollectResult> {
-    let mut result = match agent_type {
-        "cursor" => cursor::collect(home, options)?,
-        "claude_code" => claude_code::collect(home, options)?,
-        "claude_desktop" => claude_desktop::collect(home, options)?,
-        "codex" => codex::collect(home, options)?,
-        "hermes" => hermes::collect(home, options)?,
-        "openclaw" => openclaw::collect(home, options)?,
-        other => CollectResult {
-            payload: empty_payload(other, home),
+    let mut result = match adapter(agent_type) {
+        Some(adapter) => adapter(home, options)?,
+        None => CollectResult {
+            payload: empty_payload(agent_type, home),
             diagnostics: CollectDiagnostics {
                 transcripts_root_accessible: false,
                 transcripts_roots: Vec::new(),
@@ -703,8 +729,12 @@ pub fn collect(
 
     // Launch facts are read per call, outside the session cache: a session's
     // subagent transcripts change without its own file changing, and the
-    // scanner keeps its own incremental per-file state.
-    launch::attach_launch_facts(&mut result.payload.sessions, options);
+    // scanner keeps its own incremental per-file state. Pi's and Cline's
+    // files are not in the shape it reads: their adapters set the facts from
+    // the lines they write (`canonical`).
+    if !matches!(agent_type, "cline" | "pi") {
+        launch::attach_launch_facts(&mut result.payload.sessions, options);
+    }
 
     // Having ingested a session is itself proof the store is present, so an
     // adapter must never report the agent as absent while returning its
@@ -733,6 +763,11 @@ pub(crate) fn finish_session(session: &mut CollectedRawSession) {
     let resolved = economics_override_text(&session.source_path);
     session.economics_raw_text = resolved.text;
     session.economics_truncated = resolved.truncated;
+    derive_session_facts(session);
+}
+
+/// The part of [`finish_session`] that reads the session's texts only.
+pub(crate) fn derive_session_facts(session: &mut CollectedRawSession) {
     // Decode typed tool-call events centrally so every agent whose transcript
     // carries structured blocks gets ground-truth (name, target, timestamp)
     // events without per-adapter work. Cursor `.txt` exports yield none.
@@ -955,7 +990,7 @@ pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
 /// unchanged.
 pub(crate) fn read_transcript_capped(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = crate::regular_file::open(path, true)?;
     let mut buf = Vec::new();
     file.take(MAX_TRANSCRIPT_BYTES).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -978,7 +1013,7 @@ const SESSION_HEAD_BYTES: u64 = 1024 * 1024;
 /// as [`read_transcript_capped`].
 pub(crate) fn read_transcript_for_session(path: &Path) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::regular_file::open(path, true)?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len <= MAX_TRANSCRIPT_BYTES {
         let mut buf = Vec::new();
@@ -1042,7 +1077,7 @@ fn transcript_exceeds_cap(path: &Path) -> bool {
 /// unparseable lines, and `from_utf8_lossy` repairs split multibyte sequences.
 fn read_transcript_capped_tailed(path: &Path) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::regular_file::open(path, true)?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len <= MAX_TRANSCRIPT_BYTES {
         let mut buf = Vec::new();

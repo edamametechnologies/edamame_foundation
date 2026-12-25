@@ -56,6 +56,7 @@
 //! Called on both sides of the sandbox boundary: in-process by the
 //! standalone core and by the helper's `attest_dev_trees` utility order.
 
+use crate::regular_file;
 use crate::vuln_detector_params::{self, DevTreeMarkersJSON};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -339,7 +340,7 @@ fn scan_measured_clean(path: &Path) -> bool {
     };
     metadata.is_file()
         && metadata.len() <= crate::vuln_detector_params::secret_content_scan_max_bytes()
-        && std::fs::File::open(path).is_ok()
+        && regular_file::open(path, true).is_ok()
 }
 
 /// `dir/name` is a regular file. An empty name (a params publishing
@@ -462,7 +463,7 @@ fn has_cachedir_tag(dir: &Path, names: &DevTreeMarkersJSON) -> bool {
     if names.cachedir_tag_file.is_empty() {
         return false;
     }
-    let Ok(mut file) = std::fs::File::open(dir.join(&names.cachedir_tag_file)) else {
+    let Ok(mut file) = regular_file::open(&dir.join(&names.cachedir_tag_file), true) else {
         return false;
     };
     let mut head = [0u8; 43];
@@ -478,10 +479,8 @@ fn resolve_git_dir(dir: &Path) -> Option<PathBuf> {
     if metadata.is_dir() {
         return dot_git.join("HEAD").is_file().then_some(dot_git);
     }
-    if !metadata.is_file() || metadata.len() > 4096 {
-        return None;
-    }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let file = regular_file::open(&dot_git, false).ok()?;
+    let text = String::from_utf8(regular_file::read_open(file, 4096).ok()?).ok()?;
     let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if target.is_empty() {
         return None;
@@ -555,11 +554,7 @@ struct GitIndex {
 
 impl GitIndex {
     fn load(index_path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(index_path).ok()?;
-        if metadata.len() > MAX_GIT_INDEX_BYTES {
-            return None;
-        }
-        let bytes = std::fs::read(index_path).ok()?;
+        let bytes = regular_file::read(index_path, MAX_GIT_INDEX_BYTES).ok()?;
         Self::parse(&bytes)
     }
 
@@ -1208,5 +1203,27 @@ mod tests {
             None
         );
         assert_eq!(tracked_content_secret_hits(None, false, || true), None);
+    }
+
+    /// What is found where a marker, a `.git` file or an index belongs, and is
+    /// no file, marks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_regular_file_is_no_marker() {
+        use crate::regular_file::testing::{answers, put_a_pipe_at};
+        let temp = tempfile::tempdir().unwrap();
+        let names = vuln_detector_params::dev_tree_markers();
+        let root = temp.path().to_path_buf();
+        put_a_pipe_at(&root.join(&names.cachedir_tag_file));
+        put_a_pipe_at(&root.join(".git"));
+        let index = root.join("index");
+        put_a_pipe_at(&index);
+        let read = move || {
+            let tagged = has_cachedir_tag(&root, &names);
+            let index_read = GitIndex::load(&index).is_some();
+            let clean = scan_measured_clean(&index);
+            (tagged, resolve_git_dir(&root), index_read, clean)
+        };
+        assert_eq!(answers("the markers", read), (false, None, false, false));
     }
 }

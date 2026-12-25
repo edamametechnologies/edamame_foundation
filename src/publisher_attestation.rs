@@ -52,6 +52,18 @@ pub struct BinaryAttestation {
     /// package on Linux. `Some` means the binary was installed by a named
     /// publisher or package: the INSTALLED-BY relation (2.2).
     pub publisher: Option<String>,
+    /// When the file the verdict was read from last changed (Unix
+    /// milliseconds, rounded up): its data, its name or its attributes. The
+    /// inode's change time on Unix, NTFS's `ChangeTime` on Windows. Read
+    /// before and after the verification, the later of the two.
+    ///
+    /// The verdict is of the file at the path now. When this is after a
+    /// process's start, it is not the verdict of the file that process was
+    /// started from; the reverse is a consistency check, not a proof. `None`
+    /// when it was not read (no file, a filesystem without a change time, a
+    /// helper that predates 2.4.0 and sends none): whose file it is, is then
+    /// unmeasured.
+    pub file_changed_at_ms: Option<u64>,
 }
 
 const CACHE_MAX_ENTRIES: usize = 4096;
@@ -88,7 +100,9 @@ pub struct AttestationBatch {
 }
 
 lazy_static! {
-    /// path -> (mtime_secs, size, attestation).
+    /// path -> (mtime_secs, size, attestation). The attestation holds the
+    /// file's change time, compared with the file's as well: a file put in
+    /// the place of another with its size and dates is verified again.
     static ref ATTESTATION_CACHE: CustomDashMap<String, (u64, u64, BinaryAttestation)> =
         CustomDashMap::new("publisher_attestation_cache");
 }
@@ -177,21 +191,59 @@ struct PendingVerification {
     canonical_path: bool,
     mtime_secs: u64,
     size: u64,
+    changed_at_ms: Option<u64>,
+}
+
+/// When the file at `path` last changed ([`BinaryAttestation::file_changed_at_ms`]).
+#[cfg(unix)]
+fn file_changed_at_ms(_path: &str, metadata: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = u64::try_from(metadata.ctime()).ok()?;
+    let nanoseconds = u64::try_from(metadata.ctime_nsec()).ok()?;
+    seconds
+        .checked_mul(1_000)?
+        .checked_add(nanoseconds.div_ceil(1_000_000))
+}
+
+#[cfg(target_os = "windows")]
+fn file_changed_at_ms(path: &str, _metadata: &std::fs::Metadata) -> Option<u64> {
+    windows_trust::change_time(path).and_then(unix_ms_of_filetime)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn file_changed_at_ms(_path: &str, _metadata: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
+/// A Windows file time (100 ns ticks since 1601) in Unix milliseconds,
+/// rounded up. `None` for zero (the filesystem keeps no change time) and for
+/// a time before 1970.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn unix_ms_of_filetime(ticks: i64) -> Option<u64> {
+    const TICKS_PER_MS: u64 = 10_000;
+    const UNIX_EPOCH_MS: u64 = 11_644_473_600_000;
+    u64::try_from(ticks)
+        .ok()
+        .filter(|ticks| *ticks != 0)?
+        .div_ceil(TICKS_PER_MS)
+        .checked_sub(UNIX_EPOCH_MS)
 }
 
 /// The verdict of `path` without a verification: its cached verdict when the
-/// file is unchanged, an unmeasured one when there is no readable file;
+/// file is unchanged, an unmeasured one when no program is there;
 /// otherwise what verifying it needs.
 fn known_attestation(path: &str) -> Result<BinaryAttestation, PendingVerification> {
     let canonical_path = is_canonical_os_path(path);
     let metadata = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(_) => {
+        // A program or its bundle: a verifier opens nothing else.
+        Ok(meta) if meta.is_file() || meta.is_dir() => meta,
+        _ => {
             // Binary not readable/present: signature state unmeasured.
             return Ok(BinaryAttestation {
                 canonical_path,
                 platform_signed: None,
                 publisher: None,
+                file_changed_at_ms: None,
             });
         }
     };
@@ -202,10 +254,16 @@ fn known_attestation(path: &str) -> Result<BinaryAttestation, PendingVerificatio
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let size = metadata.len();
+    let changed_at_ms = file_changed_at_ms(path, &metadata);
 
     let cached = ATTESTATION_CACHE
         .get(path)
-        .filter(|entry| entry.value().0 == mtime_secs && entry.value().1 == size)
+        .filter(|entry| {
+            let (cached_mtime, cached_size, attestation) = entry.value();
+            *cached_mtime == mtime_secs
+                && *cached_size == size
+                && attestation.file_changed_at_ms == changed_at_ms
+        })
         .map(|entry| entry.value().2.clone());
     match cached {
         Some(attestation) => Ok(attestation),
@@ -213,18 +271,35 @@ fn known_attestation(path: &str) -> Result<BinaryAttestation, PendingVerificatio
             canonical_path,
             mtime_secs,
             size,
+            changed_at_ms,
         }),
     }
 }
 
-/// Verify `path` and cache the verdict under its file's mtime and size.
+/// Verify `path` and cache the verdict under its file's mtime, size and
+/// change time.
 fn verify_and_cache(path: &str, pending: PendingVerification) -> BinaryAttestation {
     let (platform_signed, publisher) = verify_platform_signature(path);
+    // Read again: a file that changed while it was verified changed at the
+    // later of the two. Gone meanwhile, whose verdict it is is unmeasured.
+    let changed_after = std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| file_changed_at_ms(path, &metadata));
     let attestation = BinaryAttestation {
         canonical_path: pending.canonical_path,
         platform_signed,
         publisher,
+        file_changed_at_ms: pending
+            .changed_at_ms
+            .zip(changed_after)
+            .map(|(before, after)| before.max(after)),
     };
+    // A file that changed meanwhile: which of the two contents the verdict
+    // is of is not known, so the next ask verifies again.
+    if changed_after != pending.changed_at_ms {
+        ATTESTATION_CACHE.remove(path);
+        return attestation;
+    }
     if ATTESTATION_CACHE.len() >= CACHE_MAX_ENTRIES {
         ATTESTATION_CACHE.clear();
     }
@@ -357,7 +432,9 @@ mod windows_trust {
         WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+        CreateFileW, FileBasicInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_NORMAL,
+        FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     // Not projected by the `windows` crate, and absent from the MSVC
@@ -380,6 +457,38 @@ mod windows_trust {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// NTFS's `ChangeTime` of the file at `path`, as a file time. Not in the
+    /// standard library's metadata; opened for its attributes only, sharing
+    /// everything, so the open holds up nobody.
+    pub(super) fn change_time(path: &str) -> Option<i64> {
+        let path_w = wide(path);
+        // SAFETY: `path_w` is NUL-terminated and outlives the call, `info` is
+        // a live stack local of the size passed, and the handle is closed
+        // before the result is read.
+        unsafe {
+            let handle = CreateFileW(
+                PCWSTR(path_w.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .ok()?;
+            let mut info = FILE_BASIC_INFO::default();
+            let read = GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                &mut info as *mut FILE_BASIC_INFO as *mut c_void,
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            );
+            let _ = CloseHandle(handle);
+            read.ok()?;
+            Some(info.ChangeTime)
+        }
     }
 
     /// Outcome of one `WinVerifyTrust` call.
@@ -742,6 +851,7 @@ mod batch_tests {
             canonical_path: true,
             platform_signed: Some(true),
             publisher: None,
+            file_changed_at_ms: Some(1_766_000_000_000),
         }
     }
 
@@ -950,6 +1060,43 @@ mod tests {
         assert_eq!(missing.attestations[0].attestation.platform_signed, None);
     }
 
+    /// A file replaced while it was verified, by one of the same size and
+    /// date: which of the two the verdict is of is not known, so it is not
+    /// kept, and the next ask verifies the file that is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_verdict_of_a_file_that_changed_meanwhile_is_not_kept() {
+        let file = std::env::temp_dir().join(format!(
+            "publisher-attestation-changed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let path = file.to_string_lossy().to_string();
+        std::fs::write(&file, b"first").unwrap();
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let pending = known_attestation(&path).expect_err("a new file");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"other").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(written))
+            .unwrap();
+        let _ = verify_and_cache(&path, pending);
+        let kept = known_attestation(&path).is_ok();
+        // Unchanged since: this one is kept.
+        if let Err(pending) = known_attestation(&path) {
+            let _ = verify_and_cache(&path, pending);
+        }
+        let then_kept = known_attestation(&path).is_ok();
+        let _ = std::fs::remove_file(&file);
+        assert!(!kept);
+        assert!(then_kept);
+    }
+
     /// The cache answers an unchanged file with no verification, and a
     /// changed one needs one again: a zero budget serves the first and
     /// leaves the second out. The change here is one appended byte with the
@@ -992,7 +1139,138 @@ mod tests {
     fn missing_binary_is_unmeasured() {
         let attestation = attest_binary("/nonexistent/definitely/not/here");
         assert_eq!(attestation.platform_signed, None);
+        assert_eq!(attestation.file_changed_at_ms, None);
         assert!(!attestation.canonical_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_no_program_is_unmeasured() {
+        use crate::regular_file::testing::{answers, put_a_pipe_at};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tool");
+        put_a_pipe_at(&path);
+        let path = path.to_string_lossy().into_owned();
+        assert!(known_attestation(&path).is_ok());
+        let attestation = answers("a signature", move || attest_binary(&path));
+        assert_eq!(attestation.platform_signed, None);
+    }
+
+    /// A verdict says when its file last changed, and a file put in the
+    /// place of another with the same size and the same dates is another
+    /// file: it is verified again, and its change time is after the moment
+    /// it took the name. Setting a file's dates back does not move it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_put_in_the_place_of_another_changed_after_it() {
+        let stamp = format!(
+            "publisher-attestation-replaced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        );
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default()
+        };
+        let file = std::env::temp_dir().join(&stamp);
+        let other = std::env::temp_dir().join(format!("{stamp}-other"));
+        std::fs::write(&file, b"the first file").unwrap();
+        std::fs::write(&other, b"the other file").unwrap();
+        let dates = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(dates)
+            .unwrap();
+        let paths = vec![file.to_string_lossy().to_string()];
+        let first = attest_binaries_within(&paths, Duration::MAX);
+        let started_ms = now_ms();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::rename(&other, &file).unwrap();
+        let same_dates = std::fs::metadata(&file).unwrap().modified().unwrap() == dates;
+        let unverified = attest_binaries_within(&paths, Duration::ZERO);
+        let second = attest_binaries_within(&paths, Duration::MAX);
+        let served = attest_binaries_within(&paths, Duration::ZERO);
+        let _ = std::fs::remove_file(&file);
+        let changed = |batch: &AttestationBatch| {
+            batch.attestations[0]
+                .attestation
+                .file_changed_at_ms
+                .expect("a change time")
+        };
+        assert!(same_dates, "the two files share size and dates");
+        assert!(changed(&first) <= started_ms, "{first:?} {started_ms}");
+        assert!(unverified.truncated, "another file: {unverified:?}");
+        assert!(changed(&second) > started_ms, "{second:?} {started_ms}");
+        assert_eq!(served.attestations, second.attestations);
+    }
+
+    /// A file that changes while it is verified changed at the later time,
+    /// and the verdict of one that is gone when the verification ends is
+    /// nobody's: neither passes for the file that was there before.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_changes_under_its_verification_changed_after_it() {
+        let file = std::env::temp_dir().join(format!(
+            "publisher-attestation-under-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let path = file.to_string_lossy().to_string();
+        let pending = || known_attestation(&path).expect_err("not verified yet");
+        std::fs::write(&file, b"the first file").unwrap();
+        let before = pending();
+        let read_before = before.changed_at_ms.expect("a change time");
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&file, b"another file").unwrap();
+        let changed = verify_and_cache(&path, before).file_changed_at_ms;
+        ATTESTATION_CACHE.remove(&path);
+        let before = pending();
+        std::fs::remove_file(&file).unwrap();
+        let gone = verify_and_cache(&path, before).file_changed_at_ms;
+        ATTESTATION_CACHE.remove(&path);
+        assert!(changed > Some(read_before), "{changed:?} {read_before}");
+        assert_eq!(gone, None);
+    }
+
+    /// Windows file times: 100 ns ticks since 1601, rounded up to the
+    /// millisecond; zero is a filesystem that keeps none.
+    #[test]
+    fn a_windows_file_time_reads_as_unix_milliseconds() {
+        // 1970-01-01, one tick after it, 2026-12-28T00:00:00Z.
+        assert_eq!(unix_ms_of_filetime(116_444_736_000_000_000), Some(0));
+        assert_eq!(unix_ms_of_filetime(116_444_736_000_000_001), Some(1));
+        assert_eq!(
+            unix_ms_of_filetime(134_428_896_000_000_000),
+            Some(1_798_416_000_000)
+        );
+        assert_eq!(unix_ms_of_filetime(0), None);
+        assert_eq!(unix_ms_of_filetime(-1), None);
+        assert_eq!(unix_ms_of_filetime(1), None);
+    }
+
+    /// A helper that predates the change time sends none, and one that sends
+    /// it to an older core is still read: unmeasured, never an error.
+    #[test]
+    fn a_verdict_without_a_change_time_still_parses() {
+        let older = r#"{"attestations":[{"path":"/x/y","attestation":
+            {"canonical_path":false,"platform_signed":false,"publisher":"A"}}],
+            "truncated":false}"#;
+        let batch: AttestationBatch = serde_json::from_str(older).unwrap();
+        assert_eq!(batch.attestations[0].attestation.file_changed_at_ms, None);
+        assert_eq!(
+            batch.attestations[0].attestation.publisher.as_deref(),
+            Some("A")
+        );
     }
 
     #[cfg(target_os = "macos")]

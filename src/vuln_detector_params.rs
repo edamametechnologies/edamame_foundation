@@ -1309,6 +1309,13 @@ pub struct WindowsTempPowershellStubJSON {
 /// one anomalous flow the layout relief reads through (since 2.3.5):
 /// the writer's recorded parent's download whose first packet came at most
 /// that many seconds before the writer's recorded start.
+/// `engine_copy_max_patched_bytes` (since 2.4.0): a bundle copies only its
+/// engine into its clean room, the bundle without the containers attached
+/// after it, with the checksum and signature fields its headers kept
+/// restored. The file monitor derives that copy byte for byte from the
+/// writer's image and reports, for that content alone, how many of its bytes
+/// were rewritten (`fim_support::burn_layout_hash_scope`); this is the most
+/// the copy may have, an upper bound on top of the exact rule.
 /// Its engine writes directly in an OS temp root:
 /// - the bundle log `<prefix>_<timestamp><log_extension>` and the package
 ///   logs `<prefix>_<timestamp>_<index>_<package><log_extension>`, the
@@ -1331,6 +1338,7 @@ pub struct WixBurnLayoutJSON {
     pub executable_hash_read_slack_ms: u64,
     pub os_program_roots: Vec<String>,
     pub parent_fetch_max_age_secs: u64,
+    pub engine_copy_max_patched_bytes: u64,
     pub log_extension: String,
     pub elevated_log_suffix: String,
     pub log_timestamp_digits: usize,
@@ -3253,6 +3261,7 @@ fn normalized_wix_burn_layout(layout: &WixBurnLayoutJSON) -> WixBurnLayoutJSON {
         executable_hash_look_interval_ms: layout.executable_hash_look_interval_ms,
         executable_hash_read_slack_ms: layout.executable_hash_read_slack_ms,
         parent_fetch_max_age_secs: layout.parent_fetch_max_age_secs,
+        engine_copy_max_patched_bytes: layout.engine_copy_max_patched_bytes,
         os_program_roots: layout
             .os_program_roots
             .iter()
@@ -7468,6 +7477,17 @@ pub fn is_access_network_plumbing_ipv4(address: std::net::Ipv4Addr) -> bool {
         .any(|(network, mask)| address & mask == *network)
 }
 
+/// A lowercase file name without its Windows suffix and without a trailing
+/// version: `python3.12`, `perl5.34` and `php8.2.exe` are `python`, `perl`
+/// and `php`. What [`is_script_runtime_basename`] is asked about.
+pub fn script_runtime_stem(basename: &str) -> &str {
+    let basename = [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|suffix| basename.strip_suffix(suffix))
+        .unwrap_or(basename);
+    basename.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.')
+}
+
 /// True for the stem of a script / language runtime (`script_runtime_basenames`).
 pub fn is_script_runtime_basename(stem: &str) -> bool {
     PARAMS_SNAPSHOT
@@ -11511,6 +11531,11 @@ mod tests {
         // (about a minute) and stays minutes, not a session opened hours
         // earlier. Pinned; the validator bounds a publication to 600 s.
         assert_eq!(shipped.parent_fetch_max_age_secs, 300);
+        // FP-WIN-58: a WiX Burn bundle rewrites at most 24 bytes of the
+        // engine it copies into its clean room (the checksum, the
+        // certificate table entry, the three original-signature fields of
+        // its section). Pinned; the validator bounds a publication to 64.
+        assert_eq!(shipped.engine_copy_max_patched_bytes, 24);
     }
 
     /// The OS's program directories load lowercased with `/`

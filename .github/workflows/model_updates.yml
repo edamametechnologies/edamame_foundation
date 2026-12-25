@@ -56,6 +56,7 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-model-update-${{ matrix.os }}
           checkout: true
+          persist_credentials: false
           packet_capture: true
           vulnerability_detection: true
           vulnerability_detection_interval: "60"
@@ -66,13 +67,25 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Install protobuf
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         shell: bash
         run: |
           set -euo pipefail
-          case "${{ matrix.os }}" in
+          case "${MATRIX_OS}" in
             ubuntu)
               # Hosted runners sometimes hold the apt lock right after boot.
               for attempt in 1 2 3 4 5; do
@@ -135,7 +148,7 @@ jobs:
           LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
           CARGO_INCREMENTAL: 0
         run: |
-          cargo test --lib -- --ignored --nocapture \
+          cargo test --locked --lib -- --ignored --nocapture \
             threat_factory::tests:: \
             vuln_detector_params::tests::test_update_runs \
             agent_visibility_params::tests::test_update_runs
@@ -151,7 +164,7 @@ jobs:
     name: Slack alert
     needs: [model-update]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

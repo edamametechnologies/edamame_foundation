@@ -392,24 +392,44 @@ pub(crate) fn attach_launch_facts(sessions: &mut [CollectedRawSession], options:
                 launches.extend(sub_scan.launches.iter().map(|(_, call)| call.clone()));
             }
         }
-        // Most recent last; a session with more launches than the cap keeps
-        // the latest ones. A call read from two transcripts (a subagent
-        // replays its parent's context) is one call.
-        launches.sort_by(|a, b| {
-            (a.at, a.finished_at, a.background, &a.dirs).cmp(&(
-                b.at,
-                b.finished_at,
-                b.background,
-                &b.dirs,
-            ))
-        });
-        launches.dedup();
-        if launches.len() > MAX_LAUNCHES_PER_SESSION {
-            let drop = launches.len() - MAX_LAUNCHES_PER_SESSION;
-            launches.drain(..drop);
-        }
+        settle_launches(&mut launches);
         session.launch_context = main_scan.context.clone();
         session.agent_launches = launches;
+    }
+}
+
+/// The launch facts of a transcript an adapter rewrote in this shape (the
+/// file itself is in another, see `canonical`).
+pub(crate) fn launch_facts_of_lines(text: &str) -> (SessionLaunchContext, Vec<AgentLaunchCall>) {
+    let params = agent_visibility_params::workspace_attribution();
+    let mut scan = FileScan::default();
+    for line in text.lines() {
+        scan.lines_seen += 1;
+        if line.len() <= MAX_LINE_BYTES {
+            process_line(line.as_bytes(), &mut scan, &params.workspace_attribution);
+        }
+    }
+    let mut launches = scan.launches.into_iter().map(|(_, call)| call).collect();
+    settle_launches(&mut launches);
+    (scan.context, launches)
+}
+
+/// Most recent last; a session with more launches than the cap keeps the
+/// latest ones. A call read from two transcripts (a subagent replays its
+/// parent's context) is one call.
+fn settle_launches(launches: &mut Vec<AgentLaunchCall>) {
+    launches.sort_by(|a, b| {
+        (a.at, a.finished_at, a.background, &a.dirs).cmp(&(
+            b.at,
+            b.finished_at,
+            b.background,
+            &b.dirs,
+        ))
+    });
+    launches.dedup();
+    if launches.len() > MAX_LAUNCHES_PER_SESSION {
+        let drop = launches.len() - MAX_LAUNCHES_PER_SESSION;
+        launches.drain(..drop);
     }
 }
 
@@ -635,9 +655,18 @@ fn scan_file(path: &Path, vocab: &WorkspaceAttributionJSON, signature: &str) -> 
     Some(scan)
 }
 
+/// Whether anything of the transcript at `path` is read.
+#[cfg(all(test, unix))]
+pub(super) fn reads(path: &Path) -> bool {
+    let params = agent_visibility_params::workspace_attribution();
+    let mut scan = FileScan::default();
+    head_fingerprint(path).is_some()
+        || scan_increment(path, &mut scan, 1, &params.workspace_attribution).is_ok()
+}
+
 fn head_fingerprint(path: &Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::regular_file::open(path, true).ok()?;
     let mut head = vec![0u8; HEAD_FINGERPRINT_BYTES];
     let mut filled = 0usize;
     while filled < head.len() {
@@ -675,7 +704,7 @@ fn scan_increment(
         return Ok(());
     }
     let budget = size.min(MAX_SCAN_BYTES_PER_FILE) - scan.offset;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::regular_file::open(path, true)?;
     file.seek(SeekFrom::Start(scan.offset))?;
     let mut reader = BufReader::new(file.take(budget));
     let mut line = Vec::new();

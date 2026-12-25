@@ -59,6 +59,9 @@ En rapportant un score détaillé, vous acceptez de partager les informations su
   * Un agent IA expose un serveur MCP non protege
   * Agent Codex CLI non sécurisé
   * Agent Hermes non sécurisé
+  * Agent Cline non sécurisé
+  * Agent Paseo non sécurisé
+  * Agent Pi non sécurisé
 
 * Les détails IA de cette machine :
   * Configuration IA de cette machine, envoyée dans chaque rapport tant que les détails IA sont partagés, même quand aucun test IA n'est en échec

@@ -32,6 +32,14 @@
 //! (`own_start_refusal_by`): a page it opened would run with the service's
 //! identity, in a session nobody sees.
 //!
+//! The helper's orders that read an account's files for the app (its agent
+//! transcripts, its agent configuration, an instruction file, the file
+//! manager's target) take the same home through [`account_home`]: the home
+//! the user database records for a login account (macOS, Linux) or a user
+//! account's profile directory (Windows), returned from the record. A
+//! process that is not root reads only its own account's home; the launch
+//! rule's "any directory this process owns" does not name an account's home.
+//!
 //! Root on Linux runs system programs by their absolute path in the system
 //! directories (`linux_system_binary`), and hands a program it starts for an
 //! account only those directories as its `PATH` (`linux_system_path`): a
@@ -261,7 +269,8 @@ pub(crate) struct HomeFacts {
     /// The user database's record for that uid.
     pub(crate) owner: Option<AccountRecord>,
     /// Whether the directory and the record's home directory are the same
-    /// directory once both are resolved.
+    /// directory (one device and inode, whatever the names: a link, or a
+    /// macOS firmlink, which resolving the links leaves apart).
     pub(crate) home_is_owners_home: bool,
     /// The directory with every link resolved, as the check saw it.
     pub(crate) resolved: PathBuf,
@@ -306,6 +315,27 @@ pub(crate) fn decide_unix_launch(
             Err(AccountRefusal::AnotherAccount { home: shown })
         };
     }
+    let owner = login_account_of_home(home, facts)?;
+    Ok(Launch {
+        run_as: UnixRunAs::Account(UnixAccount {
+            uid: owner.uid,
+            gid: owner.gid,
+            name: owner.name.clone(),
+            home: owner.home_dir.clone(),
+        }),
+        home: Some(owner.home_dir.clone()),
+    })
+}
+
+/// The login account whose home `home` is: the user database has a record
+/// for the directory's owner, the owner is neither root, a system account
+/// nor `nobody`, and the directory is the home that record names.
+#[cfg(any(unix, test))]
+fn login_account_of_home<'a>(
+    home: &Path,
+    facts: &'a HomeFacts,
+) -> Result<&'a AccountRecord, AccountRefusal> {
+    let shown = home.display().to_string();
     let owner = facts
         .owner
         .as_ref()
@@ -325,15 +355,24 @@ pub(crate) fn decide_unix_launch(
             account: owner.name.clone(),
         });
     }
-    Ok(Launch {
-        run_as: UnixRunAs::Account(UnixAccount {
-            uid: owner.uid,
-            gid: owner.gid,
-            name: owner.name.clone(),
-            home: owner.home_dir.clone(),
-        }),
-        home: Some(owner.home_dir.clone()),
-    })
+    Ok(owner)
+}
+
+/// The home an order that reads an account's files works in, without the
+/// system calls: the launch rule ([`decide_unix_launch`]: never a home root
+/// owns, and for a process that is not root only its own account's), and
+/// then, whoever reads, the home the user database records for a login
+/// account. The launch rule lets a process that is not root act for itself
+/// in any directory it owns; such a directory names no account's home. The
+/// returned home is the record's, never the caller's path.
+#[cfg(any(unix, test))]
+pub(crate) fn decide_unix_account_home(
+    home: &Path,
+    facts: &HomeFacts,
+    euid: u32,
+) -> Result<PathBuf, AccountRefusal> {
+    decide_unix_launch(Some(home), Some(facts), euid)?;
+    login_account_of_home(home, facts).map(|record| record.home_dir.clone())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -354,13 +393,17 @@ fn home_facts(home: &Path) -> Result<HomeFacts, AccountRefusal> {
         home: home.display().to_string(),
         reason: e.to_string(),
     };
-    let owner_uid = std::fs::metadata(home).map_err(unreadable)?.uid();
+    let metadata = std::fs::metadata(home).map_err(unreadable)?;
+    let owner_uid = metadata.uid();
     let resolved = home.canonicalize().map_err(unreadable)?;
     let owner = account_record(owner_uid);
-    let home_is_owners_home = owner
-        .as_ref()
-        .and_then(|record| record.home_dir.canonicalize().ok())
-        .is_some_and(|owners| owners == resolved);
+    // The same directory: one file system object, whatever the name. On
+    // macOS `/Users/x` and `/System/Volumes/Data/Users/x` are one directory
+    // through a firmlink, which resolving the links does not unify.
+    let home_is_owners_home = owner.as_ref().is_some_and(|record| {
+        std::fs::metadata(&record.home_dir)
+            .is_ok_and(|owners| owners.dev() == metadata.dev() && owners.ino() == metadata.ino())
+    });
     Ok(HomeFacts {
         owner_uid,
         owner,
@@ -380,6 +423,16 @@ pub fn unix_launch(home: Option<&Path>) -> Result<Launch<UnixRunAs>, AccountRefu
         None => None,
     };
     decide_unix_launch(home, facts.as_ref(), euid)
+}
+
+/// The home the helper's orders that read an account's files work in
+/// ([`decide_unix_account_home`]): the user database's home of the login
+/// account that owns `home`, or why `home` is not one.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn account_home(home: &Path) -> Result<PathBuf, AccountRefusal> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    decide_unix_account_home(home, &home_facts(home)?, euid)
 }
 
 /// Who a program started for a home runs as on this platform.
@@ -893,6 +946,21 @@ pub(crate) fn decide_windows_run_as(
             _ => Err(AccountRefusal::NoHome),
         };
     };
+    let sid = decide_windows_account(home, account)?;
+    if own_sid == Some(sid) {
+        return as_itself();
+    }
+    Ok(WindowsDecision::NeedsSession)
+}
+
+/// Whether `home` is a user account's profile directory: `account` is the
+/// (name, SID) of the profile whose directory it is, `None` when no profile
+/// has it. Returns the account's SID.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decide_windows_account<'a>(
+    home: &Path,
+    account: Option<(&str, &'a [u8])>,
+) -> Result<&'a [u8], AccountRefusal> {
     let (name, sid) = account.ok_or_else(|| AccountRefusal::NoProfile {
         home: home.display().to_string(),
     })?;
@@ -901,10 +969,7 @@ pub(crate) fn decide_windows_run_as(
             account: name.to_string(),
         });
     }
-    if own_sid == Some(sid) {
-        return as_itself();
-    }
-    Ok(WindowsDecision::NeedsSession)
+    Ok(sid)
 }
 
 /// The refusal when no session of the account could be used: the system
@@ -1050,8 +1115,8 @@ pub(crate) fn without_verbatim_prefix(path: &str) -> String {
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    own_start_refusal, process_elevated, run_in_session_captured, spawn_in_session, system_dir,
-    windows_dir, windows_launch, CaptureError, Captured, SessionToken, WindowsRunAs,
+    account_home, own_start_refusal, process_elevated, run_in_session_captured, spawn_in_session,
+    system_dir, windows_dir, windows_launch, CaptureError, Captured, SessionToken, WindowsRunAs,
 };
 
 /// Who a program started for a home runs as on this platform.
@@ -1077,8 +1142,8 @@ pub fn launch_for_home(
 #[cfg(target_os = "windows")]
 mod win {
     use super::{
-        decide_windows_run_as, no_session_refusal, pick_session, AccountRefusal, Launch,
-        SessionCandidate, StartKind, WindowsDecision,
+        decide_windows_account, decide_windows_run_as, no_session_refusal, pick_session,
+        AccountRefusal, Launch, SessionCandidate, StartKind, WindowsDecision,
     };
     use std::ffi::{c_void, OsStr};
     use std::io::{Read, Write};
@@ -1210,6 +1275,24 @@ mod win {
         let sid = profile_sid_bytes(&account.sid)?;
         let profile = crate::runner_cli::profile_path_from_sid(&account.sid)?;
         Some((account.qualified_name(), sid, profile))
+    }
+
+    /// The home the helper's orders that read an account's files work in:
+    /// the profile list's directory of the user account whose profile `home`
+    /// is, or why it is not one. No session is needed: nothing is started.
+    pub fn account_home(home: &Path) -> Result<PathBuf, AccountRefusal> {
+        let account = account_for_home(home);
+        decide_windows_account(
+            home,
+            account
+                .as_ref()
+                .map(|(name, sid, _)| (name.as_str(), sid.as_slice())),
+        )?;
+        account
+            .map(|(_, _, profile)| profile)
+            .ok_or_else(|| AccountRefusal::NoProfile {
+                home: home.display().to_string(),
+            })
     }
 
     /// Whether this process runs elevated while UAC is on: its token's
@@ -2357,6 +2440,160 @@ mod tests {
         assert_eq!(launch.home, Some(PathBuf::from(RESOLVED)));
         // No home given: none to use.
         assert_eq!(decide_unix_launch(None, None, USER).unwrap().home, None);
+    }
+
+    #[test]
+    fn a_read_for_an_account_takes_the_records_home_only() {
+        let alice = record(USER, "alice", "/home/alice");
+        let given = Path::new("/given/path");
+        // Root: the login account's home, as the record names it.
+        assert_eq!(
+            decide_unix_account_home(given, &facts(USER, Some(alice.clone()), true), 0),
+            Ok(PathBuf::from("/home/alice"))
+        );
+        // Root: another directory of the account, a system account's home, a
+        // home root owns, a directory no account owns.
+        assert_eq!(
+            decide_unix_account_home(given, &facts(USER, Some(alice.clone()), false), 0),
+            Err(AccountRefusal::NotTheAccountsHome {
+                home: "/given/path".into(),
+                account: "alice".into()
+            })
+        );
+        assert_eq!(
+            decide_unix_account_home(
+                given,
+                &facts(1, Some(record(1, "daemon", "/given/path")), true),
+                0
+            ),
+            Err(AccountRefusal::SystemAccount {
+                account: "daemon".into()
+            })
+        );
+        assert_eq!(
+            decide_unix_account_home(
+                given,
+                &facts(0, Some(record(0, "root", "/given/path")), true),
+                0
+            ),
+            Err(AccountRefusal::HomeOwnedByRoot {
+                home: "/given/path".into()
+            })
+        );
+        assert_eq!(
+            decide_unix_account_home(given, &facts(USER, None, false), 0),
+            Err(AccountRefusal::NoAccountForOwner {
+                home: "/given/path".into(),
+                uid: USER
+            })
+        );
+        // A process that is not root: its own account's home only. A
+        // directory it owns is not its home, though it may start a program
+        // there for itself.
+        assert_eq!(
+            decide_unix_account_home(given, &facts(USER, Some(alice.clone()), true), USER),
+            Ok(PathBuf::from("/home/alice"))
+        );
+        assert!(decide_unix_launch(
+            Some(given),
+            Some(&facts(USER, Some(alice.clone()), false)),
+            USER
+        )
+        .is_ok());
+        assert_eq!(
+            decide_unix_account_home(given, &facts(USER, Some(alice.clone()), false), USER),
+            Err(AccountRefusal::NotTheAccountsHome {
+                home: "/given/path".into(),
+                account: "alice".into()
+            })
+        );
+        assert_eq!(
+            decide_unix_account_home(given, &facts(USER, Some(alice), true), USER + 1),
+            Err(AccountRefusal::AnotherAccount {
+                home: "/given/path".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_windows_read_for_an_account_takes_a_user_profile_only() {
+        let alice = sid(5, &[21, 1, 2, 3, 1001]);
+        let system = sid(5, &[18]);
+        let home = Path::new(r"C:\Users\alice");
+        assert_eq!(
+            decide_windows_account(home, Some((r"HOST\alice", alice.as_slice()))),
+            Ok(alice.as_slice())
+        );
+        assert_eq!(
+            decide_windows_account(home, Some((r"NT AUTHORITY\SYSTEM", system.as_slice()))),
+            Err(AccountRefusal::NotUserAccount {
+                account: r"NT AUTHORITY\SYSTEM".into()
+            })
+        );
+        assert_eq!(
+            decide_windows_account(Path::new(r"C:\tmp"), None),
+            Err(AccountRefusal::NoProfile {
+                home: r"C:\tmp".into()
+            })
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_system_reads_take_this_accounts_home_and_refuse_a_directory_it_made() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = account_home(dir.path()).unwrap_err();
+        if euid == 0 {
+            assert!(
+                matches!(refusal, AccountRefusal::HomeOwnedByRoot { .. }),
+                "{refusal}"
+            );
+        } else {
+            assert!(
+                matches!(refusal, AccountRefusal::NotTheAccountsHome { .. }),
+                "{refusal}"
+            );
+        }
+        let Some(own) = account_record(euid) else {
+            return;
+        };
+        if !own.home_dir.is_dir() {
+            return;
+        }
+        let decided = account_home(&own.home_dir);
+        if euid == 0 {
+            assert!(matches!(
+                decided,
+                Err(AccountRefusal::HomeOwnedByRoot { .. })
+            ));
+        } else {
+            assert_eq!(decided, Ok(own.home_dir.clone()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_data_volume_path_of_a_home_is_the_same_home() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let Some(own) = account_record(euid) else {
+            return;
+        };
+        let data = Path::new("/System/Volumes/Data")
+            .join(own.home_dir.strip_prefix("/").unwrap_or(&own.home_dir));
+        if euid == 0 || !data.is_dir() {
+            return;
+        }
+        // Resolving the links does not unify the two names...
+        assert_ne!(
+            data.canonicalize().unwrap(),
+            own.home_dir.canonicalize().unwrap()
+        );
+        // ...the directory's identity does.
+        assert!(home_facts(&data).unwrap().home_is_owners_home);
+        assert_eq!(account_home(&data), Ok(own.home_dir.clone()));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

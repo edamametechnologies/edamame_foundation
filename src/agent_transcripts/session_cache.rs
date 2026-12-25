@@ -117,8 +117,15 @@ struct Entry {
 /// every tick.
 const OVERSIZED_REBUILD_INTERVAL: Duration = Duration::from_secs(600);
 
+/// Files kept as holding no session.
+const MAX_ABSENT: usize = 1024;
+
 struct LruCache {
     map: HashMap<String, Entry>,
+    /// Files read and found to hold no session (a sub-agent's document, a
+    /// conversation taken over and never continued), by cache key, and when:
+    /// each is read again when it changes, as a session is.
+    absent: HashMap<String, Instant>,
     /// `(file mtime, insertion tick) -> key`, so the entry backing the OLDEST
     /// transcript file is `order.iter().next()` and goes first.
     order: BTreeMap<(u128, u64), String>,
@@ -131,6 +138,7 @@ impl LruCache {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            absent: HashMap::new(),
             order: BTreeMap::new(),
             total_bytes: 0,
             capacity_bytes: cache_capacity_bytes(),
@@ -158,6 +166,19 @@ impl LruCache {
             return None;
         }
         Some(entry.session.clone())
+    }
+
+    fn note_absent(&mut self, key: String) {
+        if self.absent.len() >= MAX_ABSENT {
+            self.absent.clear();
+        }
+        self.absent.insert(key, Instant::now());
+    }
+
+    fn is_absent(&self, key: &str, max_age: Option<Duration>) -> bool {
+        self.absent
+            .get(key)
+            .is_some_and(|read_at| max_age.is_none_or(|max_age| read_at.elapsed() < max_age))
     }
 
     fn insert(
@@ -247,16 +268,17 @@ pub(crate) fn cache_total_bytes() -> usize {
 /// `workspace_hint` for Desktop/OpenClaw) change so stale entries rebuild.
 const SESSION_CACHE_SCHEMA: u8 = 2;
 
-fn cache_key(path: &Path, mtime_nanos: u128, len: u64, is_jsonl: bool) -> String {
+fn cache_key(path: &Path, mtime_nanos: u128, len: u64, is_jsonl: bool, companion: &str) -> String {
     // Unit-separator joins so no field value can collide across boundaries.
     format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
         path.to_string_lossy(),
         mtime_nanos,
         len,
         is_jsonl as u8,
         SESSION_CACHE_SCHEMA,
-        crate::agent_visibility_params::params_signature()
+        crate::agent_visibility_params::params_signature(),
+        companion
     )
 }
 
@@ -307,6 +329,67 @@ pub(crate) fn get_or_build_session<F>(
 where
     F: FnOnce(ParsedTranscript) -> CollectedRawSession,
 {
+    cached_session(path, is_jsonl, "", || {
+        let Ok(raw_text) = super::read_transcript_for_session(path) else {
+            return BuiltSession::unreadable();
+        };
+        let parsed = if is_jsonl {
+            parse_jsonl_transcript(&raw_text)
+        } else {
+            parse_txt_transcript(&raw_text)
+        };
+        let mut session = build(parsed);
+        // Everything derivable from the file is derived here, once, and cached
+        // with the session -- see `finish_session`.
+        super::finish_session(&mut session);
+        BuiltSession::whole(Some(session))
+    })
+}
+
+/// How far a file was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileRead {
+    /// To its end: what it gave stands until the file changes, and is kept.
+    Whole,
+    /// To a point it could not be read past, as when it is being written.
+    /// What it gave is used once and not kept.
+    Partial,
+    /// Not at all.
+    Unreadable,
+}
+
+/// What reading a file gave: its session, or none when it holds none.
+pub(crate) struct BuiltSession {
+    pub session: Option<CollectedRawSession>,
+    pub read: FileRead,
+}
+
+impl BuiltSession {
+    pub fn whole(session: Option<CollectedRawSession>) -> Self {
+        Self {
+            session,
+            read: FileRead::Whole,
+        }
+    }
+
+    pub fn unreadable() -> Self {
+        Self {
+            session: None,
+            read: FileRead::Unreadable,
+        }
+    }
+}
+
+/// [`get_or_build_session`] for an adapter that reads the file itself and
+/// returns a session with its derived fields set. `companion` names the state
+/// of the other files the session is built from (Cline's manifest): a change
+/// there rebuilds the session as a change of `path` does.
+pub(crate) fn cached_session(
+    path: &Path,
+    is_jsonl: bool,
+    companion: &str,
+    produce: impl FnOnce() -> BuiltSession,
+) -> Option<CollectedRawSession> {
     let keyed = std::fs::metadata(path).ok().and_then(|meta| {
         let len = meta.len();
         let mtime_nanos = meta
@@ -323,7 +406,7 @@ where
             ));
         }
         Some((
-            cache_key(path, mtime_nanos, len, is_jsonl),
+            cache_key(path, mtime_nanos, len, is_jsonl, companion),
             None,
             mtime_nanos,
         ))
@@ -334,22 +417,30 @@ where
 
     if let Some(key) = key.as_ref() {
         // Take the Arc under the lock, then copy the payload after releasing it.
-        let hit = with_cache(|cache| cache.get_fresh(key, max_age)).flatten();
-        if let Some(arc) = hit {
-            return Some((*arc).clone());
+        let hit = with_cache(|cache| {
+            if cache.is_absent(key, max_age) {
+                return Some(None);
+            }
+            cache.get_fresh(key, max_age).map(Some)
+        })
+        .flatten();
+        match hit {
+            Some(Some(arc)) => return Some((*arc).clone()),
+            Some(None) => return None,
+            None => {}
         }
     }
 
-    let raw_text = super::read_transcript_for_session(path).ok()?;
-    let parsed = if is_jsonl {
-        parse_jsonl_transcript(&raw_text)
-    } else {
-        parse_txt_transcript(&raw_text)
+    let BuiltSession { session, read } = produce();
+    let mut key = key.filter(|_| read == FileRead::Whole);
+    let Some(session) = session else {
+        let _ = with_cache(|cache| {
+            if let Some(key) = key.take() {
+                cache.note_absent(key);
+            }
+        });
+        return None;
     };
-    let mut session = build(parsed);
-    // Everything derivable from the file is derived here, once, and cached
-    // with the session -- see `finish_session`.
-    super::finish_session(&mut session);
 
     if let Some(key) = key {
         let bytes = estimate_bytes(&session);
@@ -496,6 +587,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file that holds no session is read once, and again when it changes.
+    /// One read to a point it could not be read past is read every time.
+    #[test]
+    fn a_file_without_a_session_is_read_again_only_when_it_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("edamame_session_cache_none_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_file(&dir, "n.json", "{}");
+        let reads = std::cell::Cell::new(0);
+        let collect = |read: FileRead| {
+            let session = cached_session(&path, false, "", || {
+                reads.set(reads.get() + 1);
+                BuiltSession {
+                    session: None,
+                    read,
+                }
+            });
+            assert!(session.is_none());
+            reads.get()
+        };
+        assert_eq!(collect(FileRead::Partial), 1);
+        assert_eq!(collect(FileRead::Unreadable), 2);
+        assert_eq!(collect(FileRead::Whole), 3);
+        assert_eq!(collect(FileRead::Whole), 3);
+        write_file(&dir, "n.json", "{\"messages\":[]}");
+        assert_eq!(collect(FileRead::Whole), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A transcript over the read cap that keeps growing (the operator's
     /// current long session) is served from the cache until the rebuild
     /// interval has passed, not rebuilt on every append.
@@ -619,17 +739,22 @@ mod tests {
     #[ignore]
     fn session_cache_real_home_window_switch() {
         let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap();
-        use super::super::{claude_code, claude_desktop, codex, cursor, hermes, openclaw};
+        use super::super::{
+            claude_code, claude_desktop, cline, codex, cursor, hermes, openclaw, paseo, pi,
+        };
         let agents: [(
             &str,
             fn(&Path, &super::super::CollectOptions) -> anyhow::Result<super::super::CollectResult>,
-        ); 6] = [
+        ); 9] = [
             ("claude_code", claude_code::collect),
             ("cursor", cursor::collect),
             ("codex", codex::collect),
             ("openclaw", openclaw::collect),
             ("hermes", hermes::collect),
             ("claude_desktop", claude_desktop::collect),
+            ("cline", cline::collect),
+            ("paseo", paseo::collect),
+            ("pi", pi::collect),
         ];
         for window in [20160u64, 20160, 4320, 1440] {
             let options = super::super::CollectOptions {

@@ -7,6 +7,8 @@ use tracing::warn;
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const EXPECTED_SCHEMA_VERSION: u32 = 1;
+/// Largest registry file read.
+const MAX_REGISTRY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 // This crate owns the canonical registry; agent_security is frozen and no
 // longer receives registry updates.
 const DEFAULT_REGISTRY_URL: &str =
@@ -17,6 +19,28 @@ pub struct SupportedAgentsIndex {
     pub schema_version: u32,
     pub default_agent_type: String,
     pub agents: Vec<SupportedAgentDefinition>,
+    /// Agents added since 2.4.0. A client takes those it has a transcript
+    /// adapter for and skips the others. Clients up to 2.3.5 do not read this
+    /// list: they take every entry of `agents`, adapter or not, and would
+    /// show an agent that is installed as not detected.
+    pub agents_since_2_4_0: Vec<SupportedAgentDefinition>,
+}
+
+impl SupportedAgentsIndex {
+    /// The agents this build supports, as one list in display order.
+    fn for_this_build(mut self) -> Self {
+        for agent in std::mem::take(&mut self.agents_since_2_4_0) {
+            let known = self
+                .agents
+                .iter()
+                .any(|listed| listed.agent_type == agent.agent_type);
+            if !known && crate::agent_transcripts::has_adapter(&agent.agent_type) {
+                self.agents.push(agent);
+            }
+        }
+        self.agents.sort_by_key(|agent| agent.sort_order);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +79,22 @@ pub struct AgentInstallLayout {
     pub state_kind: String,
     pub state_slug: Option<String>,
     pub bundle_icon_relpath: Option<String>,
+}
+
+impl AgentInstallLayout {
+    /// The layout of an agent EDAMAME ships no plugin for: nothing is
+    /// installed, so no path resolves.
+    fn none() -> Self {
+        Self {
+            install_base: "none".to_string(),
+            install_relative_path: String::new(),
+            config_kind: "none".to_string(),
+            config_slug: None,
+            state_kind: "none".to_string(),
+            state_slug: None,
+            bundle_icon_relpath: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,8 +204,10 @@ impl SupportedAgentDefinition {
     ///
     /// Keyed on `agent_type` and mirrors the per-agent real-path knowledge in
     /// [`resolve_global_mcp_configs`]. Honors `CODEX_HOME` / `HERMES_HOME`
-    /// overrides for parity with the MCP-config resolver. Returns `None` for
-    /// agents with no stable instruction dot-dir.
+    /// overrides for parity with the MCP-config resolver, `CLINE_DIR` and
+    /// `PI_CODING_AGENT_DIR` with their transcript adapters. Returns `None`
+    /// for agents with no stable instruction dot-dir (Paseo: `~/.paseo` holds
+    /// its daemon's state and keys, no instruction of its own).
     pub fn resolve_instruction_root_with_home(&self, home: &Path) -> Option<PathBuf> {
         match self.agent_type.as_str() {
             "cursor" => Some(home.join(".cursor")),
@@ -173,6 +215,8 @@ impl SupportedAgentDefinition {
             "codex" => Some(agent_home_env("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))),
             "hermes" => Some(agent_home_env("HERMES_HOME").unwrap_or_else(|| home.join(".hermes"))),
             "openclaw" => Some(home.join(".openclaw")),
+            "cline" => Some(crate::agent_transcripts::cline::cline_dir(home)),
+            "pi" => Some(crate::agent_transcripts::pi::agent_dir(home)),
             // Claude Desktop is a GUI app whose instruction surface (when
             // present) lives under its platform app-support dir, not a dot-dir
             // shared with Claude Code -- keeping it distinct avoids falsely
@@ -218,7 +262,17 @@ impl SupportedAgentDefinition {
     /// On-disk markers consulted by [`detect_host_install_with_home`]: the
     /// agent's own instruction / config root, then its global MCP config files.
     /// Home-relative only, so discovery stays hermetic under tests.
+    ///
+    /// Cline, Pi and Paseo name the files the product itself writes instead:
+    /// installers of skills fill `~/.cline/skills` and `~/.pi/agent/skills`
+    /// for whichever agent may come, so the root alone is no sign of either.
     pub fn host_install_markers(&self, home: &Path) -> Vec<PathBuf> {
+        match self.agent_type.as_str() {
+            "cline" => return crate::agent_transcripts::cline::install_markers(home),
+            "paseo" => return crate::agent_transcripts::paseo::install_markers(home),
+            "pi" => return crate::agent_transcripts::pi::install_markers(home),
+            _ => {}
+        }
         let mut markers = Vec::new();
         if let Some(root) = self.resolve_instruction_root_with_home(home) {
             markers.push(root);
@@ -309,6 +363,12 @@ impl SupportedAgentDefinition {
                             }
                         }
                     }
+                }
+                "cline_mcp_settings" => {
+                    paths.extend(crate::agent_transcripts::cline::mcp_settings_files(home));
+                }
+                "pi_mcp_json" => {
+                    paths.push(crate::agent_transcripts::pi::agent_dir(home).join("mcp.json"));
                 }
                 _ => {}
             }
@@ -539,16 +599,15 @@ fn fetch_remote_registry(url: &str) -> Option<LoadedSupportedAgents> {
     };
 
     match serde_json::from_str::<SupportedAgentsIndex>(&body) {
-        Ok(mut index) => {
+        Ok(index) => {
             if index.schema_version != EXPECTED_SCHEMA_VERSION {
                 warn!(
                     "Supported-agent registry from {} has schema_version {} (expected {}); fields may be misinterpreted",
                     url, index.schema_version, EXPECTED_SCHEMA_VERSION
                 );
             }
-            index.agents.sort_by_key(|agent| agent.sort_order);
             Some(LoadedSupportedAgents {
-                index,
+                index: index.for_this_build(),
                 registry_dir: None,
                 source: url.to_string(),
             })
@@ -564,17 +623,16 @@ fn fetch_remote_registry(url: &str) -> Option<LoadedSupportedAgents> {
 }
 
 fn read_registry_from_path(path: &Path) -> anyhow::Result<LoadedSupportedAgents> {
-    let content = std::fs::read_to_string(path)?;
-    let mut index: SupportedAgentsIndex = serde_json::from_str(&content)?;
+    let content = crate::regular_file::read_to_string(path, MAX_REGISTRY_FILE_BYTES)?;
+    let index: SupportedAgentsIndex = serde_json::from_str(&content)?;
     if index.schema_version != EXPECTED_SCHEMA_VERSION {
         warn!(
             "Supported-agent registry from {} has schema_version {} (expected {}); fields may be misinterpreted",
             path.display(), index.schema_version, EXPECTED_SCHEMA_VERSION
         );
     }
-    index.agents.sort_by_key(|agent| agent.sort_order);
     Ok(LoadedSupportedAgents {
-        index,
+        index: index.for_this_build(),
         registry_dir: path.parent().map(Path::to_path_buf),
         source: path.display().to_string(),
     })
@@ -616,7 +674,16 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn builtin_supported_agents() -> LoadedSupportedAgents {
-    let mut index = SupportedAgentsIndex {
+    LoadedSupportedAgents {
+        index: builtin_index().for_this_build(),
+        registry_dir: None,
+        source: "builtin".to_string(),
+    }
+}
+
+/// The registry as published, built into this client.
+fn builtin_index() -> SupportedAgentsIndex {
+    SupportedAgentsIndex {
         schema_version: 1,
         default_agent_type: "openclaw".to_string(),
         agents: vec![
@@ -829,12 +896,56 @@ fn builtin_supported_agents() -> LoadedSupportedAgents {
                 registry_icon_relpath: Some("openclaw/icon.svg".to_string()),
             },
         ],
-    };
-    index.agents.sort_by_key(|agent| agent.sort_order);
-    LoadedSupportedAgents {
-        index,
-        registry_dir: None,
-        source: "builtin".to_string(),
+        agents_since_2_4_0: vec![
+            SupportedAgentDefinition {
+                agent_type: "cline".to_string(),
+                display_name: "Cline".to_string(),
+                description: "Cline (CLI and VS Code extension), read by the host-side transcript observer. No plugin.".to_string(),
+                repo_name: String::new(),
+                strategy_kind: "observer_only".to_string(),
+                sort_order: 50,
+                requires_workspace_arg: false,
+                repo_scripts: AgentRepoScripts::default(),
+                install_layout: AgentInstallLayout::none(),
+                mcp: Some(AgentMcpConfig {
+                    server_key: "edamame".to_string(),
+                    config_targets: vec!["cline_mcp_settings".to_string()],
+                }),
+                e2e: None,
+                registry_icon_relpath: Some("cline/icon.svg".to_string()),
+            },
+            SupportedAgentDefinition {
+                agent_type: "paseo".to_string(),
+                display_name: "Paseo".to_string(),
+                description: "Paseo, an orchestrator of coding agents, detected on disk. The sessions it runs are read in the store of the agent that ran them. No plugin.".to_string(),
+                repo_name: String::new(),
+                strategy_kind: "observer_only".to_string(),
+                sort_order: 60,
+                requires_workspace_arg: false,
+                repo_scripts: AgentRepoScripts::default(),
+                install_layout: AgentInstallLayout::none(),
+                mcp: None,
+                e2e: None,
+                registry_icon_relpath: Some("paseo/icon.svg".to_string()),
+            },
+            SupportedAgentDefinition {
+                agent_type: "pi".to_string(),
+                display_name: "Pi".to_string(),
+                description: "Pi coding agent, read by the host-side transcript observer. No plugin.".to_string(),
+                repo_name: String::new(),
+                strategy_kind: "observer_only".to_string(),
+                sort_order: 70,
+                requires_workspace_arg: false,
+                repo_scripts: AgentRepoScripts::default(),
+                install_layout: AgentInstallLayout::none(),
+                mcp: Some(AgentMcpConfig {
+                    server_key: "edamame".to_string(),
+                    config_targets: vec!["pi_mcp_json".to_string()],
+                }),
+                e2e: None,
+                registry_icon_relpath: Some("pi/icon.svg".to_string()),
+            },
+        ],
     }
 }
 
@@ -938,5 +1049,207 @@ mod tests {
         assert!(instruction_root_is_fleet_workspace("hermes"));
         assert_eq!(fleet_workspace_display_name("hermes"), Some("Hermes"));
         assert!(!instruction_root_is_fleet_workspace("cursor"));
+    }
+
+    /// The file every client downloads and the copy built into this one are
+    /// the same registry, but for the plugin scripts of the first six: the
+    /// file has carried none since plugins are no longer installed from the
+    /// app.
+    #[test]
+    fn the_index_file_and_the_built_in_copy_are_the_same() {
+        let file: SupportedAgentsIndex =
+            serde_json::from_str(include_str!("../supported_agents/index.json")).unwrap();
+        let [file, built_in] = [file, builtin_index()].map(|index| {
+            let mut index = serde_json::to_value(index).unwrap();
+            for agent in index["agents"].as_array_mut().unwrap() {
+                agent.as_object_mut().unwrap().remove("repo_scripts");
+            }
+            index
+        });
+        assert_eq!(file, built_in);
+    }
+
+    /// What released clients read is the list of six they were built with:
+    /// they have no adapter for the others, and would show an installed Cline
+    /// as not detected.
+    #[test]
+    fn released_clients_read_the_agents_they_know() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../supported_agents/index.json")).unwrap();
+        let types = |list: &str| -> Vec<String> {
+            file[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|agent| agent["agent_type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            types("agents"),
+            [
+                "cursor",
+                "claude_code",
+                "claude_desktop",
+                "codex",
+                "hermes",
+                "openclaw"
+            ]
+        );
+        assert_eq!(types("agents_since_2_4_0"), ["cline", "paseo", "pi"]);
+    }
+
+    /// This client takes the newer agents it has an adapter for, and skips
+    /// one that a later version adds.
+    #[test]
+    fn a_newer_agent_is_taken_when_this_build_reads_its_store() {
+        let mut index = builtin_index();
+        let mut unknown = index.agents_since_2_4_0[0].clone();
+        unknown.agent_type = "an_agent_of_the_future".to_string();
+        index.agents_since_2_4_0.push(unknown);
+        // An entry of both lists is one agent.
+        let listed_twice = index.agents_since_2_4_0[0].clone();
+        index.agents.push(listed_twice);
+        let types: Vec<String> = index
+            .for_this_build()
+            .agents
+            .into_iter()
+            .map(|agent| agent.agent_type)
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "cursor",
+                "claude_code",
+                "claude_desktop",
+                "codex",
+                "hermes",
+                "openclaw",
+                "cline",
+                "paseo",
+                "pi"
+            ]
+        );
+    }
+
+    /// An agent without a plugin says so: no repository, no script to run, no
+    /// path anything would be installed at.
+    #[test]
+    fn an_agent_without_a_plugin_offers_none() {
+        let home = Path::new("/home/me");
+        for agent_type in ["cline", "paseo", "pi"] {
+            let agent = find_supported_agent(agent_type).expect(agent_type);
+            assert_eq!(agent.strategy_kind, "observer_only", "{agent_type}");
+            assert!(agent.repo_name.is_empty(), "{agent_type}");
+            assert_eq!(agent.install_script_relpath(), None, "{agent_type}");
+            assert_eq!(agent.uninstall_script_relpath(), None, "{agent_type}");
+            assert_eq!(
+                fleet_workspace_display_name(agent_type),
+                None,
+                "{agent_type}"
+            );
+            assert!(agent.e2e.is_none(), "{agent_type}");
+            // Its instructions and MCP servers are still looked for.
+            let root = agent.resolve_instruction_root_with_home(home);
+            assert_eq!(root.is_none(), agent_type == "paseo");
+            assert_eq!(
+                agent.resolve_global_mcp_configs(home).is_empty(),
+                agent_type == "paseo"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn installs_are_told_by_what_the_product_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let installed = |agent_type: &str| {
+            find_supported_agent(agent_type)
+                .unwrap()
+                .host_install_markers(home)
+                .iter()
+                .any(|marker| marker.exists())
+        };
+        // What an installer of skills leaves for any agent.
+        for dir in [".cline/skills/x", ".pi/agent/skills/x", ".paseo"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for agent_type in ["cline", "paseo", "pi"] {
+            assert!(!installed(agent_type), "{agent_type}");
+        }
+        for (agent_type, dir) in [
+            ("cline", ".cline/data/sessions"),
+            ("pi", ".pi/agent/sessions"),
+            ("paseo", ".paseo/agents"),
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            assert!(installed(agent_type), "{agent_type}");
+        }
+    }
+
+    /// Each supported agent has its check in the three desktop models, in
+    /// both languages, graded like the others.
+    #[test]
+    fn every_agent_has_its_unsecured_check_in_the_desktop_models() {
+        for (os, model) in [
+            (
+                "macOS",
+                crate::threat_metrics_macos::THREAT_METRICS_MACOS.as_str(),
+            ),
+            (
+                "Windows",
+                crate::threat_metrics_windows::THREAT_METRICS_WINDOWS.as_str(),
+            ),
+            (
+                "Linux",
+                crate::threat_metrics_linux::THREAT_METRICS_LINUX.as_str(),
+            ),
+        ] {
+            let model: serde_json::Value = serde_json::from_str(model).expect("a threat model");
+            let checks: std::collections::BTreeMap<&str, &serde_json::Value> = model["metrics"]
+                .as_array()
+                .expect("metrics")
+                .iter()
+                .map(|metric| (metric["name"].as_str().unwrap_or(""), metric))
+                .collect();
+            let sibling = checks["unsecured_cursor"];
+            for agent in builtin_supported_agents().index.agents {
+                let name = format!("unsecured_{}", agent.agent_type);
+                let check = checks
+                    .get(name.as_str())
+                    .unwrap_or_else(|| panic!("{os} has no {name}"));
+                assert_eq!(check["severity"], sibling["severity"], "{os} {name}");
+                assert_eq!(check["tags"], sibling["tags"], "{os} {name}");
+                assert_eq!(check["implementation"]["target"], name.as_str(), "{os}");
+                let locales: Vec<&str> = check["description"]
+                    .as_array()
+                    .expect("texts")
+                    .iter()
+                    .filter_map(|text| text["locale"].as_str())
+                    .collect();
+                assert_eq!(locales, ["EN", "FR"], "{os} {name}");
+            }
+            let checked = checks
+                .keys()
+                .filter(|name| name.starts_with("unsecured_"))
+                .count();
+            assert_eq!(
+                checked,
+                builtin_supported_agents().index.agents.len(),
+                "{os}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_regular_file_is_no_registry() {
+        use crate::regular_file::testing::{answers, put_a_pipe_at};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.json");
+        put_a_pipe_at(&path);
+        assert!(answers("a registry", move || {
+            read_registry_from_path(&path).is_err()
+        }));
     }
 }

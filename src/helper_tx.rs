@@ -97,6 +97,42 @@ pub const SIZE_ONLY_TRACE_UTILITY_ORDERS: &[&str] = &["store_writers_since"];
 /// parse.
 pub const BUDGETED_REPLY_ARG: &str = "budgeted";
 
+/// The largest request the helper decodes and the core sends. The helper
+/// buffers a whole message before it decodes it.
+///
+/// The bound is the largest request with a margin, not 4 MiB.
+/// The largest requests are path lists, and the secret-content scan's is not
+/// capped by count: the file events of the tick (at most the store's 10,000,
+/// `flodbadd::fim_events::FIM_MAX_EVENTS`) plus the open files of the
+/// sessions' processes (at most 100 a process,
+/// `flodbadd::open_files::MAX_OPEN_FILES`, for up to the 1,024 processes the
+/// open-file order takes). At an average path of 200 bytes that is about
+/// 22 MB of JSON; 4 MiB holds about 20,000 paths, which a busy host reaches,
+/// and an order the helper refuses degrades every tick that sends it. The
+/// other lists are capped (512 dev-tree paths, 512 binaries, 1,024 pids);
+/// the capture policy carries whatever whitelists and blacklists the
+/// operator set. 64 MiB keeps three times that worst path list. The orders
+/// of one connection have limits of their own
+/// ([`HELPER_ORDERS_PER_CONNECTION`], [`HELPER_STREAMS_PER_CONNECTION`]).
+pub const HELPER_REQUEST_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// The orders the helper runs at once for one connection; the others
+/// wait for a slot, they are not refused. A core awaits one order at
+/// a time in each of its tasks that reach the helper (about fifteen
+/// periodic tasks, the agentic ticks, the LAN scan's interfaces) and in each
+/// app request it serves, and it fans out over no list of orders: 32 is
+/// about twice its peak. A second account's core has its own connection.
+pub const HELPER_ORDERS_PER_CONNECTION: usize = 32;
+
+/// The HTTP/2 streams one connection may hold open: twice
+/// [`HELPER_ORDERS_PER_CONNECTION`], so the waiting orders are bounded too.
+/// A client above it waits for a stream to close.
+pub const HELPER_STREAMS_PER_CONNECTION: u32 = 64;
+
+/// The largest reply the core decodes and the helper sends: the session
+/// list of a busy host is the largest (tens of thousands of sessions).
+pub const HELPER_REPLY_MAX_BYTES: usize = 1000 * 1024 * 1024;
+
 // Version
 pub static CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -152,7 +188,13 @@ async fn connect_channel(tls: ClientTlsConfig, target: &'static str) -> Result<C
         .keep_alive_timeout(Duration::from_secs(120))
         .keep_alive_while_idle(true);
 
-    let channel = timeout(Duration::from_secs(120), endpoint.connect()).await??;
+    // A helper whose places are full closes a connection it has no place
+    // for before the handshake: tried again a moment apart, a few times.
+    let channel = timeout(
+        Duration::from_secs(120),
+        crate::pre_handshake::connect_retrying(|| endpoint.connect()),
+    )
+    .await??;
     Ok(channel)
 }
 
@@ -295,10 +337,15 @@ async fn helper_run(
 
     match result {
         Ok(output) => Ok(output),
-        Err(first_err) => {
+        // The helper answered over the channel, or the call ran out of time
+        // on a connection whose keepalive was answered: the channel works,
+        // asking again gets the same answer, and a fresh connection is one
+        // more accept the helper may have no place for.
+        Err(failure) if !failure.channel_in_doubt => Err(failure.error),
+        Err(failure) => {
             warn!(
                 "gRPC call {} / {} failed on cached channel, retrying with fresh connection: {}",
-                ordertype, subordertype, first_err
+                ordertype, subordertype, failure.error
             );
             invalidate_channel_cache();
             helper_run_with_channel(
@@ -313,8 +360,33 @@ async fn helper_run(
                 target,
             )
             .await
+            .map_err(|failure| failure.error)
         }
     }
+}
+
+/// A call over the cached channel that failed, and whether the failure puts
+/// the channel in doubt.
+struct CallFailure {
+    error: anyhow::Error,
+    /// No answer came over the channel (it could not be built, the
+    /// connection broke or was refused, a status tonic derived from a
+    /// transport or HTTP/2 error): a fresh connection may succeed. A status
+    /// the helper (or the codec at either end) returned, and the call's own
+    /// timeout, leave the channel as it is.
+    channel_in_doubt: bool,
+}
+
+/// Whether a status put the channel in doubt: one tonic derived from a
+/// transport or HTTP/2 error (it keeps that error as its source), or a code
+/// that says the call did not reach the service. Any other status came back
+/// over the channel.
+fn status_puts_channel_in_doubt(status: &tonic::Status) -> bool {
+    std::error::Error::source(status).is_some()
+        || matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::Cancelled
+        )
 }
 
 /// The error for a request the helper failed: the message callers have always
@@ -359,12 +431,17 @@ async fn helper_run_with_channel(
     client_pem: &str,
     client_key: &str,
     target: &'static str,
-) -> Result<String> {
-    let channel = get_or_create_channel(ca_pem, client_pem, client_key, target).await?;
+) -> std::result::Result<String, CallFailure> {
+    let channel = get_or_create_channel(ca_pem, client_pem, client_key, target)
+        .await
+        .map_err(|error| CallFailure {
+            error,
+            channel_in_doubt: true,
+        })?;
 
     let mut client = EdamameHelperClient::new(channel)
-        .max_decoding_message_size(1000 * 1024 * 1024)
-        .max_encoding_message_size(1000 * 1024 * 1024);
+        .max_decoding_message_size(HELPER_REPLY_MAX_BYTES)
+        .max_encoding_message_size(HELPER_REQUEST_MAX_BYTES);
 
     let request = tonic::Request::new(HelperRequest {
         ordertype: ordertype.to_owned(),
@@ -377,13 +454,23 @@ async fn helper_run_with_channel(
 
     let response = match timeout(Duration::from_secs(180), client.execute(request)).await {
         Ok(Ok(response)) => response,
-        Ok(Err(status)) => return Err(helper_status_error(ordertype, subordertype, status)),
+        Ok(Err(status)) => {
+            return Err(CallFailure {
+                channel_in_doubt: status_puts_channel_in_doubt(&status),
+                error: helper_status_error(ordertype, subordertype, status),
+            })
+        }
         Err(_) => {
-            return Err(anyhow!(
-                "Timeout sending request {} / {} to helper (180s exceeded)",
-                ordertype,
-                subordertype,
-            ))
+            // The connection's keepalive (30 s, 120 s to answer) would have
+            // broken a dead connection before this: the helper is slow.
+            return Err(CallFailure {
+                error: anyhow!(
+                    "Timeout sending request {} / {} to helper (180s exceeded)",
+                    ordertype,
+                    subordertype,
+                ),
+                channel_in_doubt: false,
+            });
         }
     };
     let output = response.into_inner().output;
@@ -462,12 +549,13 @@ mod tests {
         names
     }
 
-    /// `UTILITY_ORDER_NAMES` is the security boundary that core's
-    /// `helper_utility_order` enforces before dispatch; `helper_rx.rs` is the
-    /// set of orders the helper actually implements. The two MUST be the same
-    /// set: an arm without an allowlist entry is dead code nobody can reach,
-    /// and an allowlist entry without an arm is a runtime "unknown or
-    /// unimplemented utilityorder" error that only shows up in the field.
+    /// `UTILITY_ORDER_NAMES` is the client-side check that core's
+    /// `helper_utility_order` runs before dispatch, so core never sends an
+    /// order the helper does not implement (the arms of the
+    /// `"utilityorder"` match in `helper_rx.rs`). The two MUST be the same
+    /// set: an arm without an allowlist entry is an order core never
+    /// sends, and an allowlist entry without an arm is a runtime "unknown
+    /// or unimplemented utilityorder" error that only shows up in the field.
     #[test]
     fn test_utility_order_allowlist_matches_dispatch() {
         let dispatched = dispatched_utility_order_names();
@@ -565,6 +653,33 @@ mod tests {
             anyhow!("scan_secret_content helper utility timed out after 45s"),
         ] {
             assert!(!helper_answered_with_error(&unanswered), "{unanswered:#}");
+        }
+    }
+
+    /// A status the helper or the codec returned keeps the channel; a
+    /// status derived from a transport error, or one that says the call did
+    /// not reach the service, puts it in doubt (the call is made again on a
+    /// fresh connection).
+    #[test]
+    fn only_a_transport_failure_puts_the_channel_in_doubt() {
+        for answered in [
+            tonic::Status::internal("Order error : unknown or unimplemented utilityorder x"),
+            tonic::Status::internal("Fatal order error : invalid version format"),
+            tonic::Status::unimplemented("no such method"),
+            tonic::Status::resource_exhausted("message too large"),
+            tonic::Status::permission_denied("refused"),
+        ] {
+            assert!(!status_puts_channel_in_doubt(&answered), "{answered:?}");
+        }
+        let mut from_http2 = tonic::Status::internal("h2 protocol error");
+        from_http2.set_source(std::sync::Arc::new(std::io::Error::other("stream reset")));
+        for transport in [
+            from_http2,
+            tonic::Status::unavailable("tcp connect error"),
+            tonic::Status::unknown("transport error"),
+            tonic::Status::cancelled("operation was canceled"),
+        ] {
+            assert!(status_puts_channel_in_doubt(&transport), "{transport:?}");
         }
     }
 
