@@ -1458,9 +1458,17 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
             assert!(result.is_err());
         }
 
-        // Allow tokio's reaper a moment to release any pipe FDs.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let after = count_open_fds();
+        // Allow tokio's reaper a moment to release any pipe FDs. The count is
+        // the whole test process's: the files of tests running beside this one
+        // close within seconds, a leaked pipe never does.
+        let mut after = usize::MAX;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            after = after.min(count_open_fds());
+            if after <= baseline + 5 {
+                break;
+            }
+        }
 
         // A small drift is fine (e.g. tracing log file rotations, runtime queues),
         // but anything close to 2 * 10 = 20 leaked PIPE FDs would indicate regression.
