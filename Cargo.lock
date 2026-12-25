@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#2846029d99a8472d221ea0685d81afa4445e0e35"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b149d2a80524fdd0b60d02b05994838eb65b8983"
 dependencies = [
  "anyhow",
  "arc-swap",
