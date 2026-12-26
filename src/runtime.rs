@@ -25,11 +25,53 @@ static RUNTIME: OnceCell<Runtime> = OnceCell::new();
 /// dominating the host budget.
 const MAX_BLOCKING_THREADS: usize = 128;
 
+/// The most heap arenas glibc may create in this process.
+///
+/// glibc gives threads arenas of their own, up to eight per core, and each
+/// one keeps the memory a burst of work freed in it. With the workers and the
+/// blocking pool above, a posture daemon on 8 cores reached 53 arenas and held
+/// up to three times its live heap. Measured on two copies of one build under
+/// the same load for more than two hours (2026-12-26): with 4 arenas the
+/// lowest resident size over a minute was 630-655 MB against 772-820 MB, for
+/// about 3 % more CPU time.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MAX_HEAP_ARENAS: libc::c_int = 4;
+
+/// Whether the environment already sets glibc's arena limit
+/// (`MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`):
+/// what the operator chose wins over [`MAX_HEAP_ARENAS`].
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn arena_limit_is_set(arena_max: Option<&str>, tunables: Option<&str>) -> bool {
+    arena_max.is_some_and(|value| !value.is_empty())
+        || tunables.is_some_and(|value| value.contains("glibc.malloc.arena_max="))
+}
+
+/// Limit glibc's heap arenas. It has to run before the runtime starts its
+/// threads: glibc settles the limit for good once a process has created more
+/// than eight arenas. Only glibc works this way; musl, macOS, Windows and the
+/// mobile targets have no such setting and need none.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_heap_arenas() {
+    let arena_max = std::env::var("MALLOC_ARENA_MAX").ok();
+    let tunables = std::env::var("GLIBC_TUNABLES").ok();
+    if arena_limit_is_set(arena_max.as_deref(), tunables.as_deref()) {
+        return;
+    }
+    // SAFETY: `mallopt` takes two integers and changes one allocator setting
+    // under glibc's own lock. A refusal (0) leaves the default in place.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, MAX_HEAP_ARENAS);
+    }
+}
+
 /// Initialize the Tokio runtime with edamame-specific settings.
 ///
 /// Call this once at application startup before any async operations.
 pub fn init() {
     let _ = RUNTIME.get_or_init(|| {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        limit_heap_arenas();
+
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder
             .enable_all()
@@ -140,6 +182,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Instant;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_arena_limit_from_the_environment_is_kept() {
+        assert!(!arena_limit_is_set(None, None));
+        assert!(!arena_limit_is_set(Some(""), None));
+        assert!(!arena_limit_is_set(
+            None,
+            Some("glibc.malloc.tcache_count=0")
+        ));
+        assert!(arena_limit_is_set(Some("16"), None));
+        assert!(arena_limit_is_set(
+            None,
+            Some("glibc.malloc.tcache_count=0:glibc.malloc.arena_max=2")
+        ));
+    }
 
     /// A runtime whose every worker is parked in a synchronous sleep for
     /// `wedge`: nothing services the tokio time driver meanwhile.
