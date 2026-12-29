@@ -2115,6 +2115,13 @@ pub struct CveDetectionParamsJSON {
     /// download from the index: an upload to the same host (a publish) does
     /// not.
     pub package_index_download_inbound_ratio: u64,
+    /// Per git host, the hosts of its API a package manager asks which commit
+    /// a repository is at before it fetches it: the git host first, its API
+    /// hosts after it (`github.com`, `api.github.com`: `cargo install --git`,
+    /// 2.4.1). A git host without an entry is not known as a source of
+    /// repositories. Lowercase, compared exactly.
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub git_source_api_hosts: Vec<Vec<String>>,
     /// The registrable domains one service operates under (lowercase host
     /// names, two or more per family): PyPI's index `pypi.org` and its file
     /// host `pythonhosted.org` (FP-DIV-24, 2.3.2). The divergence policy reads
@@ -2367,6 +2374,22 @@ pub struct CveDetectionParamsJSON {
     /// (`site-packages`, `node_modules`), tests they ship included.
     #[serde(deserialize_with = "tolerant::relief")]
     pub measurement_derived_directory_segments: Vec<String>,
+    /// Directory names of the trees a build tool lays out and fills itself,
+    /// its dependencies' checkouts included (`.build`, `deriveddata`): read
+    /// as `measurement_derived_directory_segments` is, from 2.4.1 on.
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub measurement_build_tree_segments: Vec<String>,
+    /// File extensions of what a build or a test run leaves behind (`.o`,
+    /// the compiler's dependency file `.d`, `.log`): a file whose name alone
+    /// reads as a test case (`test_entry_point.o`) and ends in one is an
+    /// output, not a case (2.4.1).
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub measurement_output_filename_suffixes: Vec<String>,
+    /// Directories (`/`-separated, matched anywhere in a path) an agent
+    /// harness keeps the checkouts of its installed plugins in: their tests
+    /// and workflows are their publisher's (2.4.1).
+    #[serde(deserialize_with = "tolerant::relief")]
+    pub measurement_third_party_checkout_roots: Vec<String>,
     /// Words of a declared task that make it measurement work (`test`,
     /// `coverage`, `fixture`, ...): such a task may touch the surface.
     /// Matched as substrings by 2.1.0 and earlier clients ("latest" holds
@@ -2792,6 +2815,8 @@ pub struct CveDetectionParams {
     pub package_index_hosts: HashSet<String>,
     /// `package_index_download_inbound_ratio`, at least one.
     pub package_index_download_inbound_ratio: u64,
+    /// `git_source_api_hosts`, each host lowercased without a trailing dot.
+    pub git_source_api_hosts: Vec<Vec<String>>,
     /// `service_host_families`, each host lowercased without a trailing dot.
     pub service_host_families: Vec<Vec<String>>,
     /// `global_package_roots` as lowercase `/` fragments.
@@ -2890,6 +2915,9 @@ pub struct CveDetectionParams {
     pub measurement_harness_filenames: HashSet<String>,
     pub measurement_harness_directory_paths: Vec<String>,
     pub measurement_derived_directory_segments: HashSet<String>,
+    pub measurement_build_tree_segments: HashSet<String>,
+    pub measurement_output_filename_suffixes: Vec<String>,
+    pub measurement_third_party_checkout_roots: Vec<String>,
     pub measurement_intent_tokens: Vec<String>,
     pub measurement_intent_words: HashSet<String>,
     pub measurement_authoring_verbs: HashSet<String>,
@@ -3061,6 +3089,21 @@ fn lowercase_token_set(list: &[String]) -> HashSet<String> {
     list.iter()
         .map(|token| token.trim().to_ascii_lowercase())
         .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Lists of host names compared for equality with a lowercased name that has
+/// no trailing dot; the order within a list is kept.
+fn lowercase_host_lists(lists: &[Vec<String>]) -> Vec<Vec<String>> {
+    lists
+        .iter()
+        .map(|hosts| {
+            hosts
+                .iter()
+                .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|host| !host.is_empty())
+                .collect()
+        })
         .collect()
 }
 
@@ -4381,17 +4424,8 @@ impl CveDetectionParams {
             package_bare_runtimes: lowercase_token_set(&json.package_bare_runtimes),
             package_index_hosts: lowercase_token_set(&json.package_index_hosts),
             package_index_download_inbound_ratio: json.package_index_download_inbound_ratio.max(1),
-            service_host_families: json
-                .service_host_families
-                .iter()
-                .map(|family| {
-                    family
-                        .iter()
-                        .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
-                        .filter(|host| !host.is_empty())
-                        .collect()
-                })
-                .collect(),
+            git_source_api_hosts: lowercase_host_lists(&json.git_source_api_hosts),
+            service_host_families: lowercase_host_lists(&json.service_host_families),
             global_package_roots: normalized_path_fragments(&json.global_package_roots),
             install_artifact_basenames: lowercase_token_set(&json.install_artifact_basenames),
             dev_tree_markers: trimmed_dev_tree_markers(&json.dev_tree_markers),
@@ -4549,6 +4583,15 @@ impl CveDetectionParams {
                 .collect(),
             measurement_derived_directory_segments: lowercase_token_set(
                 &json.measurement_derived_directory_segments,
+            ),
+            measurement_build_tree_segments: lowercase_token_set(
+                &json.measurement_build_tree_segments,
+            ),
+            measurement_output_filename_suffixes: lowercase_tokens(
+                &json.measurement_output_filename_suffixes,
+            ),
+            measurement_third_party_checkout_roots: normalized_path_fragments(
+                &json.measurement_third_party_checkout_roots,
             ),
             measurement_intent_tokens: lowercase_tokens(&json.measurement_intent_tokens),
             measurement_intent_words: lowercase_token_set(&json.measurement_intent_words),
@@ -7522,6 +7565,35 @@ pub fn is_package_bare_runtime_name(name: &str) -> bool {
 pub fn is_package_index_host(host: &str) -> bool {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     !host.is_empty() && PARAMS_SNAPSHOT.load().package_index_hosts.contains(&host)
+}
+
+/// True for a git host a package manager's repository may come from: the
+/// first host of a `git_source_api_hosts` entry, lowercased, a trailing dot
+/// removed, compared exactly.
+pub fn is_git_source_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    PARAMS_SNAPSHOT
+        .load()
+        .git_source_api_hosts
+        .iter()
+        .any(|hosts| hosts.first().is_some_and(|git| *git == host))
+}
+
+/// True for a host a package manager asks about a repository of the git host
+/// `source` before it fetches it (`git_source_api_hosts`: the entry whose
+/// first host is `source` holds `host` after it), both lowercased, a trailing
+/// dot removed, compared exactly.
+pub fn is_git_source_api_host(source: &str, host: &str) -> bool {
+    let normalized = |name: &str| name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (source, host) = (normalized(source), normalized(host));
+    PARAMS_SNAPSHOT
+        .load()
+        .git_source_api_hosts
+        .iter()
+        .any(|hosts| match hosts.split_first() {
+            Some((git, api)) => !host.is_empty() && *git == source && api.contains(&host),
+            None => false,
+        })
 }
 
 /// The family of `host` in `service_host_families`: every registrable domain
@@ -11004,6 +11076,27 @@ mod tests {
     /// (`upload.pypi.org` takes uploads), nor is the parent domain
     /// (FP-WIN-48).
     #[test]
+    fn test_git_source_api_hosts_match_exactly() {
+        assert!(is_git_source_api_host("github.com", "api.github.com"));
+        assert!(is_git_source_api_host("GitHub.com.", "API.github.com."));
+        // The git host is not its own API, and another git host has none.
+        assert!(!is_git_source_api_host("github.com", "github.com"));
+        assert!(!is_git_source_api_host("api.github.com", "api.github.com"));
+        assert!(!is_git_source_api_host("gitlab.com", "api.github.com"));
+        assert!(!is_git_source_api_host("github.com", "uploads.github.com"));
+        assert!(!is_git_source_api_host("github.com", ""));
+
+        assert!(is_git_source_host("github.com"));
+        assert!(is_git_source_host("GitHub.com."));
+        // An API host is not where a repository is fetched from, and a host
+        // the params do not name is nobody's.
+        assert!(!is_git_source_host("api.github.com"));
+        assert!(!is_git_source_host("git.example.net"));
+        assert!(!is_git_source_host("github.com.example.net"));
+        assert!(!is_git_source_host(""));
+    }
+
+    #[test]
     fn test_package_index_hosts_match_exactly() {
         assert!(is_package_index_host("pypi.org"));
         assert!(is_package_index_host("files.pythonhosted.org"));
@@ -11069,6 +11162,13 @@ mod tests {
         assert!(p
             .measurement_derived_directory_segments
             .contains("site-packages"));
+        assert!(p.measurement_build_tree_segments.contains(".build"));
+        assert!(p
+            .measurement_output_filename_suffixes
+            .contains(&".o".to_string()));
+        assert!(p
+            .measurement_third_party_checkout_roots
+            .contains(&"/.claude/plugins/cache/".to_string()));
         assert!(p.measurement_harness_filenames.contains("conftest.py"));
         assert!(p.measurement_intent_tokens.iter().any(|t| t == "ci "));
         // Whole words: no "ci " padding, and the runners by name.

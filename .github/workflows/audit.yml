@@ -10,6 +10,12 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
+      - '**/pubspec.lock'
+      - '**/Package.resolved'
+      - '**/requirements*.txt'
+      - '**/package-lock.json'
+      - '**/*gradle.lockfile'
+      - '**/Podfile.lock'
       - '.github/workflows/audit.yml'
   push:
     branches:
@@ -19,6 +25,12 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
+      - '**/pubspec.lock'
+      - '**/Package.resolved'
+      - '**/requirements*.txt'
+      - '**/package-lock.json'
+      - '**/*gradle.lockfile'
+      - '**/Podfile.lock'
       - '.github/workflows/audit.yml'
   schedule:
     - cron: '0 4 * * *'
@@ -69,6 +81,10 @@ jobs:
           agentic_mode: analyze
           agentic_provider: edamame
           agentic_interval: 600
+          # Some repositories hold no key for the detector's LLM, and a fork's
+          # pull request never gets one: the rules then decide alone. A result
+          # held back for an LLM that cannot answer fails the gate below.
+          adjudication_mode: ${{ secrets.EDAMAME_LLM_API_KEY != '' && 'llm' || 'deterministic' }}
         env:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
@@ -99,12 +115,17 @@ jobs:
           echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: "0.19.7"
+          CARGO_DENY_SHA256: c59ad86eb8b545c4b7b9833c074094fce4a99886f741e4286adec15870c0a726
         run: |
           set -euo pipefail
-          version="0.19.7"
-          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL "$url" -o /tmp/cargo-deny.tgz
-          sudo tar -C /usr/local/bin --strip-components=1 -xzf /tmp/cargo-deny.tgz "cargo-deny-${version}-x86_64-unknown-linux-musl/cargo-deny"
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          tgz="$RUNNER_TEMP/cargo-deny.tgz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tgz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $tgz" | sha256sum -c -
+          sudo tar -C /usr/local/bin --strip-components=1 -xzf "$tgz" "${name}/cargo-deny"
           cargo-deny --version
 
       - name: Run cargo-deny check ${{ matrix.checks }}
@@ -121,7 +142,7 @@ jobs:
           exit_on_vulnerability_findings: true
 
   drift-check:
-    name: deny.toml drift check
+    name: Policy drift and lockfiles that are not Rust
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -140,6 +161,10 @@ jobs:
           agentic_mode: analyze
           agentic_provider: edamame
           agentic_interval: 600
+          # Some repositories hold no key for the detector's LLM, and a fork's
+          # pull request never gets one: the rules then decide alone. A result
+          # held back for an LLM that cannot answer fails the gate below.
+          adjudication_mode: ${{ secrets.EDAMAME_LLM_API_KEY != '' && 'llm' || 'deterministic' }}
         env:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
@@ -165,6 +190,26 @@ jobs:
             exit 1
           fi
           echo "OK: deny.toml is in sync with canonical source."
+
+      # The lockfiles that are not Rust (pub, SwiftPM, pip, npm, Gradle):
+      # cargo-deny reads Cargo.lock only. The gate and the list of accepted
+      # advisories are the canonical ones checked out above.
+      - name: Install osv-scanner
+        env:
+          OSV_SCANNER_VERSION: "2.8.1"
+          OSV_SCANNER_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/osv-bin"
+          mkdir -p "$bin"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$bin/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $bin/osv-scanner" | sha256sum -c -
+          chmod +x "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: No Critical or High advisory in the lockfiles that are not Rust
+        run: python3 edamame_supply_chain/ci/lockfile_audit.py repo
 
       - name: EDAMAME Posture vulnerability gate
         if: always()

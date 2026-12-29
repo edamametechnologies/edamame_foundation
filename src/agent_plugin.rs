@@ -18,7 +18,8 @@ const MAX_PACKAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// OpenClaw has no `mcpServers` config map, so this is the only way to tell our
 /// own bridge apart from a third-party extension when building the MCP
 /// inventory (see `agent_visibility::discover_openclaw_extension_endpoints`).
-/// Must stay in sync with `edamame_openclaw/setup/install.{sh,ps1}`.
+/// The plugin is closed (2.4.0 is its last version); an installed one keeps
+/// this id.
 pub const OPENCLAW_EDAMAME_EXTENSION_ID: &str = "edamame";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

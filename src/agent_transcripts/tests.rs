@@ -861,9 +861,10 @@ fn collect_populates_identity_only_any_lineage_scope() {
 fn cursor_economics_prefers_jsonl_sibling_over_txt() {
     // G4: Cursor's divergence text comes from the `.txt` export (newer mtime),
     // which carries NO token usage. A usage-bearing `.jsonl` sibling exists.
-    // `collect` must populate `economics_raw_text` from that sibling so the
-    // economics parser recovers exact usage, while `raw_text` (the `.txt`) stays
-    // the usage-free divergence source.
+    // `collect` must parse the economics from that sibling so they carry the
+    // exact usage, while `raw_text` (the `.txt`) stays the usage-free
+    // divergence source. The sibling's text itself is not kept on the session
+    // once it is parsed.
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path();
     let txn_dir = home.join(".cursor/projects/proj/agent-transcripts");
@@ -899,26 +900,67 @@ fn cursor_economics_prefers_jsonl_sibling_over_txt() {
         "the .txt divergence source must carry no usage"
     );
 
-    // The override carries the usage-bearing .jsonl sibling.
-    assert!(
-        !session.economics_raw_text.is_empty(),
-        "economics_raw_text must be populated from the .jsonl sibling"
+    // The economics were parsed from the usage-bearing .jsonl sibling, and
+    // its text was let go.
+    assert_eq!(
+        session.economics_raw_text.capacity(),
+        0,
+        "the sibling's text must not stay on the session once it is parsed"
     );
     // The tiny sibling is well within the cap, so it is not flagged truncated.
     assert!(
         !session.economics_truncated,
         "a within-cap .jsonl sibling must not be flagged truncated"
     );
-    let from_override = super::parsing::parse_session_economics(
-        &session.session_key,
-        &session.source_path,
-        &session.economics_raw_text,
-    );
+    let from_override = session
+        .economics
+        .as_ref()
+        .expect("the economics are parsed at collection");
     assert!(from_override.has_token_data, "override must carry usage");
     assert_eq!(from_override.input_tokens, 1200);
     assert_eq!(from_override.output_tokens, 340);
     assert_eq!(from_override.cache_read_input_tokens, 900);
     assert!(from_override.est_cost_usd > 0.0);
+}
+
+/// The text the economics were parsed from can be read again from the files
+/// once the session no longer carries it: the sibling of a `.txt` export,
+/// nothing for a transcript that carries its own usage or has no sibling.
+#[test]
+fn the_economics_source_text_is_read_again_from_the_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path();
+    let txn_dir = home.join(".cursor/projects/proj/agent-transcripts");
+    let usage = concat!(
+        r#"{"type":"assistant","timestamp":"2026-05-06T18:15:10.000Z","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1200,"output_tokens":340,"cache_read_input_tokens":900}}}"#,
+        "\n",
+    );
+    write(&txn_dir.join("session-econ.jsonl"), usage);
+    write(
+        &txn_dir.join("session-econ.txt"),
+        "user:\nplease run cargo build\n\nassistant:\nRunning `cargo build` now.\n",
+    );
+    write(&txn_dir.join("alone.txt"), "user:\nhello\n");
+
+    let result = collect("cursor", home, &options()).expect("cursor collect");
+    let session = result
+        .payload
+        .sessions
+        .iter()
+        .find(|s| s.session_key == "session-econ")
+        .expect("session-econ present");
+    assert!(session.economics_raw_text.is_empty());
+    // What the session carried before the text was let go at collection.
+    assert_eq!(super::economics_source_text(&session.source_path), usage);
+
+    let path = |name: &str| txn_dir.join(name).to_string_lossy().into_owned();
+    assert_eq!(super::economics_source_text(&path("alone.txt")), "");
+    assert_eq!(
+        super::economics_source_text(&path("session-econ.jsonl")),
+        ""
+    );
+    assert_eq!(super::economics_source_text(&path("absent.txt")), "");
+    assert_eq!(super::economics_source_text(""), "");
 }
 
 #[test]

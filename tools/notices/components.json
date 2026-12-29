@@ -1,0 +1,344 @@
+{
+  "first_party": [
+    "edamame_backend",
+    "edamame_cli",
+    "edamame_core",
+    "edamame_foundation",
+    "edamame_helper",
+    "edamame_posture",
+    "flodbadd",
+    "l7_ebpf_program",
+    "threatmodels_rs",
+    "undeadlock"
+  ],
+  "forks": {
+    "dns-parser": {
+      "upstream": "https://github.com/tailhook/dns-parser",
+      "by": "The dns-parser Developers"
+    },
+    "extended-isolation-forest": {
+      "upstream": "https://github.com/nmandery/extended-isolation-forest",
+      "by": "Nico Mandery"
+    },
+    "if-watch": {
+      "upstream": "https://github.com/libp2p/if-watch",
+      "by": "David Craven and Parity Technologies Limited"
+    },
+    "swift-rs": {
+      "upstream": "https://github.com/Brendonovich/swift-rs",
+      "by": "The swift-rs Developers"
+    },
+    "wez-mdns": {
+      "upstream": "https://github.com/wez/mdns",
+      "by": "The dns-parser Developers and the mdns contributors"
+    }
+  },
+  "native_crates": {
+    "atk-sys": "links the system's GTK",
+    "aws-lc-rs": "links aws-lc-sys",
+    "aws-lc-sys": "builds AWS-LC from its own copy (component AWS-LC)",
+    "block-sys": "links the system's blocks runtime",
+    "cairo-sys-rs": "links the system's Cairo",
+    "defmt": "links nothing: the name keeps two versions out of one build",
+    "gdk-pixbuf-sys": "links the system's GTK",
+    "gdk-sys": "links the system's GTK",
+    "gio-sys": "links the system's GLib",
+    "glib-sys": "links the system's GLib",
+    "gobject-sys": "links the system's GLib",
+    "gtk-sys": "links the system's GTK",
+    "libsqlite3-sys": "builds SQLite from its own copy (component SQLite)",
+    "lzma-sys": "builds liblzma from its own copy when the system has none (component XZ Utils)",
+    "objc-sys": "links the system's Objective-C runtime",
+    "pango-sys": "links the system's Pango",
+    "rayon-core": "links nothing: the name keeps two versions out of one build",
+    "ring": "builds its own C and assembly, partly from BoringSSL; its licence files are in the crate",
+    "wasm-bindgen-shared": "links nothing: the name keeps two versions out of one build"
+  },
+  "crates": {
+    "allo-isolate": {
+      "license": "Apache-2.0"
+    },
+    "base256emoji": {
+      "copyright": [
+        "The authors of https://github.com/Jorropo/base256emoji (its repository holds no copyright notice)"
+      ]
+    },
+    "envcrypt*": {
+      "copyright": [
+        "Copyright (c) 2020 Cass Fridkin. <cass@swag.lgbt>"
+      ]
+    },
+    "flutter_rust_bridge*": {
+      "copyright": [
+        "Copyright (c) 2021 fzyzcjy"
+      ]
+    },
+    "futures-bounded": {
+      "copyright": [
+        "The authors of https://github.com/thomaseizinger/rust-futures-bounded (its repository holds no copyright notice)"
+      ]
+    },
+    "jni-macros": {
+      "copyright": [
+        "Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors"
+      ]
+    },
+    "libp2p-*": {
+      "copyright": [
+        "Copyright 2017-2020 Parity Technologies (UK) Ltd."
+      ]
+    },
+    "lzma-sys": {
+      "not_in_the_product": {
+        "xz-5.2/COPYING.GPLv2": "the scripts of XZ Utils",
+        "xz-5.2/COPYING.GPLv3": "the build system of XZ Utils",
+        "xz-5.2/COPYING.LGPLv2.1": "the command line tools of XZ Utils: the crate compiles liblzma only"
+      }
+    },
+    "objc2-*": {
+      "copyright": [
+        "Copyright Mads Marquart (the objc2 project, https://github.com/madsmtm/objc2)"
+      ]
+    },
+    "rmcp*": {
+      "license": "Apache-2.0 AND MIT",
+      "copyright": [
+        "Copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC."
+      ],
+      "note": "the project moved from MIT to Apache-2.0; the contributions whose authors have not agreed yet stay under MIT"
+    },
+    "rustls-platform-verifier-android": {
+      "copyright": [
+        "Copyright (c) 2022 1Password"
+      ]
+    },
+    "security-framework": {
+      "not_in_the_product": {
+        "THIRD_PARTY": "the documentation comments that the crate took from Apple"
+      }
+    }
+  },
+  "source_licenses": [
+    "GPL-2.0-only WITH Classpath-exception-2.0",
+    "MPL-2.0",
+    "MS-RL"
+  ],
+  "source_available_from": {
+    "attohttpc": "https://github.com/sbstp/attohttpc",
+    "colored": "https://github.com/colored-rs/colored",
+    "dbus": "https://github.com/canonical/dbus.dart",
+    "desugar_jdk_libs": "https://github.com/google/desugar_jdk_libs",
+    "mesh": "https://github.com/renancaraujo/omesh",
+    "nm": "https://github.com/canonical/nm.dart",
+    "option-ext": "https://github.com/soc/option-ext",
+    "WiX Toolset 3": "https://github.com/wixtoolset/wix3",
+    "WiX Toolset 5 (Burn)": "https://github.com/wixtoolset/wix"
+  },
+  "components": [
+    {
+      "id": "aws-lc",
+      "name": "AWS-LC",
+      "when": {
+        "crates": [
+          "aws-lc-sys"
+        ]
+      },
+      "group": "Native libraries in the binary",
+      "version_in": {
+        "crate": "aws-lc-sys",
+        "file": "aws-lc/include/openssl/base.h",
+        "pattern": "AWSLC_VERSION_NUMBER_STRING \"([^\"]+)\""
+      },
+      "license": "(Apache-2.0 OR ISC) AND BSD-3-Clause AND MIT",
+      "source": "https://github.com/aws/aws-lc",
+      "purl": "pkg:github/aws/aws-lc@v{version}",
+      "cpe": "cpe:2.3:a:amazon:aws-lc:{version}:*:*:*:*:*:*:*",
+      "text": [
+        "AWS-LC is built from the copy in the crate aws-lc-sys, a fork of BoringSSL and OpenSSL that Amazon maintains.",
+        "Its complete licence file, with the notices of each part, is among the texts of aws-lc-sys."
+      ]
+    },
+    {
+      "id": "sqlite",
+      "name": "SQLite",
+      "when": {
+        "crates": [
+          "libsqlite3-sys"
+        ]
+      },
+      "group": "Native libraries in the binary",
+      "version_in": {
+        "crate": "libsqlite3-sys",
+        "file": "sqlite3/sqlite3.h",
+        "pattern": "^#define SQLITE_VERSION\\s+\"([^\"]+)\""
+      },
+      "license_name": "Public domain",
+      "source": "https://sqlite.org",
+      "purl": "pkg:generic/sqlite@{version}",
+      "cpe": "cpe:2.3:a:sqlite:sqlite:{version}:*:*:*:*:*:*:*",
+      "text": [
+        "The authors of SQLite dedicated its code to the public domain (https://sqlite.org/copyright.html):",
+        "",
+        "The author disclaims copyright to this source code.  In place of a legal notice, here is a blessing:",
+        "",
+        "   May you do good and not evil.",
+        "   May you find forgiveness for yourself and forgive others.",
+        "   May you share freely, never taking more than you give."
+      ]
+    },
+    {
+      "id": "liblzma",
+      "name": "XZ Utils (liblzma)",
+      "when": {
+        "crates": [
+          "lzma-sys"
+        ]
+      },
+      "group": "Native libraries in the binary",
+      "version_in": {
+        "crate": "lzma-sys",
+        "file": "xz-*/src/liblzma/api/lzma/version.h",
+        "pattern": "^#define LZMA_VERSION_(?:MAJOR|MINOR|PATCH) (\\d+)"
+      },
+      "license_name": "Public domain",
+      "source": "https://tukaani.org/xz/",
+      "purl": "pkg:generic/xz@{version}",
+      "cpe": "cpe:2.3:a:tukaani:xz:{version}:*:*:*:*:*:*:*",
+      "text": [
+        "This software includes code from XZ Utils <https://tukaani.org/xz/>.",
+        "liblzma is in the public domain; the file COPYING of XZ Utils is among the texts of the crate lzma-sys."
+      ]
+    },
+    {
+      "id": "libpcap",
+      "name": "libpcap",
+      "when": {
+        "targets": [
+          "*-musl"
+        ],
+        "crates": [
+          "pcap"
+        ]
+      },
+      "group": "Native libraries in the binary",
+      "needs_version": true,
+      "license": "BSD-3-Clause",
+      "license_files": [
+        "licenses/libpcap.txt"
+      ],
+      "copyright": [
+        "Copyright (c) 1993-1998 The Regents of the University of California. All rights reserved.",
+        "Copyright (c) The Tcpdump Group and its contributors"
+      ],
+      "note": "linked statically in the musl builds; the other builds use the system's; the text has the notices of its source files too",
+      "source": "https://www.tcpdump.org",
+      "archive": "https://www.tcpdump.org/release/libpcap-{version}.tar.gz",
+      "purl": "pkg:generic/libpcap@{version}",
+      "cpe": "cpe:2.3:a:tcpdump:libpcap:{version}:*:*:*:*:*:*:*"
+    },
+    {
+      "id": "musl",
+      "name": "musl libc",
+      "version": "1.2.5",
+      "when": {
+        "targets": [
+          "*-musl"
+        ]
+      },
+      "group": "Toolchain and system libraries",
+      "license": "MIT",
+      "license_files": [
+        "licenses/musl.txt"
+      ],
+      "note": "linked statically, from the Rust toolchain",
+      "source": "https://musl.libc.org",
+      "archive": "https://musl.libc.org/releases/musl-{version}.tar.gz",
+      "purl": "pkg:generic/musl@{version}",
+      "cpe": "cpe:2.3:a:musl-libc:musl:{version}:*:*:*:*:*:*:*"
+    },
+    {
+      "id": "llvm-libunwind",
+      "name": "LLVM libunwind",
+      "when": {
+        "targets": [
+          "*-musl"
+        ]
+      },
+      "group": "Toolchain and system libraries",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "license_files": [
+        "licenses/llvm-libunwind.txt"
+      ],
+      "note": "linked statically, from the Rust toolchain",
+      "source": "https://github.com/llvm/llvm-project/tree/main/libunwind"
+    },
+    {
+      "id": "msvc-runtime",
+      "name": "Microsoft Visual C++ runtime library",
+      "when": {
+        "asked": true
+      },
+      "group": "Toolchain and system libraries",
+      "license_name": "Microsoft Software License Terms (distributable code)",
+      "source": "https://visualstudio.microsoft.com/license-terms/",
+      "text": [
+        "Copyright (c) Microsoft Corporation. All rights reserved.",
+        "",
+        "The product contains the Microsoft C and C++ runtime libraries, linked into its programs or as files beside them (msvcp140.dll, vcruntime140.dll), which Microsoft allows the programs built with Visual Studio to include as distributable code, under the Microsoft Software License Terms of Visual Studio."
+      ]
+    },
+    {
+      "id": "wix3",
+      "name": "WiX Toolset 3",
+      "when": {
+        "asked": true
+      },
+      "needs_version": true,
+      "group": "Installer",
+      "type": "framework",
+      "license": "MS-RL",
+      "license_files": [
+        "licenses/wix.txt"
+      ],
+      "note": "builds the Windows installer package, which contains its dialogs and its installer actions",
+      "source": "https://wixtoolset.org",
+      "archive": "https://github.com/wixtoolset/wix3/releases",
+      "purl": "pkg:github/wixtoolset/wix3@{version}"
+    },
+    {
+      "id": "wix-burn",
+      "name": "WiX Toolset 5 (Burn)",
+      "when": {
+        "asked": true
+      },
+      "needs_version": true,
+      "group": "Installer",
+      "type": "framework",
+      "license": "MS-RL",
+      "license_files": [
+        "licenses/wix.txt"
+      ],
+      "note": "the setup program: its engine and its standard interface, without changes",
+      "source": "https://wixtoolset.org",
+      "archive": "https://github.com/wixtoolset/wix/archive/refs/tags/v{version}.tar.gz",
+      "purl": "pkg:github/wixtoolset/wix@v{version}"
+    }
+  ],
+  "notices": [
+    {
+      "title": "Npcap",
+      "when": {
+        "platforms": [
+          "windows"
+        ],
+        "crates": [
+          "pcap"
+        ]
+      },
+      "text": [
+        "Npcap is not part of this package. The network capture on Windows uses the copy of Npcap that is installed on the computer; when there is none, the product fetches the installer of Npcap from https://npcap.com and runs it.",
+        "Npcap is Copyright (c) Nmap Software LLC and has its own licence: https://github.com/nmap/npcap/blob/master/LICENSE"
+      ]
+    }
+  ]
+}

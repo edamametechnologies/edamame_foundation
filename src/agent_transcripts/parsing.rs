@@ -121,8 +121,14 @@ pub struct ParsedTranscript {
     /// plus `user_text`/`assistant_text` so an egress the agent actually
     /// requested is declared, while a hostname that merely appeared inside a
     /// tool result body (e.g. every URL in a WebSearch result page) is not.
-    /// See `extract_traffic` callers.
+    /// See `extract_traffic` callers. The strings of a Codex script still
+    /// running are in it too ([`Self::unfinished_script_strings`]).
     pub tool_input_text: String,
+    /// The string literals of each Codex code-mode script whose call has no
+    /// output yet: what it runs is recorded only when it ends, and its
+    /// connections are open before that. They say what a command may reach,
+    /// not that one ran, so `extract_commands` does not list them.
+    pub unfinished_script_strings: Vec<String>,
 }
 
 /// Parse a `.txt` Cursor-style transcript with `user:` / `assistant:` markers.
@@ -192,6 +198,7 @@ pub fn parse_txt_transcript(raw_text: &str) -> ParsedTranscript {
         // user/assistant marker sections already exclude tool result bodies,
         // so traffic derives from those alone.
         tool_input_text: String::new(),
+        unfinished_script_strings: Vec::new(),
     }
 }
 
@@ -339,6 +346,7 @@ pub fn parse_jsonl_transcript(raw_text: &str) -> ParsedTranscript {
     let mut user_sections = Vec::new();
     let mut assistant_sections = Vec::new();
     let mut tool_input_sections = Vec::new();
+    let mut unfinished_scripts: Vec<(String, Vec<String>)> = Vec::new();
     let content_keys = crate::agent_visibility_params::transcript_content_input_keys();
 
     for line in raw_text.split('\n') {
@@ -362,6 +370,17 @@ pub fn parse_jsonl_transcript(raw_text: &str) -> ParsedTranscript {
         // model's `exec` script only asks for it (see `codex_completed_item`).
         if let Some(command) = codex_completed_item(&value).and_then(codex_exec_command) {
             tool_input_sections.push(command);
+        }
+        // Until the script's own output is recorded, what it asks for is all
+        // there is to read of a command that runs now.
+        match codex_exec_script(&value) {
+            Some(CodexExecScript::Called { call_id, strings }) => {
+                unfinished_scripts.push((call_id, strings));
+            }
+            Some(CodexExecScript::Returned { call_id }) => {
+                unfinished_scripts.retain(|(called, _)| *called != call_id);
+            }
+            None => {}
         }
         let role = jsonl_line_role(&value);
         let content = jsonl_line_content(&value);
@@ -397,11 +416,18 @@ pub fn parse_jsonl_transcript(raw_text: &str) -> ParsedTranscript {
         }
     }
 
+    let unfinished_script_strings: Vec<String> = unfinished_scripts
+        .into_iter()
+        .flat_map(|(_, strings)| strings)
+        .collect();
+    tool_input_sections.extend(unfinished_script_strings.iter().cloned());
+
     ParsedTranscript {
         user_text: user_sections.join("\n\n").trim().to_string(),
         assistant_text: assistant_sections.join("\n\n").trim().to_string(),
         raw_text: raw_text.to_string(),
         tool_input_text: tool_input_sections.join("\n").trim().to_string(),
+        unfinished_script_strings,
     }
 }
 
@@ -1885,7 +1911,9 @@ fn tool_target_signature(name: &str, input: Option<&serde_json::Value>) -> Strin
 // blocks of the older rollouts, so every per-call consumer reads code mode
 // through the block logic it already has. The script itself is not a call:
 // one script runs several commands or none, and its text is what the model
-// wrote, not what ran.
+// wrote, not what ran. While it runs it is all the rollout holds, though: the
+// items come when a command ends, so until the script's output is recorded
+// the strings it holds are read as traffic hints (`codex_exec_script`).
 // ---------------------------------------------------------------------------
 
 /// Name a code-mode `CommandExecution` is recorded under: the tool its
@@ -1935,6 +1963,88 @@ fn codex_exec_command(item: &serde_json::Value) -> Option<String> {
         _ => return None,
     };
     (!command.is_empty()).then_some(command)
+}
+
+/// Name of the code-mode tool whose input is the script.
+const CODEX_SCRIPT_TOOL_NAME: &str = "exec";
+/// First line of a patch in Codex's own format: a script that holds one
+/// writes a file.
+const CODEX_PATCH_HEADER: &str = "*** Begin Patch";
+
+/// A string literal of a script: double-quoted, single-quoted or a template.
+/// The first two end on their line, so an apostrophe in a comment opens none
+/// that swallows the code after it.
+static SCRIPT_STRING_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?s)"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`"#)
+        .expect("script string regex")
+});
+
+/// One end of a code-mode script's call.
+enum CodexExecScript {
+    /// The model called `exec` with a script that holds these strings.
+    Called {
+        call_id: String,
+        strings: Vec<String>,
+    },
+    /// The script's output is recorded.
+    Returned { call_id: String },
+}
+
+/// The code-mode script a line calls or returns from (`response_item` /
+/// `custom_tool_call` named `exec`, and its `custom_tool_call_output`),
+/// `None` for every other line. A call without an id is none either: nothing
+/// would say when it ended. A script that holds a patch gives no strings: a
+/// host written into a file is content (`content_input_keys`), not traffic.
+fn codex_exec_script(value: &serde_json::Value) -> Option<CodexExecScript> {
+    if value.get("type").and_then(|v| v.as_str()) != Some("response_item") {
+        return None;
+    }
+    let payload = value.get("payload")?;
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    let call_id = text("call_id")?.to_string();
+    match text("type")? {
+        "custom_tool_call" if text("name") == Some(CODEX_SCRIPT_TOOL_NAME) => {
+            let script = text("input")?;
+            let strings = if script.contains(CODEX_PATCH_HEADER) {
+                Vec::new()
+            } else {
+                script_strings(script)
+            };
+            Some(CodexExecScript::Called { call_id, strings })
+        }
+        "custom_tool_call_output" => Some(CodexExecScript::Returned { call_id }),
+        _ => None,
+    }
+}
+
+/// The non-empty string literals of a script, in order, their escapes read.
+fn script_strings(script: &str) -> Vec<String> {
+    SCRIPT_STRING_REGEX
+        .captures_iter(script)
+        .filter_map(|caps| (1..=3).find_map(|group| caps.get(group)))
+        .map(|literal| {
+            let mut out = String::with_capacity(literal.as_str().len());
+            let mut chars = literal.as_str().chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    out.push(c);
+                    continue;
+                }
+                match chars.next() {
+                    Some('n' | 'r' | 't') => out.push(' '),
+                    Some(escaped) => out.push(escaped),
+                    None => {}
+                }
+            }
+            out.trim().to_string()
+        })
+        .filter(|literal| !literal.is_empty())
+        .collect()
 }
 
 /// The paths a code-mode `FileChange` wrote: each key of `changes`, and the
@@ -4527,6 +4637,83 @@ mod codex_code_mode_tests {
         assert!(
             traffic.contains(&"api.github.com:443".to_string()),
             "{traffic:?}"
+        );
+    }
+
+    /// The rollout of a script that is still running, then its two ends.
+    const RUNNING_SCRIPT: &str = r#"{"timestamp":"2026-12-27T14:09:13.830Z","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"call_run1","name":"exec","input":"// the model's own note\nconst r = await tools.exec_command({cmd:\"curl.exe -sS \\\"https://www.google.com/robots.txt\\\" -o notes/robots.txt\",\"max_output_tokens\":2000});\ntext(r.output);\n"}}"#;
+    const RUNNING_SCRIPT_COMMAND: &str = r#"{"timestamp":"2026-12-27T14:09:14.950Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-1","command":["/bin/bash","-lc","curl.exe -sS \"https://www.google.com/robots.txt\" -o notes/robots.txt"],"cwd":"file:///tmp/w","status":"completed","exit_code":0}}}"#;
+    const RUNNING_SCRIPT_OUTPUT: &str = r#"{"timestamp":"2026-12-27T14:09:14.960Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_run1","output":[{"type":"input_text","text":"Script completed\nsee https://unrelated.example.com\n"}]}}"#;
+
+    #[test]
+    fn a_running_script_names_its_hosts_until_its_output_is_recorded() {
+        let hosts = |raw: &str| {
+            let parsed = parse_jsonl_transcript(raw);
+            let commands = extract_commands(raw, "");
+            (
+                extract_traffic(&parsed.tool_input_text, &commands, &[]),
+                commands,
+                !parsed.unfinished_script_strings.is_empty(),
+            )
+        };
+        // Running: the host is a hint, and no command is said to have run.
+        let (traffic, commands, unfinished) = hosts(RUNNING_SCRIPT);
+        assert_eq!(traffic, vec!["www.google.com:443".to_string()]);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(unfinished);
+        assert!(extract_tool_call_events(RUNNING_SCRIPT, 8).is_empty());
+
+        // Ended: the recorded command alone counts, and gives the same hint.
+        let whole = [
+            RUNNING_SCRIPT,
+            RUNNING_SCRIPT_COMMAND,
+            RUNNING_SCRIPT_OUTPUT,
+        ]
+        .join("\n");
+        let (traffic, commands, unfinished) = hosts(&whole);
+        assert_eq!(traffic, vec!["www.google.com:443".to_string()]);
+        assert_eq!(commands.len(), 1);
+        assert!(!unfinished);
+
+        // A script that ended without running what it names declares nothing.
+        let (traffic, _, _) = hosts(&[RUNNING_SCRIPT, RUNNING_SCRIPT_OUTPUT].join("\n"));
+        assert!(traffic.is_empty(), "{traffic:?}");
+        // Another call's output does not end this one.
+        let other = RUNNING_SCRIPT_OUTPUT.replace("call_run1", "call_other");
+        let (traffic, _, _) = hosts(&[RUNNING_SCRIPT, other.as_str()].join("\n"));
+        assert_eq!(traffic, vec!["www.google.com:443".to_string()]);
+    }
+
+    #[test]
+    fn a_script_that_is_no_exec_call_or_holds_a_patch_names_no_host() {
+        let patch = RUNNING_SCRIPT.replace(
+            "// the model's own note",
+            "await tools.apply_patch(\\\"*** Begin Patch\\\");",
+        );
+        assert!(patch.contains("*** Begin Patch"));
+        assert!(parse_jsonl_transcript(&patch).tool_input_text.is_empty());
+        // The older patch tool's input is the patch itself.
+        let tool = RUNNING_SCRIPT.replace(r#""name":"exec""#, r#""name":"apply_patch""#);
+        assert!(parse_jsonl_transcript(&tool).tool_input_text.is_empty());
+        // Another agent that read such a line carries it inside a result.
+        let quoted = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": RUNNING_SCRIPT}
+            ]}
+        });
+        assert!(parse_jsonl_transcript(&quoted.to_string())
+            .tool_input_text
+            .is_empty());
+    }
+
+    #[test]
+    fn script_strings_reads_each_kind_of_literal() {
+        assert_eq!(
+            script_strings(
+                "// it's a note\nconst a = 'npm install x'; run(`cargo build\n--release`, \"say \\\"hi\\\"\\n\", '');"
+            ),
+            vec!["npm install x", "cargo build\n--release", "say \"hi\""]
         );
     }
 

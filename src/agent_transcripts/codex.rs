@@ -259,8 +259,15 @@ pub(crate) fn build_payload(
                     "{}\n\n{}\n\n{}",
                     parsed.user_text, parsed.assistant_text, parsed.tool_input_text
                 );
-                let traffic = extract_traffic(&hint_text, &commands, llm_hosts);
-                let ports = extract_ports(&hint_text, &commands);
+                // What a running script holds may reach a registry as a
+                // recorded `npm install` does; it is no command that ran.
+                let reaching: Vec<String> = commands
+                    .iter()
+                    .chain(&parsed.unfinished_script_strings)
+                    .cloned()
+                    .collect();
+                let traffic = extract_traffic(&hint_text, &reaching, llm_hosts);
+                let ports = extract_ports(&hint_text, &reaching);
                 let inferred = super::parsing::infer_process_paths(&commands, &workspace_root);
                 let expected_open =
                     classify_open_files_excluding_sensitive(&extracted_paths, &home_str);

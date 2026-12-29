@@ -22,7 +22,7 @@ use std::{
 use tracing::Level;
 #[cfg(target_os = "android")]
 use tracing_android;
-use tracing_appender::non_blocking::NonBlocking;
+use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt;
@@ -559,6 +559,34 @@ impl<'writer> fmt::FormatFields<'writer> for RedactingFields {
             &redact_fields_once(format_fields_plain(fields)),
         )
     }
+}
+
+/// Lines a log writer holds for its thread.
+///
+/// A writer (the file, stdout) takes a line formatted on the thread that
+/// logs and hands it to a thread of its own, which writes it: logging never
+/// waits for a disk or for whoever reads stdout. The queue between the two
+/// is allocated whole when the logger starts, 32 bytes a line, and kept for
+/// the process's life: tracing-appender's default of 128,000 lines is 4 MB
+/// a writer. The writing thread empties it as fast as it writes, so it fills
+/// only while the writing stalls (a disk that does not answer, a stopped
+/// reader of stdout) or while lines are logged faster than they are written.
+/// The busiest second of an application's log at the default level holds
+/// about 150 lines: 16,384 lines (512 KiB) take in more than a minute and a
+/// half of that with the writing stopped.
+const LOG_WRITER_QUEUE_LINES: usize = 16_384;
+
+/// The non-blocking writer of a file or console layer, and the guard of its
+/// thread. A line logged while the queue is full is dropped from this writer
+/// and counted by it (`lossy`, tracing-appender's default, stated here so
+/// that a change of it is a decision): the thread that logs is never made to
+/// wait. The in-memory ring and the error reports do not go through the
+/// queue.
+fn log_writer<T: Write + Send + 'static>(writer: T) -> (NonBlocking, WorkerGuard) {
+    NonBlockingBuilder::default()
+        .buffered_lines_limit(LOG_WRITER_QUEUE_LINES)
+        .lossy(true)
+        .finish(writer)
 }
 
 /// A file or console layer: no colours, every field redacted
@@ -1403,7 +1431,10 @@ fn init_logger_once(
     };
     // The retention pass at start, reported once the subscriber is up.
     let mut retention_report = None;
-    let (file_writer, file_guard) = if let Some((log_dir, basename)) = file_log_target(
+    // A writer exists only where its lines go somewhere: an executable
+    // without a file log, or with stdout suppressed, has no layer, no queue
+    // and no thread for it (each used to format every line for a sink).
+    let file_writer = if let Some((log_dir, basename)) = file_log_target(
         executable_type,
         is_installed,
         LogPlatform::current(),
@@ -1432,13 +1463,13 @@ fn init_logger_once(
         {
             Ok(file_appender) => {
                 retention_report = Some(retention_pass(&log_dir, basename, pid));
-                tracing_appender::non_blocking(RetainingAppender {
+                Some(log_writer(RetainingAppender {
                     inner: file_appender,
                     dir: log_dir.clone(),
                     stem: basename,
                     pid,
                     hour: current_hour(),
-                })
+                }))
             }
             Err(e) => {
                 eprintln!(
@@ -1446,24 +1477,24 @@ fn init_logger_once(
                     log_dir.display(),
                     e
                 );
-                NonBlocking::new(io::sink())
+                None
             }
         }
     } else {
-        NonBlocking::new(io::sink())
+        None
     };
 
     // Suppress stdout for non-verbose daemons and CLI (they use rolling files or are silent).
     // Verbose types (posture_verbose, cli_verbose, app) emit to stdout for
     // service managers (systemd/OpenRC journal) or interactive use.
-    let (stdout_writer, stdout_guard) = if matches!(executable_type, "cli" | "helper" | "posture") {
-        NonBlocking::new(io::sink())
+    let stdout_writer = if matches!(executable_type, "cli" | "helper" | "posture") {
+        None
     } else {
-        NonBlocking::new(io::stdout())
+        Some(log_writer(io::stdout()))
     };
 
-    let file_make_writer = file_writer;
-    let stdout_make_writer = stdout_writer;
+    let (file_make_writer, file_guard) = file_writer.unzip();
+    let (stdout_make_writer, stdout_guard) = stdout_writer.unzip();
 
     // Register the proper layers based on sentry availability and platform
     if !url.is_empty() {
@@ -1493,11 +1524,11 @@ fn init_logger_once(
                     #[cfg(feature = "tokio-console")]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(log_layer(file_make_writer.clone()))
+                        .with(file_make_writer.clone().map(log_layer))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(stdout_make_writer.clone().map(log_layer))
                         .with(console_subscriber::spawn())
                         .with(RedactionCacheReset)
                         .try_init()
@@ -1508,11 +1539,11 @@ fn init_logger_once(
                     #[cfg(not(feature = "tokio-console"))]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(log_layer(file_make_writer.clone()))
+                        .with(file_make_writer.clone().map(log_layer))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(stdout_make_writer.clone().map(log_layer))
                         .with(RedactionCacheReset)
                         .try_init()
                     {
@@ -1524,11 +1555,11 @@ fn init_logger_once(
                     #[cfg(feature = "tokio-console")]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(log_layer(file_make_writer.clone()))
+                        .with(file_make_writer.clone().map(log_layer))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(stdout_make_writer.clone().map(log_layer))
                         // Use console layer for edamame_helper
                         .with(console_subscriber::spawn())
                         .with(RedactionCacheReset)
@@ -1542,11 +1573,11 @@ fn init_logger_once(
                     #[cfg(not(feature = "tokio-console"))]
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(log_layer(file_make_writer.clone()))
+                        .with(file_make_writer.clone().map(log_layer))
                         .with(logger.memory_layer())
                         .with(sentry_layer)
                         // Must be here when using sentry
-                        .with(log_layer(stdout_make_writer.clone()))
+                        .with(stdout_make_writer.clone().map(log_layer))
                         .with(RedactionCacheReset)
                         .try_init()
                     {
@@ -1562,7 +1593,7 @@ fn init_logger_once(
 
                 match tracing_subscriber::registry()
                     .with(filter_layer)
-                    .with(log_layer(stdout_make_writer.clone()))
+                    .with(stdout_make_writer.clone().map(log_layer))
                     .with(logger.memory_layer())
                     .with(sentry_layer)
                     .with(android_layer)
@@ -1577,11 +1608,11 @@ fn init_logger_once(
             // Windows
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(log_layer(file_make_writer.clone()))
+                .with(file_make_writer.clone().map(log_layer))
                 .with(logger.memory_layer())
                 .with(sentry_layer)
                 // Must be here when using sentry
-                .with(log_layer(stdout_make_writer.clone()))
+                .with(stdout_make_writer.clone().map(log_layer))
                 .with(RedactionCacheReset)
                 .try_init()
             {
@@ -1592,11 +1623,11 @@ fn init_logger_once(
             // Linux
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(log_layer(file_make_writer.clone()))
+                .with(file_make_writer.clone().map(log_layer))
                 .with(logger.memory_layer())
                 .with(sentry_layer)
                 // Must be here when using sentry
-                .with(log_layer(stdout_make_writer.clone()))
+                .with(stdout_make_writer.clone().map(log_layer))
                 .with(RedactionCacheReset)
                 .try_init()
             {
@@ -1612,8 +1643,8 @@ fn init_logger_once(
                 if !matches!(executable_type, "helper") && !matches!(executable_type, "cli") {
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(log_layer(stdout_make_writer.clone()))
-                        .with(log_layer(file_make_writer.clone()))
+                        .with(stdout_make_writer.clone().map(log_layer))
+                        .with(file_make_writer.clone().map(log_layer))
                         .with(logger.memory_layer())
                         .with(RedactionCacheReset)
                         .try_init()
@@ -1624,8 +1655,8 @@ fn init_logger_once(
                 } else {
                     match tracing_subscriber::registry()
                         .with(filter_layer)
-                        .with(log_layer(stdout_make_writer.clone()))
-                        .with(log_layer(file_make_writer.clone()))
+                        .with(stdout_make_writer.clone().map(log_layer))
+                        .with(file_make_writer.clone().map(log_layer))
                         .with(logger.memory_layer())
                         .with(RedactionCacheReset)
                         .try_init()
@@ -1642,7 +1673,7 @@ fn init_logger_once(
 
                 match tracing_subscriber::registry()
                     .with(filter_layer)
-                    .with(log_layer(stdout_make_writer.clone()))
+                    .with(stdout_make_writer.clone().map(log_layer))
                     .with(logger.memory_layer())
                     .with(android_layer)
                     .with(RedactionCacheReset)
@@ -1656,8 +1687,8 @@ fn init_logger_once(
             // Windows
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(log_layer(stdout_make_writer.clone()))
-                .with(log_layer(file_make_writer.clone()))
+                .with(stdout_make_writer.clone().map(log_layer))
+                .with(file_make_writer.clone().map(log_layer))
                 .with(logger.memory_layer())
                 .with(RedactionCacheReset)
                 .try_init()
@@ -1669,8 +1700,8 @@ fn init_logger_once(
             // Linux
             match tracing_subscriber::registry()
                 .with(filter_layer)
-                .with(log_layer(stdout_make_writer.clone()))
-                .with(log_layer(file_make_writer.clone()))
+                .with(stdout_make_writer.clone().map(log_layer))
+                .with(file_make_writer.clone().map(log_layer))
                 .with(logger.memory_layer())
                 .with(RedactionCacheReset)
                 .try_init()
@@ -2254,6 +2285,194 @@ mod tests {
         let reset = production.matches(".with(RedactionCacheReset)").count();
         assert!(chains > 0);
         assert_eq!(chains, reset, "a log chain without RedactionCacheReset");
+    }
+
+    /// Every file and console writer the logger starts goes through
+    /// [`log_writer`], which bounds its queue, and none is started for a
+    /// sink: a writer built anywhere else would hold tracing-appender's
+    /// default queue (4 MB) for the process's life.
+    #[test]
+    fn every_log_writer_is_bounded_and_none_writes_to_a_sink() {
+        // Git may check the file out with Windows line endings.
+        let source = include_str!("logger.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let builders = production
+            .matches(&format!("{}::default()", "NonBlockingBuilder"))
+            .count();
+        assert_eq!(builders, 1, "a writer built outside log_writer");
+        for unbounded in [
+            format!("{}::new(", "NonBlocking"),
+            format!("{}(", "non_blocking"),
+            format!("io::{}()", "sink"),
+        ] {
+            assert!(
+                !production.contains(&unbounded),
+                "{unbounded} in the logger"
+            );
+        }
+    }
+
+    /// A writer that takes its lines only once it is let through, and says
+    /// when it holds the first.
+    struct Gated {
+        reached: std::sync::mpsc::Sender<()>,
+        let_through: std::sync::mpsc::Receiver<()>,
+        written: Arc<AtomicUsize>,
+        open: bool,
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.open {
+                let _ = self.reached.send(());
+                let _ = self.let_through.recv();
+                self.open = true;
+            }
+            self.written.fetch_add(1, Ordering::Relaxed);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What a writer loses while its queue is full: the lines logged then,
+    /// and it counts them. The thread that logs does not wait for the
+    /// writing, and every line taken before is written once the writing
+    /// resumes.
+    #[test]
+    fn a_full_writer_queue_drops_the_new_lines_and_never_holds_the_logging_thread() {
+        let (reached, at_the_writer) = std::sync::mpsc::channel();
+        let (let_through, gate) = std::sync::mpsc::channel();
+        let written = Arc::new(AtomicUsize::new(0));
+        let (writer, guard) = log_writer(Gated {
+            reached,
+            let_through: gate,
+            written: written.clone(),
+            open: false,
+        });
+        let dropped = writer.error_counter();
+
+        // The writing thread holds the first line and does not return.
+        writer.make_writer().write_all(b"first\n").unwrap();
+        at_the_writer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writing thread took the first line");
+
+        // The queue takes what it was sized for, and no more.
+        let beyond = 1_000;
+        let started = Instant::now();
+        for _ in 0..LOG_WRITER_QUEUE_LINES + beyond {
+            writer.make_writer().write_all(b"line\n").unwrap();
+        }
+        let logged_in = started.elapsed();
+        assert_eq!(dropped.dropped_lines(), beyond);
+        assert!(
+            logged_in < Duration::from_secs(5),
+            "logging waited for the writer: {logged_in:?}"
+        );
+
+        // Writing resumes: everything the queue took is written, and
+        // nothing else.
+        let_through.send(()).unwrap();
+        let taken = 1 + LOG_WRITER_QUEUE_LINES;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while written.load(Ordering::Relaxed) < taken && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(written.load(Ordering::Relaxed), taken);
+        drop(guard);
+    }
+
+    /// The layer of a writer the executable does not have.
+    fn absent<S>() -> Option<fmt::Layer<S, RedactingFields, fmt::format::Format, NonBlocking>>
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        None::<NonBlocking>.map(log_layer)
+    }
+
+    /// One line at info and one at debug through `subscriber`.
+    fn log_at_info_and_debug(subscriber: impl tracing::Subscriber + Send + Sync + 'static) {
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("one line at info");
+            tracing::debug!("one line at debug");
+        });
+    }
+
+    /// `text` holds the info line, and the debug line when `level` lets it
+    /// through.
+    fn assert_lines_of(level: &str, label: &str, text: &str) {
+        assert!(text.contains("one line at info"), "{level} {label}: {text}");
+        assert_eq!(
+            text.contains("one line at debug"),
+            level == "debug",
+            "{level} {label}: {text}"
+        );
+    }
+
+    /// An executable that has no file log, or logs nothing to stdout, has no
+    /// layer for it. An absent layer changes nothing for the others: they
+    /// get the lines of the levels the filter lets through, in each order
+    /// the logger chains them.
+    #[test]
+    fn an_absent_writer_leaves_the_other_layers_their_lines() {
+        for level in ["info", "debug"] {
+            // No file, the console after the ring (the verbose daemons).
+            let logger = Logger::new();
+            let (console, console_received) = sink();
+            log_at_info_and_debug(
+                tracing_subscriber::registry()
+                    .with(EnvFilter::new(level))
+                    .with(absent())
+                    .with(logger.memory_layer())
+                    .with(Some(log_layer(console)))
+                    .with(RedactionCacheReset),
+            );
+            assert_lines_of(level, "console", &written(&console_received));
+            assert_lines_of(level, "ring", &logger.get_all_logs());
+
+            // No console, the file before the ring (a daemon, with reports).
+            let logger = Logger::new();
+            let (file, file_received) = sink();
+            log_at_info_and_debug(
+                tracing_subscriber::registry()
+                    .with(EnvFilter::new(level))
+                    .with(Some(log_layer(file)))
+                    .with(logger.memory_layer())
+                    .with(absent())
+                    .with(RedactionCacheReset),
+            );
+            assert_lines_of(level, "file", &written(&file_received));
+            assert_lines_of(level, "ring", &logger.get_all_logs());
+
+            // No console, then the file (a daemon, without reports).
+            let logger = Logger::new();
+            let (file, file_received) = sink();
+            log_at_info_and_debug(
+                tracing_subscriber::registry()
+                    .with(EnvFilter::new(level))
+                    .with(absent())
+                    .with(Some(log_layer(file)))
+                    .with(logger.memory_layer())
+                    .with(RedactionCacheReset),
+            );
+            assert_lines_of(level, "file", &written(&file_received));
+            assert_lines_of(level, "ring", &logger.get_all_logs());
+
+            // Neither: the ring alone.
+            let logger = Logger::new();
+            log_at_info_and_debug(
+                tracing_subscriber::registry()
+                    .with(EnvFilter::new(level))
+                    .with(absent())
+                    .with(logger.memory_layer())
+                    .with(absent())
+                    .with(RedactionCacheReset),
+            );
+            assert_lines_of(level, "ring", &logger.get_all_logs());
+        }
     }
 
     #[test]

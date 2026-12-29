@@ -33,12 +33,16 @@ pub struct ProcessOpenFiles {
     pub pid: u32,
     /// Open disk-backed file paths, read from the OS now.
     pub files: Vec<String>,
-    /// The start of the process that held the pid while its files were
-    /// read, in milliseconds since the Unix epoch, as every reader of a
-    /// live process derives it (`flodbadd::process_events::process_start_ms`).
-    /// `None` when it was not measured: the pid was read before and after
-    /// the files and the two readings disagreed, or the start could not be
-    /// read. A missing field (a sender that predates it) reads as `None`.
+    /// The start of the process that held the pid when the reading of its
+    /// files began, in milliseconds since the Unix epoch, as every reader of
+    /// a live process derives it
+    /// (`flodbadd::process_events::process_start_ms`). A process that lost
+    /// its pid never gets it back, so when this is another process than the
+    /// one the consumer knows under the pid, none of `files` is that one's,
+    /// whatever held the pid when the reading ended. `None` when it was not
+    /// measured: the process or its start could not be read, or the pid was
+    /// free when the reading began and taken before it ended. A missing
+    /// field (a sender that predates it) reads as `None`.
     pub start_ms: Option<u64>,
     /// The image of that process (`process_control::process_image_path`),
     /// under the same rule as `start_ms`.
@@ -224,18 +228,6 @@ fn read_occupant(pid: u32) -> Occupant {
     }
 }
 
-/// The identity reported for a pid read between two readings of its
-/// occupant: the readings when they are the same, nothing otherwise. Two
-/// different readings mean the pid changed hands (or its process replaced
-/// its image) while the files were read, so the files cannot be tied to
-/// either process.
-fn agreed_occupant(before: Option<Occupant>, after: Occupant) -> Occupant {
-    match before {
-        Some(before) if before == after => after,
-        _ => Occupant::default(),
-    }
-}
-
 /// The open files of each pid, `read` given the moment each process's read
 /// must end: its share of what is left of `budget`.
 fn collect_with(
@@ -265,9 +257,12 @@ fn collect_with(
     }
 
     let started = Instant::now();
-    // Every occupant is read once before the files and once after them, so
-    // the two readings bracket the moment the files were read.
-    let before: HashMap<u32, Occupant> =
+    // Every occupant is read once, before the files (and before the shared
+    // handle snapshot on Windows). A second reading after them, and no
+    // identity when the two disagreed, reported the files of a process that
+    // ended during the read without saying whose they were, and a consumer
+    // that knew an earlier process under the pid took them for its own.
+    let mut before: HashMap<u32, Occupant> =
         measured.iter().map(|pid| (*pid, occupant(*pid))).collect();
     flodbadd::open_files::begin_fresh_open_files_scan();
     let mut processes = Vec::new();
@@ -303,9 +298,9 @@ fn collect_with(
         }
     }
     for process in &mut processes {
-        let agreed = agreed_occupant(before.get(&process.pid).cloned(), occupant(process.pid));
-        process.start_ms = agreed.start_ms;
-        process.image_path = agreed.image_path;
+        let holder = before.remove(&process.pid).unwrap_or_default();
+        process.start_ms = holder.start_ms;
+        process.image_path = holder.image_path;
     }
     ProcessOpenFilesBatch {
         processes,
@@ -438,11 +433,12 @@ mod tests {
         );
     }
 
-    /// The occupant is read before and after the files: the same reading
-    /// both times is reported, a pid that changed hands in between (a later
-    /// process took it, or the process replaced its image) reports none.
+    /// The occupant reported is the one that held the pid when the reading
+    /// began, also when it ended or lost the pid before the reading did:
+    /// what a consumer needs to know is whether its own process still held
+    /// the pid then. A pid that was free then reports none.
     #[test]
-    fn the_occupant_is_reported_only_when_both_readings_agree() {
+    fn the_occupant_reported_held_the_pid_when_the_read_began() {
         let gh = Occupant {
             start_ms: Some(1_794_839_456_120),
             image_path: Some("/opt/homebrew/bin/gh".to_string()),
@@ -451,28 +447,35 @@ mod tests {
             start_ms: Some(1_794_850_000_000),
             image_path: Some("/usr/libexec/daemon".to_string()),
         };
-        let mut readings: HashMap<u32, Vec<Occupant>> = HashMap::from([
-            (11, vec![gh.clone(), gh.clone()]),
-            // Another process took the pid while its files were read.
-            (12, vec![gh.clone(), daemon.clone()]),
-            // The process exited while its files were read.
-            (13, vec![daemon.clone(), Occupant::default()]),
-            (14, vec![Occupant::default(), Occupant::default()]),
-        ]);
+        let holders: std::cell::RefCell<HashMap<u32, Occupant>> =
+            std::cell::RefCell::new(HashMap::from([
+                (11, gh.clone()),
+                (12, gh.clone()),
+                (13, daemon.clone()),
+                (14, Occupant::default()),
+            ]));
         let batch = collect_with(
             &[11, 12, 13, 14],
             MEASUREMENT_BUDGET,
-            |_, _| complete(vec!["/Library/Keychains/system-keychain-2.db".to_string()]),
-            |pid| readings.get_mut(&pid).unwrap().remove(0),
+            |pid, _| {
+                match pid {
+                    // Another process takes the pid while its files are read.
+                    12 | 14 => holders.borrow_mut().insert(pid, daemon.clone()),
+                    // The process ends while its files are read.
+                    13 => holders.borrow_mut().remove(&pid),
+                    _ => None,
+                };
+                complete(vec!["/Library/Keychains/system-keychain-2.db".to_string()])
+            },
+            |pid| holders.borrow().get(&pid).cloned().unwrap_or_default(),
         );
-        assert!(readings.values().all(Vec::is_empty), "two readings each");
         let identity = |pid: u32| {
             let process = batch.processes.iter().find(|p| p.pid == pid).unwrap();
             (process.start_ms, process.image_path.clone())
         };
         assert_eq!(identity(11), (gh.start_ms, gh.image_path.clone()));
-        assert_eq!(identity(12), (None, None));
-        assert_eq!(identity(13), (None, None));
+        assert_eq!(identity(12), (gh.start_ms, gh.image_path.clone()));
+        assert_eq!(identity(13), (daemon.start_ms, daemon.image_path.clone()));
         assert_eq!(identity(14), (None, None));
     }
 

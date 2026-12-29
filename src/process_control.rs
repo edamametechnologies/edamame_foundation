@@ -26,6 +26,14 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+mod agent_stop;
+pub use agent_stop::{
+    agent_stop_call_budget, stop_agent_processes, AgentProcessOutcome, AgentStopAction,
+    AgentStopReport, AgentStopRequest, ProcessRef, AGENT_STOP_MAX_GRACE_MS, AGENT_STOP_ORDER,
+    AGENT_STOP_UNSUPPORTED, OUTCOME_FAILED, OUTCOME_FORCED, OUTCOME_GONE, OUTCOME_REFUSED,
+    OUTCOME_RUNNING, OUTCOME_STOPPED, ROLE_DESCENDANT, ROLE_HOST, ROLE_SEPARABLE,
+};
+
 /// Outcome of one kill request. `Refused` and `IdentityMismatch` mean the
 /// kill was NOT attempted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +118,13 @@ fn paths_match(expected: &str, observed: &str) -> bool {
     } else {
         e == o
     }
+}
+
+/// Whether `name` (lower case, no `.exe`) is one of the image names EDAMAME
+/// never terminates.
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) fn is_protected_basename(name: &str) -> bool {
+    PROTECTED_BASENAMES.contains(&name)
 }
 
 /// Refusal reason for pids EDAMAME must never terminate, `None` when the

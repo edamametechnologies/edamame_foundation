@@ -15,6 +15,7 @@ use undeadlock::{CustomMutex, CustomMutexExt};
 pub static HELPER_FATAL_ERROR: AtomicBool = AtomicBool::new(false);
 
 pub const UTILITY_ORDER_NAMES: &[&str] = &[
+    "agent_stop",
     "arp_resolve",
     "attest_binaries",
     "attest_dev_trees",

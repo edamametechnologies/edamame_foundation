@@ -7,7 +7,6 @@ pre-build = [
 [build.env]
 passthrough = [
     "EDAMAME_APP_SENTRY",
-    "PWNED_API_KEY",
     "EDAMAME_TARGET",
     "EDAMAME_CORE_TARGET",
     "EDAMAME_CORE_SERVER",

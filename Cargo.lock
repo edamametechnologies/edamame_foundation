@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.4.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#ec41e3fda49cfb4bac34fdd79ca939c9bdfa262e"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#ff0483e87d699f9f529a4914ab65ec32bb5d055c"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4095,7 +4095,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#138c03b019a761627686a44cc7155e3d28029b63"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#7c148576e17c9522c494662067d134d71ff8551b"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4452,7 +4452,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "undeadlock"
 version = "1.2.0"
-source = "git+https://github.com/edamametechnologies/undeadlock?branch=main#fc72138dfe73d5a3d6ca78dfc24711f7a8f3bb07"
+source = "git+https://github.com/edamametechnologies/undeadlock?branch=main#5a7770cbc5593549a02f75ac229c9d4483940aff"
 dependencies = [
  "dashmap",
  "tokio",

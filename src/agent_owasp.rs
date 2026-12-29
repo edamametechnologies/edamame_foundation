@@ -208,7 +208,7 @@ const OWASP_CATALOG: &[(
         Strong,
         "Code execution lands on the host EDAMAME watches: the sandbox-exploitation check grades suspicious process lineage, corroborated by L7 attribution and file-system-tampering.",
         MonitoringOnly,
-        "Suspicious execution is detected and graded; the offending process is not sandboxed and EDAMAME never kills it on its own. An operator can terminate it through the operator-only kill_process RPC.",
+        "Suspicious execution is detected and graded; the offending process is not sandboxed. EDAMAME stops an agent on its own only when the operator or the organization has switched the agent kill switch on, which is off by default. An operator can terminate a process through the operator-only kill_process RPC.",
     ),
     (
         "ASI06",
@@ -253,7 +253,7 @@ const OWASP_CATALOG: &[(
         Strong,
         "A rogue agent is exactly what the two-plane model catches -- divergence verdict, drift, and attack-pattern findings -- and observer-independence guarantees it cannot dismiss its own findings.",
         PartialEnforcement,
-        "Operators can pause the host transcript observer per agent and terminate a process through the operator-only kill_process RPC; nothing is contained or killed automatically, and an egress kill is not wired. Pair with a host sandbox (nono/srt) for prevention.",
+        "Operators can pause the host transcript observer per agent and terminate a process through the operator-only kill_process RPC. EDAMAME stops an agent on its own only when the operator or the organization has switched the agent kill switch on, which is off by default; nothing is contained otherwise, and an egress kill is not wired. Pair with a host sandbox (nono/srt) for prevention.",
     ),
     // OWASP Top 10 for LLM Applications (2025).
     (
@@ -730,6 +730,31 @@ mod tests {
         assert!(
             row("ASI05").enforcement_note.contains("kill_process"),
             "ASI05 enforcement note must name the operator-only kill_process RPC"
+        );
+        // An agent can be stopped without the operator, behind a switch that
+        // is off by default: the two notes that speak of stopping say so,
+        // and neither still claims that nothing is ever stopped
+        // automatically.
+        for id in ["ASI05", "ASI10"] {
+            let note = &row(id).enforcement_note;
+            assert!(
+                note.contains("agent kill switch") && note.contains("off by default"),
+                "{id} must say the kill switch exists and is off by default: {note}"
+            );
+            assert!(
+                note.contains("only when the operator or the organization"),
+                "{id} must say who switches it on: {note}"
+            );
+            for stale in ["never kills", "killed automatically", "never stops"] {
+                assert!(!note.contains(stale), "{id} still says '{stale}': {note}");
+            }
+        }
+        // Runaway recursion is not a trigger of the kill switch.
+        assert!(
+            row("ASI08")
+                .enforcement_note
+                .contains("does not auto-suspend"),
+            "ASI08: recursion stops nothing"
         );
     }
 

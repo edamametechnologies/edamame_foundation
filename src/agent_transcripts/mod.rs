@@ -9,13 +9,11 @@
 //! path (`helper_rx_utility::utility_collect_agent_transcripts` calls the
 //! same functions on the other side of the macOS sandbox boundary).
 //!
-//! The Node-side extrapolators in the per-agent plugin repos still ship and
-//! still push behavioral models; the observer is additive. Hash-skip on the
-//! core side prevents redundant LLM work when both producers emit equivalent
-//! payloads.
+//! The observer is the only producer of behavioral models: the per-agent
+//! EDAMAME plugins that once pushed their own are closed since 2.4.0.
 //!
 //! On iOS / Android the module compiles but every adapter returns an empty
-//! payload (the agent plugins only install on desktop targets). Keeping the
+//! payload (the agents run on desktop targets only). Keeping the
 //! types available unconditionally means `edamame_core` can reference
 //! `CollectResult` without target-specific cfg fences.
 
@@ -759,11 +757,21 @@ pub fn collect(
 /// economics. Runs on the collection side where the transcript files are
 /// reachable, once per unchanged file (called from the session cache on a
 /// miss), so no per-call work depends on the window width.
+///
+/// The override text is read, parsed and let go here: the economics and the
+/// tool error details are its only readers, and a consumer reads
+/// `economics_raw_text` only from a collector that did not parse the
+/// economics (an older helper). Left on the session, it would stay in the
+/// session cache for as long as the file does not change: up to 16 MiB for a
+/// transcript over the read cap, the whole usage-bearing sibling for a
+/// Cursor export.
 pub(crate) fn finish_session(session: &mut CollectedRawSession) {
     let resolved = economics_override_text(&session.source_path);
     session.economics_raw_text = resolved.text;
     session.economics_truncated = resolved.truncated;
     derive_session_facts(session);
+    // Not `clear()`, which would keep the buffer.
+    session.economics_raw_text = String::new();
 }
 
 /// The part of [`finish_session`] that reads the session's texts only.
@@ -812,16 +820,9 @@ pub fn collect_to_json(
     if !options.include_raw_text {
         strip_raw_text(&mut result.payload);
     }
-    // Core reads `economics_raw_text` only when `economics` is missing (an
-    // older helper). Once the economics are parsed here, the text -- a
-    // head+tail copy of up to 16 MiB for a transcript over the read cap, on
-    // top of `raw_text` -- only fattens every response the helper serializes
-    // and the app parses.
-    for session in &mut result.payload.sessions {
-        if session.economics.is_some() {
-            session.economics_raw_text.clear();
-        }
-    }
+    // `economics_raw_text` is already empty: `finish_session` parses the
+    // economics from it and lets it go, so it reaches neither the session
+    // cache nor a response.
     serde_json::to_string(&result).map_err(|e| anyhow::anyhow!(e))
 }
 
@@ -1169,6 +1170,19 @@ fn economics_override_text(source_path: &str) -> EconomicsOverride {
         text: String::new(),
         truncated: false,
     }
+}
+
+/// The text a session's economics are parsed from when it is not the
+/// session's own `raw_text` (the two cases of `economics_override_text`),
+/// read again from the transcript files; empty when `raw_text` carries the
+/// usage.
+///
+/// A collected session does not carry this text: `finish_session` parses it
+/// and lets it go. Through 2.4.0 it stayed on the sessions [`collect`]
+/// returned, so a hash a caller of [`collect`] stored of a whole payload
+/// covers it: this is what that caller reads to recognize such a hash.
+pub fn economics_source_text(source_path: &str) -> String {
+    economics_override_text(source_path).text
 }
 
 /// File mtime in seconds since unix epoch. Returns 0 on error.

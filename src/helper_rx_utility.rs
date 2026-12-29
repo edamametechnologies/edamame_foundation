@@ -1404,6 +1404,25 @@ pub async fn utility_kill_process(arg1: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("Failed to serialize kill_process outcome: {}", e))
 }
 
+/// Stop, or probe, the running processes of AI agents named by slug (L2
+/// thin delegate). `arg1` is a `process_control::AgentStopRequest` as JSON;
+/// the answer is its `AgentStopReport` as JSON. The request names agents
+/// only: what an agent's processes are is read here, from the published stop
+/// plans, and the guards (this product's programs, system and session
+/// processes, a pid handed out again) live in the shared function. No caller
+/// home is needed: nothing under a home is read.
+pub async fn utility_agent_stop(arg1: &str) -> Result<String> {
+    let request: crate::process_control::AgentStopRequest = serde_json::from_str(arg1)
+        .map_err(|e| anyhow::anyhow!("agent_stop: invalid arguments: {}", e))?;
+    // Process table reads, the grace period, and the wait for a forced stop.
+    let report = run_blocking(crate::process_control::AGENT_STOP_ORDER, move || {
+        crate::process_control::stop_agent_processes(&request)
+    })
+    .await?;
+    serde_json::to_string(&report)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize agent_stop report: {}", e))
+}
+
 /// Reveal a path in the operator's file manager. Crosses the macOS sandbox
 /// boundary so transcript / instruction folders under the real home are
 /// openable from the sandboxed app. `path` is absolute or a dash-encoded
@@ -1991,7 +2010,9 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
     // probe); the core reads a status without it as unmeasured delivery.
     // `attribution`: what the monitor's writer attribution dropped (its
     // deferred lookups, the ETW access record's bound); a status without it
-    // comes from an older helper. `own_check_files_excluded`: the probe
+    // comes from an older helper. `writer_outcomes`: how the lookups of the
+    // sensitive writes ended (`flodbadd::fim::FimWriterOutcomes`).
+    // `own_check_files_excluded`: the probe
     // files of this product's own checks the store kept out
     // (`FimEventStore::exclude_own_check_files`). `own_check_adoption`:
     // whether this process can take over the checks the application
@@ -2010,6 +2031,7 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "last_event_time": store.latest_timestamp().map(|ts| ts.to_rfc3339()),
                 "delivery": delivery,
                 "attribution": flodbadd::fim::attribution_counters(),
+                "writer_outcomes": flodbadd::fim::writer_outcomes(),
                 "own_check_files_excluded": store.own_check_files_excluded(),
                 "own_check_adoption": own_check_adoption,
             }),
@@ -2020,6 +2042,7 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "last_event_time": null,
                 "delivery": null,
                 "attribution": null,
+                "writer_outcomes": null,
                 "own_check_files_excluded": null,
                 "own_check_adoption": own_check_adoption,
             }),
@@ -2713,8 +2736,21 @@ mod tests {
         })
         .to_string();
         let pids = serde_json::to_string(&[std::process::id()]).unwrap();
+        // A probe, of an agent no plan names: the table is read and nothing
+        // is stopped.
+        let probe = serde_json::json!({
+            "agents": ["no_such_agent"],
+            "action": "probe",
+            "root": null,
+            "grace_ms": 0,
+        })
+        .to_string();
 
         let mut cases: Vec<(&'static str, BoxedOrder)> = vec![
+            (
+                "agent_stop",
+                Box::pin(async move { utility_agent_stop(&probe).await }),
+            ),
             (
                 "process_events_since",
                 Box::pin(async move { utility_process_events_since("0", &pids).await }),
@@ -2776,6 +2812,45 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `agent_stop` takes a request as JSON and answers a report as JSON; a
+    /// request it cannot read is an error that names the order, and nothing
+    /// is read or stopped for it.
+    #[tokio::test]
+    async fn the_agent_stop_order_answers_a_report() {
+        let probe = r#"{"agents":["no_such_agent"],"action":"probe","root":null,"grace_ms":0}"#;
+        let answer = utility_agent_stop(probe).await.expect("a report");
+        let report: crate::process_control::AgentStopReport =
+            serde_json::from_str(&answer).expect("the report");
+        assert!(report.processes.is_empty(), "{answer}");
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) {
+            assert!(report.measured, "{answer}");
+            assert!(report.detail.contains("no_such_agent"), "{answer}");
+        } else {
+            assert!(!report.measured, "{answer}");
+        }
+        for unreadable in [
+            "",
+            "{}",
+            r#"{"agents":["no_such_agent"],"action":"kill","root":null,"grace_ms":0}"#,
+            r#"{"agents":["no_such_agent"],"action":"probe","root":null}"#,
+            r#"{"agents":"no_such_agent","action":"probe","root":null,"grace_ms":0}"#,
+        ] {
+            let error = utility_agent_stop(unreadable)
+                .await
+                .expect_err("a request that cannot be read");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("agent_stop: invalid arguments"),
+                "{error}"
+            );
+        }
     }
 
     /// The file-events payload's version tag ends with a character outside
@@ -2843,6 +2918,7 @@ mod tests {
                 "last_event_time": null,
                 "delivery": null,
                 "attribution": null,
+                "writer_outcomes": null,
                 "own_check_files_excluded": null,
             })
         );

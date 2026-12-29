@@ -1019,6 +1019,65 @@ fn codex_event_text(value: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Writes `text` as an executable at `path`, for a test that then starts
+    /// it. A child process writes the file, never this one: a file this
+    /// process holds open for writing is inherited by any process another
+    /// test starts at that moment, until that process has replaced its image,
+    /// and Linux refuses to start a program that is open for writing
+    /// (ETXTBSY, "Text file busy").
+    #[cfg(unix)]
+    fn write_program(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+
+    /// A program a test wrote starts while other tests start programs of
+    /// their own: with `std::fs::write` some of these starts are refused on
+    /// Linux.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_a_test_wrote_starts_beside_other_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let done = AtomicBool::new(false);
+        let refused: Vec<String> = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/bin/sh")
+                            .args(["-c", ":"])
+                            .status();
+                    }
+                });
+            }
+            let refused = (0..200)
+                .filter_map(|i| {
+                    let program = dir.path().join(format!("program-{i}"));
+                    write_program(&program, "#!/bin/sh\nexit 0\n");
+                    std::process::Command::new(&program)
+                        .status()
+                        .err()
+                        .map(|e| e.to_string())
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            refused
+        });
+        assert!(refused.is_empty(), "{} refused: {refused:?}", refused.len());
+    }
+
     #[test]
     fn claude_object_result_is_extracted() {
         let out = r#"{"type":"result","subtype":"success","result":"{\"summary\":\"ok\"}","total_cost_usd":0.01}"#;
@@ -1217,16 +1276,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn insight_refuses_a_root_home_before_the_cli_starts() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("started");
         let cli = dir.path().join("claude");
-        std::fs::write(
+        write_program(
             &cli,
-            format!("#!/bin/sh\ntouch '{}'\necho '{{}}'\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\necho '{{}}'\n", marker.display()),
+        );
         let mut looked_up = false;
         let err = match prepare_agent_cli_with(
             "claude_code",
@@ -1254,7 +1310,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_cli_takes_the_home_the_check_resolved() {
-        use std::os::unix::fs::PermissionsExt;
         // SAFETY: geteuid has no preconditions and cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             // As root a planted directory is root's: refused, covered above.
@@ -1271,15 +1326,13 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let seen = dir.path().join("seen-home");
         let cli = dir.path().join("claude");
-        std::fs::write(
+        write_program(
             &cli,
-            format!(
+            &format!(
                 "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$HOME\" > '{}'\necho '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
                 seen.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut lookup_home = None;
         let prepared = prepare_agent_cli_with(
@@ -1315,7 +1368,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn insight_runs_for_the_process_own_home() {
-        use std::os::unix::fs::PermissionsExt;
         // SAFETY: geteuid has no preconditions and cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             // As root a planted directory is root's: covered above.
@@ -1323,12 +1375,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("claude");
-        std::fs::write(
+        write_program(
             &cli,
             "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"result\",\"result\":\"ok\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let prepared = prepare_agent_cli_with(
             "claude_code",
             Some(dir.path()),

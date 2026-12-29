@@ -130,5 +130,8 @@ jobs:
       - name: Test the lint ratchet
         run: python3 -m unittest discover -s ci -p 'test_lint_ratchet.py'
 
+      - name: Every workflow download is tried again
+        run: python3 -m unittest discover -s ci -p 'test_workflow_downloads.py'
+
       - name: Shell and workflow lint ratchet
         run: python3 ci/lint_ratchet.py check

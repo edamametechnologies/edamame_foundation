@@ -211,7 +211,10 @@ const ORDER_BUDGET_HEADROOM: std::time::Duration = std::time::Duration::from_sec
 ///   [`crate::publisher_attestation::BINARY_ATTESTATION_BUDGET`] and
 ///   [`crate::process_open_files::MEASUREMENT_BUDGET`];
 /// - `run_agent_cli_insight` waits for the CLI up to
-///   [`crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS`].
+///   [`crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS`];
+/// - `agent_stop` waits for the processes it asked to quit, at most
+///   [`crate::process_control::agent_stop_call_budget`] of the longest grace
+///   period.
 fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Duration {
     use std::time::Duration;
     let budget = match (ordertype, subordertype) {
@@ -228,6 +231,11 @@ fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Durat
         ("utilityorder", "process_open_files") => crate::process_open_files::MEASUREMENT_BUDGET,
         ("utilityorder", "run_agent_cli_insight") => {
             Duration::from_secs(crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS)
+        }
+        ("utilityorder", crate::process_control::AGENT_STOP_ORDER) => {
+            crate::process_control::agent_stop_call_budget(
+                crate::process_control::AGENT_STOP_MAX_GRACE_MS,
+            )
         }
         _ => return crate::helper_watchdog::SLOW_UTILITY_ORDER,
     };
@@ -1186,6 +1194,7 @@ pub async fn rpc_run(
             "read_instruction_content" => utility_read_instruction_content(arg1, arg2).await,
             "reveal_path_in_file_manager" => utility_reveal_path_in_file_manager(arg1, arg2).await,
             "kill_process" => utility_kill_process(arg1).await,
+            "agent_stop" => utility_agent_stop(arg1).await,
             "collect_workspace_inventory" => utility_collect_workspace_inventory(arg1, arg2).await,
             "confirm_absent_instruction_paths" => {
                 utility_confirm_absent_instruction_paths(arg1, arg2).await
@@ -3056,6 +3065,11 @@ mod tests {
         assert_eq!(
             order_slow_threshold("utilityorder", "run_agent_cli_insight"),
             Duration::from_secs(crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS) + headroom
+        );
+        // A stop that waits its whole grace period is not a slow order.
+        assert_eq!(
+            order_slow_threshold("utilityorder", "agent_stop"),
+            Duration::from_secs(30 + 2 + 5) + headroom
         );
         for order in ["get_sessions", "get_file_events", "process_events_since"] {
             assert_eq!(

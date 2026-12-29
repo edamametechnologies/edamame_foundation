@@ -42,7 +42,7 @@
 //! extraction pass over them (observed on a real home: 14d cold 25 s, then a
 //! 3d call right after it still 16 s). With mtime-first eviction an overflowing
 //! wide window only drops its own oldest tail.
-//! The default cap is 256 MiB, overridable with
+//! The default cap is 512 MiB ([`DEFAULT_CACHE_BYTES`]), overridable with
 //! `EDAMAME_TRANSCRIPT_SESSION_CACHE_BYTES`.
 //!
 //! Lock discipline: the (potentially multi-MB) `CollectedRawSession` clone a
@@ -69,11 +69,12 @@ use super::CollectedRawSession;
 /// Default byte budget for the session cache when the env override is unset or
 /// unparseable. Sized to hold a large working set of stable sessions while
 /// bounding helper/core RSS.
-/// Default budget. An entry counts its four text copies (`user_text`,
-/// `assistant_text`, `raw_text`, `economics_raw_text`), roughly 3x the file
-/// size, and a busy operator accumulates ~110 MB of Claude Code transcripts in
-/// 14 days, so 256 MB could not hold a two-week window at all. 512 MB holds
-/// it; `EDAMAME_TRANSCRIPT_SESSION_CACHE_BYTES` overrides either way.
+/// Default budget. An entry counts its three text copies (`user_text`,
+/// `assistant_text`, `raw_text`; the economics override text is parsed and
+/// let go before the session is cached), roughly 3x the file size, and a busy
+/// operator accumulates ~110 MB of Claude Code transcripts in 14 days, so
+/// 256 MiB could not hold a two-week window at all. 512 MiB holds it;
+/// `EDAMAME_TRANSCRIPT_SESSION_CACHE_BYTES` overrides either way.
 const DEFAULT_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Fixed per-entry overhead added to the measured string bytes so tiny entries
@@ -729,6 +730,70 @@ mod tests {
         assert_eq!(cache.map.len(), 1);
         assert_eq!(cache.order.len(), 1);
         assert_eq!(cache.total_bytes, 10 + ENTRY_OVERHEAD_BYTES);
+    }
+
+    /// The usage-bearing text the economics are parsed from (a `.jsonl`
+    /// sibling of a `.txt` export here, up to the read cap for a long
+    /// session) is not kept once they are parsed: neither in the cache nor
+    /// in the session handed back, on a miss as on a hit. The economics
+    /// parsed from it are.
+    #[test]
+    fn the_economics_text_is_not_kept_once_the_economics_are_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = write_file(dir.path(), "s.txt", "user:\nhello\n\nassistant:\nhi\n");
+        // One assistant turn with usage, then lines the parser skips: 1 MiB.
+        let mut sibling = String::from(concat!(
+            r#"{"type":"assistant","timestamp":"2026-05-06T18:15:10.000Z","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1200,"output_tokens":340,"cache_read_input_tokens":900}}}"#,
+            "\n",
+        ));
+        let filler = "x".repeat(1023);
+        while sibling.len() < 1024 * 1024 {
+            sibling.push_str(&filler);
+            sibling.push('\n');
+        }
+        write_file(dir.path(), "s.jsonl", &sibling);
+        let source_path = txt.to_string_lossy().into_owned();
+        let build = |parsed: ParsedTranscript| {
+            let mut session = session_with_user(&parsed.user_text);
+            session.source_path = source_path.clone();
+            session
+        };
+
+        let miss = get_or_build_session(&txt, false, build).unwrap();
+        let economics = miss
+            .economics
+            .clone()
+            .expect("economics parsed on the miss");
+        assert_eq!(economics.input_tokens, 1200);
+        assert_eq!(economics.output_tokens, 340);
+        assert_eq!(economics.cache_read_input_tokens, 900);
+
+        let (kept_text, accounted) = with_cache(|cache| {
+            cache
+                .map
+                .values()
+                .find(|entry| entry.session.source_path == source_path)
+                .map(|entry| (entry.session.economics_raw_text.capacity(), entry.bytes))
+        })
+        .expect("session cache lock")
+        .expect("the session is cached");
+        println!(
+            "session_cache: the entry keeps {kept_text} bytes of economics text \
+             ({accounted} bytes accounted, {} bytes in the session handed back)",
+            miss.economics_raw_text.capacity()
+        );
+        assert_eq!(kept_text, 0, "economics text kept in the cache");
+        assert_eq!(
+            miss.economics_raw_text.capacity(),
+            0,
+            "economics text kept in the session handed back"
+        );
+
+        let hit =
+            get_or_build_session(&txt, false, |_| panic!("build must not run on a cache hit"))
+                .unwrap();
+        assert_eq!(hit.economics, Some(economics));
+        assert!(hit.economics_raw_text.is_empty());
     }
 
     /// Not an assertion: times three collection passes over the REAL Claude

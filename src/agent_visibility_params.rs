@@ -901,6 +901,82 @@ pub struct AgentIdentityPathsJSON {
     pub scope_lineage_paths: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// One way a program of an agent is recognised among the running processes:
+/// an entry of an [`AgentStopPlanJSON`].
+///
+/// A process is the entry's when the entry is published for this platform,
+/// the tool its image names is one of `names` (the image's file name without
+/// `.exe`, or, for a release installed under its version number, the
+/// directory that names the tool), its image path holds none of
+/// `path_excludes`, and, when the entry lists any evidence (`path_needles`,
+/// `script_needles`, `titles`), one piece of it holds. Everything is lower
+/// case; a needle is written with `/` and looked for in the lowercased path
+/// with `\` read as `/`. An entry that names a script runtime always lists
+/// evidence: the runtime's name alone is every program that runs on it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentStopEntryJSON {
+    /// Where the entry applies: `macos`, `linux`, `windows`.
+    pub platforms: Vec<String>,
+    /// The tools the image may name.
+    pub names: Vec<String>,
+    /// Evidence: one of these is in the image path.
+    pub path_needles: Vec<String>,
+    /// None of these is in the image path (another product whose program has
+    /// the same name).
+    pub path_excludes: Vec<String>,
+    /// Evidence, for a runtime: one of these is in the path of the script it
+    /// runs, its first argument that is not an option.
+    pub script_needles: Vec<String>,
+    /// Evidence, for a runtime of `title_runtimes`: the title the program
+    /// gave itself in place of its command line is one of these, whole.
+    pub titles: Vec<String>,
+}
+
+impl AgentStopEntryJSON {
+    /// Whether the entry is published for `platform`.
+    pub fn applies_to(&self, platform: DesktopPlatform) -> bool {
+        self.platforms.iter().any(|name| name == platform.as_str())
+    }
+
+    /// Whether the entry asks for more than the name of the image.
+    pub fn lists_evidence(&self) -> bool {
+        !self.path_needles.is_empty() || !self.script_needles.is_empty() || !self.titles.is_empty()
+    }
+}
+
+/// How the running processes of one agent are found when they are to be
+/// stopped (`process_control::stop_agent_processes`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentStopPlanJSON {
+    /// The agent's own programs: stopped without closing the program that
+    /// hosts them.
+    pub separable: Vec<AgentStopEntryJSON>,
+    /// The program the agent cannot be separated from (an editor, a desktop
+    /// application): closed only when no separable process is running.
+    pub host: Vec<AgentStopEntryJSON>,
+    /// The agent's code signers, where a platform measures them (those of
+    /// the detection params' `agent_code_signers`). Published for a later
+    /// check of the signature; no process is picked by them.
+    pub signers: Vec<crate::vuln_detector_params::CodeSignerJSON>,
+    /// Whether a process of the agent that runs as the system account is
+    /// stopped too.
+    pub include_privileged: bool,
+    /// The platforms the plan was measured on with the real product. A
+    /// platform that is not listed is still to validate.
+    pub validated_platforms: Vec<String>,
+    /// What is still to measure on real machines, in words.
+    pub to_measure: Vec<String>,
+}
+
+impl AgentStopPlanJSON {
+    /// Whether the plan was measured on `platform` with the real product.
+    pub fn is_validated_on(&self, platform: DesktopPlatform) -> bool {
+        self.validated_platforms
+            .iter()
+            .any(|name| name == platform.as_str())
+    }
+}
+
 /// What the transcript parser does not take as the agent's own actions when
 /// it derives the expected traffic, ports and acted-on paths of a session.
 ///
@@ -1227,6 +1303,11 @@ pub struct AgentVisibilityParamsJSON {
     /// Which agent a process belongs to, by name and path (see
     /// [`AgentIdentityPathsJSON`]).
     pub agent_identity_paths: AgentIdentityPathsJSON,
+    /// Per agent type, how its running processes are found when they are to
+    /// be stopped (see [`AgentStopPlanJSON`]). Not a tolerant list: an entry
+    /// this build cannot read refuses the file, and nothing is stopped on a
+    /// plan read in part.
+    pub agent_stop_plans: std::collections::BTreeMap<String, AgentStopPlanJSON>,
 }
 
 /// Normalized runtime snapshot of the agent-visibility params.
@@ -1287,6 +1368,10 @@ pub struct AgentVisibilityParams {
     /// Which agent a process belongs to, by name and path: needles and agent
     /// types lowercased, path patterns as written.
     pub agent_identity_paths: AgentIdentityPathsJSON,
+    /// Per agent type (lower case), its stop plan: names, needles, titles
+    /// and platforms lowercased, needles with `/`; an entry with an empty
+    /// name, platform or needle dropped.
+    pub agent_stop_plans: std::collections::BTreeMap<String, AgentStopPlanJSON>,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -1542,6 +1627,67 @@ fn normalize_agent_identity_paths(paths: &AgentIdentityPathsJSON) -> AgentIdenti
     }
 }
 
+/// Lowercases the stop plans and writes their needles with `/`. An entry
+/// with an empty name, platform or needle is dropped whole: an empty needle
+/// is in every path, and an entry that lost its evidence would recognise
+/// every program of its name.
+fn normalize_agent_stop_plans(
+    plans: &std::collections::BTreeMap<String, AgentStopPlanJSON>,
+) -> std::collections::BTreeMap<String, AgentStopPlanJSON> {
+    let text = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|item| item.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let path = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|item| item.trim().to_ascii_lowercase().replace('\\', "/"))
+            .collect()
+    };
+    let entries = |list: &[AgentStopEntryJSON]| -> Vec<AgentStopEntryJSON> {
+        list.iter()
+            .map(|entry| AgentStopEntryJSON {
+                platforms: text(&entry.platforms),
+                names: text(&entry.names),
+                path_needles: path(&entry.path_needles),
+                path_excludes: path(&entry.path_excludes),
+                script_needles: path(&entry.script_needles),
+                titles: text(&entry.titles),
+            })
+            .filter(|entry| {
+                !entry.names.is_empty()
+                    && !entry.platforms.is_empty()
+                    && [
+                        &entry.platforms,
+                        &entry.names,
+                        &entry.path_needles,
+                        &entry.path_excludes,
+                        &entry.script_needles,
+                        &entry.titles,
+                    ]
+                    .iter()
+                    .all(|list| list.iter().all(|item| !item.is_empty()))
+            })
+            .collect()
+    };
+    plans
+        .iter()
+        .map(|(agent, plan)| {
+            (
+                agent.trim().to_ascii_lowercase(),
+                AgentStopPlanJSON {
+                    separable: entries(&plan.separable),
+                    host: entries(&plan.host),
+                    signers: plan.signers.clone(),
+                    include_privileged: plan.include_privileged,
+                    validated_platforms: text(&plan.validated_platforms),
+                    to_measure: plan.to_measure.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 impl AgentVisibilityParams {
     pub fn new_from_json(json: &AgentVisibilityParamsJSON) -> Self {
         let lower =
@@ -1693,6 +1839,7 @@ impl AgentVisibilityParams {
                 .map(|(agent, markers)| (agent.trim().to_ascii_lowercase(), markers.clone()))
                 .collect(),
             agent_identity_paths: normalize_agent_identity_paths(&json.agent_identity_paths),
+            agent_stop_plans: normalize_agent_stop_plans(&json.agent_stop_plans),
             skipped_entries: Vec::new(),
         }
     }
@@ -2043,6 +2190,22 @@ pub fn agent_title_runtimes() -> Vec<String> {
         .agent_identity_paths
         .title_runtimes
         .clone()
+}
+
+/// `agent_type`'s stop plan: how its running processes are found when they
+/// are to be stopped. `None` for an agent type the params publish no plan
+/// for: nothing of it is stopped.
+pub fn agent_stop_plan(agent_type: &str) -> Option<AgentStopPlanJSON> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_stop_plans
+        .get(&agent_type.trim().to_ascii_lowercase())
+        .cloned()
+}
+
+/// Every published stop plan, by agent type.
+pub fn agent_stop_plans() -> std::collections::BTreeMap<String, AgentStopPlanJSON> {
+    PARAMS_SNAPSHOT.load().agent_stop_plans.clone()
 }
 
 /// The parent images `agent_type`'s tool processes have, and those of them
@@ -3033,6 +3196,174 @@ mod tests {
 
     fn embedded_visibility_value() -> serde_json::Value {
         serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("embedded snapshot is valid JSON")
+    }
+
+    /// Every agent the detection params name has a stop plan with at least
+    /// one entry, entries normalized, and no plan stops what runs as the
+    /// system account.
+    #[test]
+    fn test_stop_plans_are_published_for_every_named_agent() {
+        let plans = build_fallback_params().agent_stop_plans;
+        let cve: serde_json::Value =
+            serde_json::from_str(&crate::cve_detection_params_db::CVE_DETECTION_PARAMS_DB)
+                .expect("embedded detection params");
+        let named: Vec<String> = cve["agent_process_names"]
+            .as_object()
+            .expect("agent_process_names")
+            .keys()
+            .cloned()
+            .collect();
+        assert!(!named.is_empty());
+        assert_eq!(plans.keys().cloned().collect::<Vec<_>>(), named);
+        for (agent, plan) in &plans {
+            assert!(
+                !plan.separable.is_empty() || !plan.host.is_empty(),
+                "{agent}"
+            );
+            assert!(!plan.include_privileged, "{agent}");
+            // Not measured on a platform it names: it says what is to measure.
+            assert!(
+                !plan.to_measure.is_empty()
+                    || DesktopPlatform::ALL
+                        .iter()
+                        .all(|platform| plan.is_validated_on(*platform)),
+                "{agent}"
+            );
+            assert_eq!(
+                plan.signers,
+                crate::vuln_detector_params::agent_code_signers(agent),
+                "{agent}"
+            );
+            for entry in plan.separable.iter().chain(&plan.host) {
+                assert!(
+                    !entry.names.is_empty() && !entry.platforms.is_empty(),
+                    "{agent}"
+                );
+                assert!(
+                    DesktopPlatform::ALL
+                        .iter()
+                        .any(|platform| entry.applies_to(*platform)),
+                    "{agent}"
+                );
+                for text in entry
+                    .names
+                    .iter()
+                    .chain(&entry.path_needles)
+                    .chain(&entry.path_excludes)
+                    .chain(&entry.script_needles)
+                    .chain(&entry.titles)
+                {
+                    assert_eq!(text, &text.trim().to_ascii_lowercase(), "{agent}");
+                    assert!(!text.is_empty() && !text.contains('\\'), "{agent}: {text}");
+                }
+                // A platform is in one role only: with both, the host would
+                // be closed on the look after the agent was stopped.
+                for platform in DesktopPlatform::ALL {
+                    let in_role = |entries: &[AgentStopEntryJSON]| {
+                        entries.iter().any(|entry| entry.applies_to(platform))
+                    };
+                    assert!(
+                        !(in_role(&plan.separable) && in_role(&plan.host)),
+                        "{agent} on {}",
+                        platform.as_str()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            agent_stop_plan(" Claude_Code "),
+            plans.get("claude_code").cloned()
+        );
+        assert!(agent_stop_plan("no_such_agent").is_none());
+        assert_eq!(agent_stop_plans(), plans);
+    }
+
+    /// The plans are lowercased and their needles written with `/`; an
+    /// entry with an empty name, platform or needle is dropped whole, so it
+    /// never recognises more than it was written for.
+    #[test]
+    fn test_stop_plans_are_normalized_and_a_broken_entry_is_dropped() {
+        let mut value = embedded_visibility_value();
+        value["agent_stop_plans"] = serde_json::json!({
+            " Tool ": {
+                "separable": [
+                    {"platforms": ["Linux"], "names": ["Tool"], "path_needles": ["\\Vendor\\Tool\\"],
+                     "path_excludes": [], "script_needles": [], "titles": [" Tool Daemon "]},
+                    {"platforms": ["linux"], "names": ["node"], "path_needles": [],
+                     "path_excludes": [], "script_needles": [""], "titles": []},
+                    {"platforms": ["linux"], "names": ["tool"], "path_needles": [],
+                     "path_excludes": [" "], "script_needles": [], "titles": []},
+                    {"platforms": [], "names": ["tool"], "path_needles": [],
+                     "path_excludes": [], "script_needles": [], "titles": []}
+                ],
+                "host": [
+                    {"platforms": ["macos"], "names": [], "path_needles": [],
+                     "path_excludes": [], "script_needles": [], "titles": []}
+                ],
+                "signers": [],
+                "include_privileged": false,
+                "validated_platforms": ["Linux"],
+                "to_measure": ["As written."]
+            }
+        });
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        let plan = params.agent_stop_plans.get("tool").expect("the plan");
+        assert_eq!(
+            plan.separable,
+            vec![AgentStopEntryJSON {
+                platforms: vec!["linux".to_string()],
+                names: vec!["tool".to_string()],
+                path_needles: vec!["/vendor/tool/".to_string()],
+                path_excludes: Vec::new(),
+                script_needles: Vec::new(),
+                titles: vec!["tool daemon".to_string()],
+            }]
+        );
+        assert!(plan.host.is_empty());
+        assert!(plan.is_validated_on(DesktopPlatform::Linux));
+        assert!(!plan.is_validated_on(DesktopPlatform::Macos));
+        assert_eq!(plan.to_measure, vec!["As written.".to_string()]);
+        assert!(plan.separable[0].lists_evidence());
+        assert!(plan.separable[0].applies_to(DesktopPlatform::Linux));
+        assert!(!plan.separable[0].applies_to(DesktopPlatform::Windows));
+    }
+
+    /// The stop plans are not a tolerant list: a file without them, or with
+    /// an entry this build cannot read, is refused, and nothing is stopped
+    /// on a plan read in part.
+    #[test]
+    fn test_stop_plans_are_required_and_read_whole() {
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(&str, Edit); 4] = [
+            ("no plans", |v| {
+                v.as_object_mut()
+                    .expect("an object")
+                    .remove("agent_stop_plans");
+            }),
+            ("an entry without its excludes", |v| {
+                v["agent_stop_plans"]["claude_code"]["separable"][0]
+                    .as_object_mut()
+                    .expect("an entry")
+                    .remove("path_excludes");
+            }),
+            ("a plan without its host list", |v| {
+                v["agent_stop_plans"]["cursor"]
+                    .as_object_mut()
+                    .expect("a plan")
+                    .remove("host");
+            }),
+            ("a name that is not text", |v| {
+                v["agent_stop_plans"]["codex"]["separable"][0]["names"][0] = serde_json::json!(7)
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut value = embedded_visibility_value();
+            edit(&mut value);
+            assert!(
+                params_from_published_json(&value.to_string()).is_err(),
+                "{name}"
+            );
+        }
     }
 
     /// The embedded snapshot is the build's own file: the client parse skips

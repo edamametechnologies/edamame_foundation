@@ -49,9 +49,9 @@ src/
 ├── fim_support.rs                 # Shared FIM watch-path/config helpers (desktop+fim only)
 ├── llm_client.rs                  # LLM provider client
 │
-│ # Agent Plugin Provisioning
-├── agent_plugin.rs                # Download, extract, install agent plugins
-├── agent_plugin_icons.rs          # Embedded plugin icon assets (crate-internal)
+│ # Supported agents (the EDAMAME plugins for them are closed since 2.4.0)
+├── agent_plugin.rs                # Per-agent directories, registry rows, icons
+├── agent_plugin_icons.rs          # Embedded agent icons (crate-internal)
 ├── supported_agents.rs            # Dynamic agent registry (index.json from GitHub)
 ├── agent_workspaces.rs            # Which workspace a session is filed under
 │                                  # (own / launched by another session /
@@ -59,8 +59,8 @@ src/
 ├── agent_transcripts/             # Per-agent transcript adapters used by the
 │   │                              # external observer in edamame_core. Compiles
 │   │                              # on every target; mobile callers get empty
-│   │                              # payloads since the agent plugins only
-│   │                              # install on desktop.
+│   │                              # payloads since the agents it reads
+│   │                              # run on desktop only.
 │   ├── mod.rs                     # CollectOptions / CollectResult types,
 │   │                              # `collect`, `collect_to_json` dispatcher,
 │   │                              # `finish_session` (once-per-file post-pass:
@@ -130,9 +130,6 @@ service EDAMAMEHelper {
 - `set_whitelist` / `set_blacklist` - Network filtering
 - `broadcast_ping` - Network discovery
 - `arp_resolve` / `mdns_resolve` - Address resolution
-- `provision_agent_plugin` / `get_agent_plugin_status` / `list_agent_plugins`
-  / `uninstall_agent_plugin` / `test_agent_plugin` - Agent plugin
-  install/uninstall/healthcheck operations.
 - `collect_agent_transcripts` - Read per-agent transcripts on the helper
   side and return a `RawReasoningSessionPayload`-shaped JSON to the core's
   external transcript observer (so the macOS-sandboxed app can ingest

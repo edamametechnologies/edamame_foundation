@@ -1,0 +1,60 @@
+{
+  "scan": [
+    "src/*.bin",
+    "src/*_db.rs",
+    "src/agent_plugin_icons.rs",
+    "supported_agents/*/icon.svg",
+    "consent/*"
+  ],
+  "own": {
+    "src/threat_metrics_*.bin": "the threat models, written by us",
+    "src/agent_visibility_params_db.bin": "parameters of the agent inventory, written by us",
+    "src/cve_detection_params_db.bin": "parameters of the detection, written by us",
+    "consent/*": "our own consent texts",
+    "supported_agents/index.json": "the registry of the supported agents, written by us",
+    "src/agent_visibility_params_db.rs": "code that reads agent_visibility_params_db.bin",
+    "src/consent_documents_db.rs": "code that reads the consent texts",
+    "src/cve_detection_params_db.rs": "code that reads cve_detection_params_db.bin",
+    "supported_agents/claude_code/icon.svg": "a glyph drawn by us",
+    "supported_agents/claude_desktop/icon.svg": "a glyph drawn by us",
+    "supported_agents/cline/icon.svg": "a glyph drawn by us",
+    "supported_agents/codex/icon.svg": "a glyph drawn by us",
+    "supported_agents/cursor/icon.svg": "a glyph drawn by us",
+    "supported_agents/hermes/icon.svg": "a glyph drawn by us",
+    "supported_agents/openclaw/icon.svg": "a glyph drawn by us",
+    "supported_agents/paseo/icon.svg": "a glyph drawn by us",
+    "supported_agents/pi/icon.svg": "a glyph drawn by us"
+  },
+  "components": [
+    {
+      "id": "agent-marks",
+      "name": "Marks of the supported agents",
+      "type": "data",
+      "files": [
+        "src/agent_plugin_icons.rs"
+      ],
+      "license_name": "Trademarks of their owners",
+      "source": "https://github.com/edamametechnologies/edamame_foundation",
+      "text": [
+        "The names and marks of Cursor, Claude, OpenAI Codex and OpenClaw appear in the product only to name the agents it works with. They belong to their owners: Anysphere, Inc., Anthropic PBC, OpenAI and the OpenClaw project. None of them endorses this product."
+      ]
+    },
+    {
+      "id": "openclaw-mascot",
+      "name": "OpenClaw mascot",
+      "type": "data",
+      "files": [
+        "src/agent_plugin_icons.rs"
+      ],
+      "holds": {
+        "src/agent_plugin_icons.rs": "OPENCLAW_ICON_BASE64"
+      },
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) 2026 OpenClaw Foundation"
+      ],
+      "note": "the image that stands for OpenClaw, in the size the product shows",
+      "source": "https://github.com/openclaw/openclaw"
+    }
+  ]
+}

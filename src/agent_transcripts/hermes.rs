@@ -15,11 +15,8 @@
 //!      the shared `gather_jsonl_transcripts` walk) plus a tolerant
 //!      `sessions.json` manifest reader.
 //!
-//! Full SQLite ingestion (and off-host Hermes coverage) is the L2
-//! `edamame_hermes` Node extrapolator's job, which links `better-sqlite3` and
-//! pushes through `upsert_behavioral_model_from_raw_sessions`. The observer is
-//! additive; core-side hash-skip prevents redundant LLM work when both
-//! producers emit equivalent payloads.
+//! Full SQLite ingestion was the job of the `edamame_hermes` plugin, closed
+//! since 2.4.0.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

@@ -50,6 +50,14 @@ jobs:
       - name: Check the git credential steps
         run: bash ci/test_git_credentials_steps.sh
 
+      # The generator of the third-party notices and SBOMs that every product's
+      # release uses, and this crate's own list of embedded data
+      # (third_party.json).
+      - name: Test the notices generator
+        run: |
+          python3 -m unittest discover -s tools/notices
+          python3 -I tools/notices/notices.py check .
+
       - run: rustup component add rustfmt
 
       - name: Check code format

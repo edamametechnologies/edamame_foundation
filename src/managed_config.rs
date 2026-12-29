@@ -58,6 +58,14 @@ pub const KEY_LLM_BASE_URL: &str = "LLMBaseURL";
 pub const KEY_LOCK_LLM: &str = "LockLLM";
 pub const KEY_PROTECTION_ENABLED: &str = "ProtectionEnabled";
 pub const KEY_ASSISTANT_LEVEL: &str = "AssistantLevel";
+/// The agent kill switch's policy trigger (`off`, `warn` or `enforce`,
+/// 2.4.1): whether an AI agent that breaks the organization's AI policy is
+/// stopped. Under `LockProtection`, with the protection switch.
+pub const KEY_AGENT_KILL_SWITCH_POLICY: &str = "AgentKillSwitchPolicy";
+/// The agent kill switch's attack trigger (`off`, `warn` or `enforce`,
+/// 2.4.1): whether an AI agent with a confirmed critical attack pattern is
+/// stopped. Under `LockProtection`, with the protection switch.
+pub const KEY_AGENT_KILL_SWITCH_ATTACKS: &str = "AgentKillSwitchAttacks";
 pub const KEY_LOCK_PROTECTION: &str = "LockProtection";
 pub const KEY_NETWORK_MONITORING_CONSENT: &str = "NetworkMonitoringConsent";
 pub const KEY_SHARE_AI_FAILURE_DETAILS: &str = "ShareAIFailureDetails";
@@ -88,6 +96,8 @@ pub const MANAGED_POLICY_KEYS: &[&str] = &[
     KEY_LOCK_LLM,
     KEY_PROTECTION_ENABLED,
     KEY_ASSISTANT_LEVEL,
+    KEY_AGENT_KILL_SWITCH_POLICY,
+    KEY_AGENT_KILL_SWITCH_ATTACKS,
     KEY_LOCK_PROTECTION,
     KEY_NETWORK_MONITORING_CONSENT,
     KEY_SHARE_AI_FAILURE_DETAILS,
@@ -172,6 +182,40 @@ impl ManagedAssistantLevel {
     }
 }
 
+/// One trigger of the agent kill switch, as the organization sets it
+/// (`AgentKillSwitchPolicy`, `AgentKillSwitchAttacks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedKillSwitchMode {
+    /// Nothing is stopped and nothing is announced.
+    Off,
+    /// What would be stopped is announced; nothing is stopped.
+    Warn,
+    /// The agent is stopped.
+    Enforce,
+}
+
+impl ManagedKillSwitchMode {
+    /// The policy spelling, which is the mode's name on every wire.
+    pub fn policy_name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Enforce => "enforce",
+        }
+    }
+
+    /// The mode a policy value names, in any case and with outer spaces;
+    /// `None` for anything else.
+    pub fn from_policy_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "warn" => Some(Self::Warn),
+            "enforce" => Some(Self::Enforce),
+            _ => None,
+        }
+    }
+}
+
 /// The update channel the organization sets (`UpdateChannel`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedUpdateChannel {
@@ -211,6 +255,14 @@ pub struct ManagedPolicy {
     pub lock_llm: bool,
     pub protection_enabled: Option<bool>,
     pub assistant_level: Option<ManagedAssistantLevel>,
+    /// The agent kill switch's policy trigger. A value that is none of the
+    /// three modes is an error and sets nothing: a typo never stops an
+    /// agent, and never switches a trigger off either.
+    pub agent_kill_switch_policy: Option<ManagedKillSwitchMode>,
+    /// The agent kill switch's attack trigger, read as the policy trigger.
+    pub agent_kill_switch_attacks: Option<ManagedKillSwitchMode>,
+    /// `LockProtection`: the user cannot change the protection switch, the
+    /// Assistant level or the agent kill switch, whichever the policy sets.
     pub lock_protection: bool,
     pub network_monitoring_consent: Option<bool>,
     pub share_ai_failure_details: Option<bool>,
@@ -242,9 +294,17 @@ impl ManagedPolicy {
         self.hub_email.is_some() || self.hub_email_source == Some(HubEmailSource::Upn)
     }
 
-    /// The protection switch or the Assistant level is set by policy.
+    /// The protection switch, the Assistant level or a trigger of the agent
+    /// kill switch is set by policy: what `LockProtection` covers.
     pub fn manages_protection(&self) -> bool {
-        self.protection_enabled.is_some() || self.assistant_level.is_some()
+        self.protection_enabled.is_some()
+            || self.assistant_level.is_some()
+            || self.manages_kill_switch()
+    }
+
+    /// A trigger of the agent kill switch is set by policy.
+    pub fn manages_kill_switch(&self) -> bool {
+        self.agent_kill_switch_policy.is_some() || self.agent_kill_switch_attacks.is_some()
     }
 
     /// Capture, the file monitor or LAN auto-scan is set by policy.
@@ -387,12 +447,30 @@ impl ManagedPolicy {
                 None
             }
         };
+        let mut kill_switch_mode = |key: &str| {
+            let name = string_value(values, key, &mut errors)?;
+            let mode = ManagedKillSwitchMode::from_policy_name(&name);
+            if mode.is_none() {
+                errors.push(format!(
+                    "{}: '{}' is not one of off, warn, enforce",
+                    key,
+                    name.to_ascii_lowercase()
+                ));
+            }
+            mode
+        };
+        policy.agent_kill_switch_policy = kill_switch_mode(KEY_AGENT_KILL_SWITCH_POLICY);
+        policy.agent_kill_switch_attacks = kill_switch_mode(KEY_AGENT_KILL_SWITCH_ATTACKS);
         policy.lock_protection =
             bool_value(values, KEY_LOCK_PROTECTION, &mut errors).unwrap_or(false);
         if policy.lock_protection && !policy.manages_protection() {
             errors.push(format!(
-                "{}: ignored, the policy sets neither {} nor {}",
-                KEY_LOCK_PROTECTION, KEY_PROTECTION_ENABLED, KEY_ASSISTANT_LEVEL
+                "{}: ignored, the policy sets none of {}, {}, {} or {}",
+                KEY_LOCK_PROTECTION,
+                KEY_PROTECTION_ENABLED,
+                KEY_ASSISTANT_LEVEL,
+                KEY_AGENT_KILL_SWITCH_POLICY,
+                KEY_AGENT_KILL_SWITCH_ATTACKS
             ));
             policy.lock_protection = false;
         }
@@ -1049,6 +1127,99 @@ mod tests {
         }
         assert!(MANAGED_POLICY_KEYS.contains(&KEY_CALLER_CHECK_MODE));
         assert_eq!(ManagedPolicy::default().caller_check_pin, None);
+    }
+
+    /// The agent kill switch: each trigger takes `off`, `warn` or `enforce`,
+    /// in any case. Anything else is an error and sets nothing, so a typo
+    /// neither stops an agent nor switches a trigger off.
+    #[test]
+    fn the_kill_switch_triggers_take_off_warn_or_enforce() {
+        for key in [KEY_AGENT_KILL_SWITCH_POLICY, KEY_AGENT_KILL_SWITCH_ATTACKS] {
+            for (text, expected) in [
+                ("off", ManagedKillSwitchMode::Off),
+                ("Warn", ManagedKillSwitchMode::Warn),
+                (" ENFORCE ", ManagedKillSwitchMode::Enforce),
+            ] {
+                let policy = ManagedPolicy::from_values(&values(&[(key, s(text))]));
+                assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+                let (set, other) = if key == KEY_AGENT_KILL_SWITCH_POLICY {
+                    (
+                        policy.agent_kill_switch_policy,
+                        policy.agent_kill_switch_attacks,
+                    )
+                } else {
+                    (
+                        policy.agent_kill_switch_attacks,
+                        policy.agent_kill_switch_policy,
+                    )
+                };
+                assert_eq!(set, Some(expected), "{key} {text}");
+                assert_eq!(other, None, "{key}: the other trigger is not set");
+                assert_eq!(expected.policy_name(), text.trim().to_ascii_lowercase());
+                assert!(policy.is_managed() && policy.manages_kill_switch());
+                assert_eq!(policy.present_keys, vec![key.to_string()]);
+            }
+            for wrong in [
+                s("on"),
+                s("enforced"),
+                s("true"),
+                ManagedValue::Bool(true),
+                ManagedValue::Int(1),
+            ] {
+                let policy = ManagedPolicy::from_values(&values(&[(key, wrong.clone())]));
+                assert_eq!(policy.agent_kill_switch_policy, None, "{wrong:?}");
+                assert_eq!(policy.agent_kill_switch_attacks, None, "{wrong:?}");
+                assert!(!policy.manages_kill_switch());
+                assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+                assert!(policy.errors[0].starts_with(key), "{:?}", policy.errors);
+            }
+            // Blank is "not set", as for every string key.
+            let policy = ManagedPolicy::from_values(&values(&[(key, s(" "))]));
+            assert!(policy.errors.is_empty() && !policy.manages_kill_switch());
+            assert!(MANAGED_POLICY_KEYS.contains(&key));
+        }
+        assert_eq!(ManagedPolicy::default().agent_kill_switch_policy, None);
+        assert_eq!(ManagedPolicy::default().agent_kill_switch_attacks, None);
+    }
+
+    /// `LockProtection` covers the agent kill switch: it holds with a
+    /// trigger alone, and not with a trigger whose value was refused.
+    #[test]
+    fn the_protection_lock_covers_the_kill_switch() {
+        let policy = ManagedPolicy::from_values(&values(&[
+            (KEY_AGENT_KILL_SWITCH_POLICY, s("enforce")),
+            (KEY_LOCK_PROTECTION, ManagedValue::Bool(true)),
+        ]));
+        assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+        assert!(policy.lock_protection && policy.manages_protection());
+        assert_eq!(policy.protection_enabled, None);
+        assert_eq!(
+            policy.agent_kill_switch_policy,
+            Some(ManagedKillSwitchMode::Enforce)
+        );
+
+        let policy = ManagedPolicy::from_values(&values(&[
+            (KEY_AGENT_KILL_SWITCH_ATTACKS, s("warn")),
+            (KEY_LOCK_PROTECTION, ManagedValue::Bool(false)),
+        ]));
+        assert!(!policy.lock_protection, "set and not locked");
+        assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+
+        let policy = ManagedPolicy::from_values(&values(&[
+            (KEY_AGENT_KILL_SWITCH_POLICY, s("always")),
+            (KEY_LOCK_PROTECTION, ManagedValue::Bool(true)),
+        ]));
+        assert!(!policy.lock_protection, "a lock with nothing to lock");
+        assert_eq!(policy.errors.len(), 2, "{:?}", policy.errors);
+        // The keys come in documentation order, with the protection keys.
+        let lock = MANAGED_POLICY_KEYS
+            .iter()
+            .position(|key| *key == KEY_LOCK_PROTECTION)
+            .expect("the lock");
+        assert_eq!(
+            &MANAGED_POLICY_KEYS[lock - 2..lock],
+            &[KEY_AGENT_KILL_SWITCH_POLICY, KEY_AGENT_KILL_SWITCH_ATTACKS]
+        );
     }
 
     /// The update channel: `stable` or `beta` in any case; anything else is

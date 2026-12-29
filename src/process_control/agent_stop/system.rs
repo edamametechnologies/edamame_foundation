@@ -1,0 +1,334 @@
+//! The running system, as the stop engine reads and signals it.
+
+use super::engine::{Detail, Host, Owner, Row, Sent, Signal};
+use flodbadd::process_events::{process_start_ms, rundown_row_holds};
+use std::collections::HashMap;
+use std::time::Duration;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+
+/// This machine's processes.
+pub(super) struct System;
+
+fn lower_name(name: &std::ffi::OsStr) -> String {
+    let name = name.to_string_lossy().trim().to_ascii_lowercase();
+    name.strip_suffix(".exe")
+        .map(str::to_string)
+        .unwrap_or(name)
+}
+
+/// A process that ended and waits to be collected is no running process: it
+/// is not listed, so it is neither stopped nor taken for the agent still
+/// running.
+fn has_ended(process: &sysinfo::Process) -> bool {
+    matches!(
+        process.status(),
+        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+    )
+}
+
+fn image_of(process: &sysinfo::Process) -> Option<String> {
+    process
+        .exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| path.trim_end_matches(" (deleted)").to_string())
+        .filter(|path| !path.trim().is_empty())
+}
+
+/// A process's command line. On macOS it is read with flodbadd's exact
+/// parse of the kernel's argument area: a program that replaced its command
+/// line with a title (Node, Bun) leaves empty arguments behind the title,
+/// and the library's own reading would take the environment that follows
+/// for the rest of the arguments, so a title would never be read whole.
+/// Linux and Windows give the argument area only.
+fn command_line_of(pid: u32, process: &sysinfo::Process) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = process;
+        flodbadd::process_args::macos_command_line(pid).unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        process
+            .cmd()
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+fn owner_of(process: &sysinfo::Process) -> Owner {
+    // The account a process started as and the one it acts as: either one
+    // being root makes it the system's.
+    match (process.user_id(), process.effective_user_id()) {
+        (None, _) | (_, None) => Owner::Unknown,
+        (Some(real), Some(effective)) if **real == 0 || **effective == 0 => Owner::Privileged,
+        _ => Owner::User,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn owner_of(process: &sysinfo::Process) -> Owner {
+    // LocalSystem, LocalService and NetworkService.
+    const SERVICE_ACCOUNTS: [&str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
+    match process.user_id() {
+        None => Owner::Unknown,
+        Some(user) => {
+            let sid = std::ops::Deref::deref(user).to_string();
+            if SERVICE_ACCOUNTS.contains(&sid.as_str()) {
+                Owner::Privileged
+            } else {
+                Owner::User
+            }
+        }
+    }
+}
+
+impl Host for System {
+    fn self_pid(&self) -> u32 {
+        std::process::id()
+    }
+
+    fn own_image(&self) -> Option<String> {
+        std::env::current_exe()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    fn table(&self) -> Option<Vec<Row>> {
+        let mut system = sysinfo::System::new();
+        // Processes only: a thread is no process of its own.
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_exe(UpdateKind::Always)
+                .without_tasks(),
+        );
+        let rows: Vec<Row> = system
+            .processes()
+            .iter()
+            .filter(|(_, process)| !has_ended(process))
+            .map(|(pid, process)| Row {
+                pid: pid.as_u32(),
+                ppid: process.parent().map(Pid::as_u32),
+                started_secs: process.start_time(),
+                name: lower_name(process.name()),
+                image: image_of(process),
+            })
+            .collect();
+        // An empty table is one that was not read.
+        (!rows.is_empty()).then_some(rows)
+    }
+
+    fn details(&self, pids: &[u32]) -> HashMap<u32, Detail> {
+        // Each pid once: a refresh of a list that names a pid twice drops
+        // that process from the table it fills.
+        let mut pids: Vec<u32> = pids.iter().copied().filter(|pid| *pid != 0).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        let before: Vec<Option<u64>> = pids.iter().map(|pid| process_start_ms(*pid)).collect();
+        let wanted: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&wanted),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always)
+                .with_user(UpdateKind::Always)
+                .without_tasks(),
+        );
+        let mut details = HashMap::new();
+        for (pid, before) in pids.iter().zip(before) {
+            let Some(process) = system
+                .process(Pid::from_u32(*pid))
+                .filter(|process| !has_ended(process))
+            else {
+                continue;
+            };
+            let argv = command_line_of(*pid, process);
+            let detail = Detail {
+                start_ms: before.unwrap_or(0),
+                image: image_of(process),
+                // An empty command line is one that was not read (rights, a
+                // process that is exiting).
+                argv: (!argv.is_empty()).then_some(argv),
+                owner: owner_of(process),
+            };
+            // The pid must still be the process that was read: one that
+            // ended, or whose pid went to another process meanwhile, gives
+            // no detail.
+            if rundown_row_holds(before, process_start_ms(*pid)) {
+                details.insert(*pid, detail);
+            }
+        }
+        details
+    }
+
+    fn alive(&self, pid: u32) -> bool {
+        super::super::process_is_alive(pid)
+    }
+
+    fn running(&self, pid: u32, start_ms: u64) -> bool {
+        process_start_ms(pid) == Some(start_ms) && super::super::process_is_alive(pid)
+    }
+
+    fn signal(&self, pid: u32, start_ms: u64, signal: Signal) -> Sent {
+        platform::signal(pid, start_ms, signal)
+    }
+
+    fn no_quit_request(&self) -> Option<&'static str> {
+        platform::NO_QUIT_REQUEST
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::{process_start_ms, Sent, Signal};
+
+    pub const NO_QUIT_REQUEST: Option<&str> = None;
+
+    fn number(signal: Signal) -> libc::c_int {
+        match signal {
+            Signal::Quit => libc::SIGTERM,
+            Signal::Force => libc::SIGKILL,
+        }
+    }
+
+    /// What became of a signal call that returned zero or not.
+    fn sent(delivered: bool) -> Sent {
+        if delivered {
+            return Sent::Delivered;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Sent::Gone,
+            Some(libc::EPERM) => Sent::Denied,
+            other => Sent::Failed(format!("the signal failed: errno {other:?}")),
+        }
+    }
+
+    /// Whether `pid` is still the process that started at `start_ms`, and
+    /// not one that ended and waits to be collected.
+    fn is_the_process(pid: u32, start_ms: u64) -> bool {
+        process_start_ms(pid) == Some(start_ms) && super::super::super::process_is_alive(pid)
+    }
+
+    /// Checks, then signals by pid: between the two, the process may end
+    /// and its pid go to another. The system hands a pid out again only
+    /// after every other one, so the window is the time of two system
+    /// calls against the turn of the whole pid space.
+    fn signal_by_pid(pid: u32, start_ms: u64, signal: Signal) -> Sent {
+        if !is_the_process(pid, start_ms) {
+            return Sent::Gone;
+        }
+        // SAFETY: plain kill(2).
+        sent(unsafe { libc::kill(pid as libc::pid_t, number(signal)) } == 0)
+    }
+
+    /// On Linux the signal goes to a descriptor of the process: what the
+    /// descriptor names does not change when the pid is handed out again,
+    /// so the start read after it was opened is that of the process that is
+    /// signalled.
+    #[cfg(target_os = "linux")]
+    pub fn signal(pid: u32, start_ms: u64, signal: Signal) -> Sent {
+        // SAFETY: pidfd_open takes a pid and flags and returns a descriptor
+        // or -1; the descriptor is closed below.
+        let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if descriptor < 0 {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => Sent::Gone,
+                // A kernel or a sandbox without process descriptors.
+                _ => signal_by_pid(pid, start_ms, signal),
+            };
+        }
+        let descriptor = descriptor as libc::c_int;
+        let outcome = if is_the_process(pid, start_ms) {
+            // SAFETY: the descriptor is the one opened above; no signal
+            // information is passed.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    descriptor,
+                    number(signal),
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            sent(rc == 0)
+        } else {
+            Sent::Gone
+        };
+        // SAFETY: the descriptor was opened above and is not used again.
+        unsafe { libc::close(descriptor) };
+        outcome
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn signal(pid: u32, start_ms: u64, signal: Signal) -> Sent {
+        signal_by_pid(pid, start_ms, signal)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::{process_start_ms, Sent, Signal};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE,
+    };
+
+    const STILL_ACTIVE: u32 = 259;
+
+    /// The helper is a service in session 0. A window message does not
+    /// cross sessions, a console event would reach every program that
+    /// shares the console, and neither is a request a program must honour:
+    /// the process is terminated.
+    pub const NO_QUIT_REQUEST: Option<&str> =
+        Some("terminated: no request to quit reaches a program of a user session from a service");
+
+    pub fn signal(pid: u32, start_ms: u64, signal: Signal) -> Sent {
+        if signal == Signal::Quit {
+            return Sent::Failed("no request to quit on this platform".to_string());
+        }
+        // SAFETY: the handle is opened, used and closed here.
+        unsafe {
+            let handle = match OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                Ok(handle) => handle,
+                Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    return Sent::Denied
+                }
+                Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                    return Sent::Gone
+                }
+                Err(error) => return Sent::Failed(format!("OpenProcess failed: {error}")),
+            };
+            // While the handle is open the pid is not handed out again: the
+            // start read by pid now is that of the process the handle names.
+            let mut code: u32 = 0;
+            let outcome = if process_start_ms(pid) != Some(start_ms)
+                || (GetExitCodeProcess(handle, &mut code).is_ok() && code != STILL_ACTIVE)
+            {
+                Sent::Gone
+            } else {
+                match TerminateProcess(handle, 137) {
+                    Ok(()) => Sent::Delivered,
+                    Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => Sent::Denied,
+                    Err(error) => Sent::Failed(format!("TerminateProcess failed: {error}")),
+                }
+            };
+            let _ = CloseHandle(handle);
+            outcome
+        }
+    }
+}

@@ -449,7 +449,7 @@ jobs:
             EDAMAME_CLI_OK=true
           else
             echo "edamame_cli not present; attempting on-demand install"
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | sudo -E sh -s -- 2>&1 | sed 's/^/  /' || true
             if command -v edamame_cli >/dev/null 2>&1 \
@@ -702,7 +702,7 @@ jobs:
         run: |
           # rustup only: the next step installs the toolchain
           # rust-toolchain.toml pins, so no stable is downloaded first.
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           # Add rust to path for subsequent steps
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           # This fails during build so rather use the standard toolchain and don't build Ebpf
@@ -821,7 +821,7 @@ jobs:
             EDAMAME_CLI_OK=true
           else
             echo "edamame_cli not present; attempting on-demand install"
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | sudo -E sh -s -- 2>&1 | sed 's/^/  /' || true
             if command -v edamame_cli >/dev/null 2>&1 \
