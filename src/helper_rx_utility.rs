@@ -2817,7 +2817,10 @@ mod tests {
     /// `agent_stop` takes a request as JSON and answers a report as JSON; a
     /// request it cannot read is an error that names the order, and nothing
     /// is read or stopped for it.
+    // Serial with `orders_do_their_blocking_work_off_the_async_worker`, which
+    // counts the entries of this order's blocking work while it is armed.
     #[tokio::test]
+    #[serial_test::serial(launch_read_slot)]
     async fn the_agent_stop_order_answers_a_report() {
         let probe = r#"{"agents":["no_such_agent"],"action":"probe","root":null,"grace_ms":0}"#;
         let answer = utility_agent_stop(probe).await.expect("a report");

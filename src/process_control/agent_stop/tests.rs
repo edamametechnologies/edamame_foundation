@@ -1939,6 +1939,12 @@ fn every_published_entry_is_sound() {
 // Real processes: each test starts its own, under names of its own. Linux
 // only: the module copies `/bin/sleep` and `/bin/sh` and was not run on
 // another Unix, where a copied shell may run under another image.
+//
+// A machine where these copies are not the programs they were copied from
+// cannot run the module, and neither can the system account for the tests
+// that stop something: each test then says so on stderr and measures
+// nothing (`Stage::unfit`). They run where `sleep` and `sh` are files of
+// their own and the tests are an ordinary account's.
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
@@ -1965,20 +1971,91 @@ mod real_processes {
         children: Vec<Child>,
     }
 
+    /// Whether a copy of `source` under another name still is that program:
+    /// started with `arguments`, it ends with `code`. Where one file holds
+    /// several programs and picks one by the name it was started under
+    /// (BusyBox, the Rust coreutils of Ubuntu 25.10 and later), a copy under
+    /// a name of ours is none of them and ends at once with an error.
+    fn a_copy_runs(source: &str, arguments: &[&str], code: i32) -> bool {
+        let directory = tempfile::tempdir().expect("a directory");
+        let copy = directory.path().join("ksfake-fit");
+        std::fs::copy(source, &copy).expect("a copy of the program");
+        // A copy another thread was still writing when this one forked is
+        // busy until that thread's own child has started.
+        let busy_until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = Command::new(&copy)
+                .args(arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match status {
+                Ok(status) => return status.code() == Some(code),
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ETXTBSY)
+                        && Instant::now() < busy_until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
     impl Stage {
-        fn new() -> Self {
+        /// Why this machine cannot run a test of this module, when it
+        /// cannot. `stops` is for a test that asks the engine to stop what
+        /// it started: a process of the system account is refused by design
+        /// ("runs as the system account"), so such a test needs an ordinary
+        /// account.
+        fn unfit(stops: bool) -> Option<&'static str> {
+            static COPIES_RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let copies_run = *COPIES_RUN.get_or_init(|| {
+                a_copy_runs("/bin/sleep", &["0"], 0) && a_copy_runs("/bin/sh", &["-c", "exit 7"], 7)
+            });
+            if !copies_run {
+                return Some(
+                    "a copy of /bin/sleep or /bin/sh under another name is not that program here",
+                );
+            }
+            // SAFETY: takes no argument and cannot fail.
+            if stops && unsafe { libc::geteuid() } == 0 {
+                return Some(
+                    "the tests run as the system account, whose processes are never stopped",
+                );
+            }
+            None
+        }
+
+        /// The stage of a test that stops what it starts, or `None`, said on
+        /// stderr, where this machine cannot run it.
+        fn new() -> Option<Self> {
+            Self::fit(true)
+        }
+
+        /// The stage of a test that only signals a process of its own.
+        fn for_any_account() -> Option<Self> {
+            Self::fit(false)
+        }
+
+        fn fit(stops: bool) -> Option<Self> {
+            if let Some(reason) = Self::unfit(stops) {
+                eprintln!("real_processes: not run on this machine: {reason}");
+                return None;
+            }
             let label = format!(
                 "ksfake{}x{}",
                 std::process::id(),
                 STAGES.fetch_add(1, Ordering::SeqCst)
             );
             let directory = tempfile::tempdir().expect("a directory");
-            Self {
+            Some(Self {
                 root: directory.path().canonicalize().expect("its real path"),
                 _directory: directory,
                 label,
                 children: Vec::new(),
-            }
+            })
         }
 
         /// An entry that names the programs of this test with these roles.
@@ -2207,7 +2284,9 @@ mod real_processes {
 
     #[test]
     fn the_agents_own_process_is_stopped_with_what_it_started_and_nothing_above() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let shell = stage.program("shell", "/bin/sh");
         let agent = stage.program("agent", "/bin/sh");
         let tool = stage.sleeper("tool");
@@ -2251,7 +2330,9 @@ mod real_processes {
 
     #[test]
     fn the_host_is_kept_while_a_separable_process_runs_and_closed_when_none_does() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let editor = stage.sleeper("editor");
         let cli = stage.sleeper("cli");
         let editor_pid = stage.start(&editor, &["300"], false);
@@ -2282,7 +2363,9 @@ mod real_processes {
 
     #[test]
     fn a_root_stops_one_instance_and_a_wrong_start_or_image_none() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let cli = stage.sleeper("cli");
         let first = stage.start(&cli, &["300"], false);
         let second = stage.start(&cli, &["300"], false);
@@ -2334,7 +2417,9 @@ mod real_processes {
 
     #[test]
     fn a_process_that_ignores_the_request_is_forced_after_the_grace() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let cli = stage.sleeper("cli");
         let stubborn = stage.start(&cli, &["300"], true);
         let rules = stage.rules(plan(vec![stage.entry(&["cli"])], Vec::new()));
@@ -2362,7 +2447,9 @@ mod real_processes {
 
     #[test]
     fn a_signal_reaches_only_the_process_with_that_pid_and_that_start() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::for_any_account() else {
+            return;
+        };
         let cli = stage.sleeper("cli");
         let pid = stage.start(&cli, &["300"], false);
         let start = start_of(pid);
@@ -2394,7 +2481,9 @@ mod real_processes {
 
     #[test]
     fn a_probe_and_an_unreadable_table_stop_nothing() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let cli = stage.sleeper("cli");
         let pid = stage.start(&cli, &["300"], false);
         let rules = stage.rules(plan(vec![stage.entry(&["cli"])], Vec::new()));
@@ -2424,7 +2513,9 @@ mod real_processes {
 
     #[test]
     fn an_ancestor_of_this_process_and_a_program_of_ours_are_refused() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let agent = stage.program("agent", "/bin/sh");
         let tool = stage.sleeper("tool");
         let script = format!("{} 300 & wait", tool.display());
@@ -2471,7 +2562,9 @@ mod real_processes {
     /// not ASCII is.
     #[test]
     fn only_the_program_at_the_place_the_plan_names_is_the_agents() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let name = stage.name("agent");
         let home = stage.root.join(format!("{}-home", stage.label));
         let agent = home.join("dossier \u{e9}t\u{e9} x").join(&name);
@@ -2538,7 +2631,9 @@ mod real_processes {
     /// line holds the link's path, not where the link leads.
     #[test]
     fn a_runtime_is_the_agents_by_the_script_path_on_its_command_line() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let runtime = stage.program("rt", "/bin/sh");
         let tool = stage.sleeper("tool");
         let package = stage
@@ -2591,7 +2686,9 @@ mod real_processes {
     /// in the table: a stop does not find it.
     #[test]
     fn what_the_agent_detached_from_itself_is_not_found() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let agent = stage.program("agent", "/bin/sh");
         let tool = stage.sleeper("tool");
         let detached = stage.sleeper("detached");
@@ -2643,7 +2740,9 @@ mod real_processes {
     /// whole application is, from the top down.
     #[test]
     fn a_host_is_asked_at_its_top_and_forced_only_after_the_grace() {
-        let mut stage = Stage::new();
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
         let editor = stage.program("editor", "/bin/sh");
         let tool = stage.sleeper("tool");
         // The application: its top process, a second process of its own

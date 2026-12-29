@@ -1944,6 +1944,92 @@ fn sudo_command_replaceable(path: &str, uid: Option<u32>) -> bool {
     })
 }
 
+/// The sudoers policy as it could be read: the files and the drop-ins of the
+/// directories, in order.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct SudoersPolicyRead {
+    sources: Vec<crate::sudoers_grading::SudoersSource>,
+    /// At least one file was read.
+    any_read: bool,
+    /// A file or a directory that exists could not be read: what was read
+    /// is not the whole policy, so "no rule grants root" is not measured.
+    /// A file or a directory that does not exist holds no rule.
+    unread: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_sudoers_policy(files: &[String], directories: &[String]) -> SudoersPolicyRead {
+    let absent = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let mut unread = false;
+    let mut paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+    for directory in directories {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                unread |= !absent(&error);
+                continue;
+            }
+        };
+        let mut drop_ins: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if path.is_file() {
+                        drop_ins.push(path);
+                    }
+                }
+                Err(_) => unread = true,
+            }
+        }
+        drop_ins.sort();
+        paths.extend(drop_ins);
+    }
+    let mut sources: Vec<crate::sudoers_grading::SudoersSource> = Vec::new();
+    let mut any_read = false;
+    for path in &paths {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                unread |= !absent(&error);
+                continue;
+            }
+        };
+        any_read = true;
+        sources.push(crate::sudoers_grading::SudoersSource {
+            name: path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "sudoers".to_string()),
+            text,
+        });
+    }
+    SudoersPolicyRead {
+        sources,
+        any_read,
+        unread,
+    }
+}
+
+/// Whether the host's booleans are a claim. A "no" is one only when what it
+/// is read from was read: with part of the sudoers policy unread, "no
+/// passwordless root" is not measured; with the account's groups unresolved,
+/// neither that (a `%group` rule could not be matched) nor "not an
+/// administrator" is. A "yes" that was found stands whatever else was not
+/// read. One flag covers the host: when it is `false` none of the booleans
+/// is a claim.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn host_privilege_is_assessed(
+    sudoers_unread: bool,
+    groups_unread: bool,
+    admin_user: bool,
+    passwordless_root: bool,
+) -> bool {
+    let root_unmeasured = (sudoers_unread || groups_unread) && !passwordless_root;
+    let admin_unmeasured = groups_unread && !admin_user;
+    !(root_unmeasured || admin_unmeasured)
+}
+
 /// macOS/Linux host-privilege assessment (no process spawn) for the account
 /// that owns `home`, from the system's user and group resolution
 /// (`getpwuid_r`, `getgrouplist`: Directory Services on macOS, NSS on Linux;
@@ -1955,6 +2041,11 @@ fn sudo_command_replaceable(path: &str, uid: Option<u32>) -> bool {
 /// the lower `passwordless_sudo_commands` signal. The elevated users,
 /// administrator groups, file locations and escalatable binaries are the
 /// params' `host_privilege`.
+///
+/// `assessed` is `false` when a "no" among the booleans was not measured:
+/// part of the sudoers policy, or the account's groups, could not be read
+/// (`host_privilege_is_assessed`). A host whose policy and groups were read
+/// is assessed, whatever they say.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn assess_host_privilege(home: &Path) -> HostPrivilege {
     let privilege = agent_visibility_params::host_privilege();
@@ -1996,12 +2087,16 @@ fn assess_host_privilege(home: &Path) -> HostPrivilege {
     let system_groups = account
         .as_ref()
         .and_then(|(name, _, gid)| system_groups_for_user(name, *gid));
+    // The account's groups are known when the system resolved them, or when
+    // a group file was read in its place.
+    let mut groups_unread = system_groups.is_none();
     let memberships: Vec<(String, u32)> = match system_groups {
         Some(groups) => groups,
         None => {
             let mut from_files = Vec::new();
             for group_file in &privilege.group_files {
                 if let Ok(text) = std::fs::read_to_string(group_file) {
+                    groups_unread = false;
                     from_files.extend(groups_for_user(&text, &user, primary_gid));
                 }
             }
@@ -2032,34 +2127,9 @@ fn assess_host_privilege(home: &Path) -> HostPrivilege {
     // user, a `%group` the user belongs to, `ALL` or a user alias naming them,
     // by what it allows (`sudoers_grading`). Policy files are read in order;
     // aliases and `Defaults` apply across them.
-    let mut sudoers_readable = false;
-    let mut paths: Vec<PathBuf> = privilege.sudoers_files.iter().map(PathBuf::from).collect();
-    for directory in &privilege.sudoers_directories {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            continue;
-        };
-        let mut drop_ins: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        drop_ins.sort();
-        paths.extend(drop_ins);
-    }
-    let mut sources: Vec<crate::sudoers_grading::SudoersSource> = Vec::new();
-    for path in &paths {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        sudoers_readable = true;
-        sources.push(crate::sudoers_grading::SudoersSource {
-            name: path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "sudoers".to_string()),
-            text,
-        });
-    }
+    let policy = read_sudoers_policy(&privilege.sudoers_files, &privilege.sudoers_directories);
+    let sudoers_readable = policy.any_read;
+    let sources = policy.sources;
     let principal = crate::sudoers_grading::SudoPrincipal {
         user: &user,
         uid,
@@ -2081,11 +2151,14 @@ fn assess_host_privilege(home: &Path) -> HostPrivilege {
         limited.extend(grant.limited_commands().map(str::to_string));
         evidence.push(grant.evidence_line());
     }
-    if !sudoers_readable {
+    if !sudoers_readable || policy.unread {
         evidence.push(
             "sudoers not readable (run with elevated access to assess passwordless sudo)"
                 .to_string(),
         );
+    }
+    if groups_unread {
+        evidence.push("the account's groups could not be read".to_string());
     }
 
     HostPrivilege {
@@ -2096,7 +2169,12 @@ fn assess_host_privilege(home: &Path) -> HostPrivilege {
         evidence,
         platform,
         user,
-        assessed: true,
+        assessed: host_privilege_is_assessed(
+            policy.unread,
+            groups_unread,
+            admin_user,
+            passwordless_root,
+        ),
     }
 }
 
@@ -7428,6 +7506,115 @@ mod tests {
         let (name, gid) = account_for_uid(uid).expect("the current uid has an account");
         let groups = system_groups_for_user(&name, gid).expect("getgrouplist answers");
         assert!(groups.iter().any(|(_, g)| *g == gid), "{groups:?}");
+    }
+
+    /// A sudoers file or drop-in directory that exists and cannot be read
+    /// leaves the policy unread; one that does not exist holds no rule.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_sudoers_policy_that_cannot_be_read_is_unread_and_an_absent_one_is_not() {
+        let root = tempfile::TempDir::new().unwrap();
+        let path = |name: &str| root.path().join(name).to_string_lossy().to_string();
+        std::fs::write(path("sudoers"), "alice ALL=(ALL) NOPASSWD: ALL\n").unwrap();
+        std::fs::create_dir(path("sudoers.d")).unwrap();
+        std::fs::write(
+            root.path().join("sudoers.d").join("10-team"),
+            "%team ALL=(ALL) NOPASSWD: /usr/bin/uptime\n",
+        )
+        .unwrap();
+
+        // Everything is read: the whole policy.
+        let whole = read_sudoers_policy(&[path("sudoers")], &[path("sudoers.d")]);
+        assert!(whole.any_read && !whole.unread);
+        assert_eq!(whole.sources.len(), 2);
+
+        // A file and a directory that do not exist hold no rule.
+        let absent = read_sudoers_policy(&[path("none")], &[path("none.d")]);
+        assert!(!absent.any_read && !absent.unread);
+        let partly = read_sudoers_policy(&[path("sudoers"), path("none")], &[path("none.d")]);
+        assert!(partly.any_read && !partly.unread);
+
+        // A file that exists and cannot be read as text: here a directory
+        // where a file is named, and bytes that are no text. (Permissions
+        // are not used: a test run as root reads through them.)
+        let as_file = read_sudoers_policy(&[path("sudoers"), path("sudoers.d")], &[]);
+        assert!(as_file.any_read && as_file.unread);
+        std::fs::write(
+            root.path().join("sudoers.d").join("20-bytes"),
+            [0xff, 0xfe, 0x00],
+        )
+        .unwrap();
+        let bytes = read_sudoers_policy(&[path("sudoers")], &[path("sudoers.d")]);
+        assert!(bytes.unread);
+        assert_eq!(bytes.sources.len(), 2, "what can be read is still read");
+
+        // A drop-in directory that cannot be listed: here a file where a
+        // directory is named.
+        let as_directory = read_sudoers_policy(&[], &[path("sudoers")]);
+        assert!(!as_directory.any_read && as_directory.unread);
+    }
+
+    /// An unread fact is not a measured "no": the host is assessed only when
+    /// every "no" it reports was read. A "yes" that was found stands.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_host_whose_facts_could_not_be_read_is_not_assessed() {
+        // (sudoers unread, groups unread, admin, passwordless root) -> assessed
+        for (sudoers_unread, groups_unread, admin, root, assessed) in [
+            // Everything read: assessed, whatever it says.
+            (false, false, false, false, true),
+            (false, false, true, false, true),
+            (false, false, true, true, true),
+            // Part of the policy unread: "no passwordless root" is no claim.
+            (true, false, false, false, false),
+            (true, false, true, false, false),
+            // A rule that grants root was found in what was read: it stands.
+            (true, false, true, true, true),
+            (true, false, false, true, true),
+            // Groups unresolved: neither "no" is a claim.
+            (false, true, false, false, false),
+            (false, true, true, false, false),
+            (false, true, false, true, false),
+            (false, true, true, true, true),
+            (true, true, false, false, false),
+        ] {
+            assert_eq!(
+                host_privilege_is_assessed(sudoers_unread, groups_unread, admin, root),
+                assessed,
+                "sudoers_unread={sudoers_unread} groups_unread={groups_unread} admin={admin} root={root}"
+            );
+        }
+    }
+
+    /// On this host, as this process: when the first sudoers file of the
+    /// params exists and this process cannot read it, the assessment does
+    /// not claim "no passwordless root". (As root the file is read and the
+    /// test checks nothing more than that the host is assessed.)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn this_host_is_not_assessed_as_without_passwordless_root_on_an_unread_policy() {
+        let privilege = agent_visibility_params::host_privilege();
+        let policy = read_sudoers_policy(&privilege.sudoers_files, &privilege.sudoers_directories);
+        let Some(home) = crate::agent_plugin::real_home_dir() else {
+            return;
+        };
+        let assessed = assess_host_privilege(&home);
+        if policy.unread {
+            assert!(
+                !assessed.assessed || assessed.passwordless_root,
+                "an unread policy is not a measured no: {:?}",
+                assessed.evidence
+            );
+        } else if !assessed.assessed {
+            assert!(
+                assessed
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("groups could not be read")),
+                "{:?}",
+                assessed.evidence
+            );
+        }
     }
 
     /// Diagnostic (run with `--ignored --nocapture`; as root on macOS/Linux
