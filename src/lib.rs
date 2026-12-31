@@ -97,6 +97,7 @@ pub mod process_open_files;
 /// (INC-20's semantic detector is parked, 2026-09-08).
 #[cfg(test)]
 mod prompt_injection_corpus;
+pub mod published_agents;
 pub mod publisher_attestation;
 pub mod pwned;
 pub mod redaction;

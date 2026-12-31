@@ -1,6 +1,9 @@
 //! Which processes a stop request acts on, and the stop itself, over a
 //! [`Host`]: the running system, or a table a test wrote.
 
+use super::editors::Editors;
+#[cfg(any(test, target_os = "windows"))]
+use super::services::{Found, Round, ServiceManager, Services};
 use super::{
     agent_stop_call_budget, AgentProcessOutcome, AgentStopAction, AgentStopReport,
     AgentStopRequest, ProcessRef, AGENT_STOP_MAX_GRACE_MS, FORCE_CONFIRM, OUTCOME_FAILED,
@@ -8,6 +11,9 @@ use super::{
     ROLE_DESCENDANT, ROLE_HOST, ROLE_SEPARABLE,
 };
 use crate::agent_visibility_params::{AgentStopEntryJSON, AgentStopPlanJSON};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::published_agents::known_only_from_published_files;
+use crate::published_agents::stop_entry_is_evidenced;
 use crate::vuln_detector_params;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -16,7 +22,7 @@ use std::time::{Duration, Instant};
 pub(super) const TABLE_UNREADABLE: &str = "the process table could not be read";
 
 /// The most agents one request is resolved for.
-const MAX_AGENTS: usize = 64;
+pub(super) const MAX_AGENTS: usize = 64;
 /// The most processes one request acts on.
 const MAX_TARGETS: usize = 1024;
 /// How often a process that was signalled is looked for.
@@ -73,13 +79,13 @@ const NEVER_AN_AGENT: &[&str] = &[
 /// The shortest text of a place (`path_needles`, `path_excludes`) and of a
 /// script's place (`script_needles`) that can name one product only. A
 /// shorter one, or one without a `/`, is in unrelated paths.
-const SHORTEST_PATH_NEEDLE: usize = 6;
+pub(super) const SHORTEST_PATH_NEEDLE: usize = 6;
 const SHORTEST_SCRIPT_NEEDLE: usize = 8;
 
 /// Whether a plan may name a program `name`: never a program of ours, a
 /// system or session process, a shell or a session of the user, and never
 /// a text too short or too wide to be one program's name.
-fn may_name(name: &str) -> bool {
+pub(in crate::process_control) fn may_name(name: &str) -> bool {
     name.chars().count() >= 2
         && !name.contains(['/', '\\', ':', '*', '?'])
         && !name.ends_with(".exe")
@@ -91,7 +97,7 @@ fn may_name(name: &str) -> bool {
 
 /// Whether `needle` is a place: written with `/`, without a wildcard, and
 /// at least `shortest` long.
-fn is_a_place(needle: &str, shortest: usize) -> bool {
+pub(super) fn is_a_place(needle: &str, shortest: usize) -> bool {
     needle.contains('/') && !needle.contains(['*', '?']) && needle.chars().count() >= shortest
 }
 
@@ -147,7 +153,11 @@ pub(super) struct Row {
 #[derive(Debug, Clone)]
 pub(super) struct Detail {
     pub start_ms: u64,
+    /// The file the process runs.
     pub image: Option<String>,
+    /// The path it was started by, as far as it is known: on macOS and
+    /// Windows a link is not the file it leads to.
+    pub started_as: Option<String>,
     /// `None` when the command line could not be read.
     pub argv: Option<Vec<String>>,
     pub owner: Owner,
@@ -187,8 +197,16 @@ pub(super) trait Host {
     /// Sends `signal` to the process that started at `start_ms` under
     /// `pid`, and to no other.
     fn signal(&self, pid: u32, start_ms: u64, signal: Signal) -> Sent;
+    /// For those of `pids` that run: when each started, and whether one of
+    /// `folders` (`~/...`) is under the home of the account it runs as,
+    /// `None` when that is not known. Waits for no home.
+    fn homes_hold(&self, pids: &[u32], folders: &[String]) -> HashMap<u32, (u64, Option<bool>)>;
     /// Why this platform has no request to quit; `None` when it has one.
     fn no_quit_request(&self) -> Option<&'static str>;
+    /// The service manager; `None` on a platform where no agent brings a
+    /// service (outside the tests only Windows has any).
+    #[cfg(any(test, target_os = "windows"))]
+    fn services(&self) -> Option<&dyn ServiceManager>;
     fn sleep(&self, duration: Duration);
 }
 
@@ -202,6 +220,11 @@ pub(super) struct Rules {
     /// The agents asked for whose plan holds an entry that cannot be used
     /// ([`entry_is_sound`]): the entry was left out.
     pub with_unsound_entry: Vec<String>,
+    /// The editors the agents asked for can run inside of.
+    pub editors: Editors,
+    /// The services the agents asked for bring.
+    #[cfg(any(test, target_os = "windows"))]
+    pub services: Services,
     pub title_runtimes: Vec<String>,
     /// How far the start a caller gives for a root may lie from the start
     /// read now.
@@ -210,9 +233,13 @@ pub(super) struct Rules {
 
 impl Rules {
     /// Resolves `agents` with `plan_of`, keeping the entries of `platform`.
+    /// The plan of an agent `published_only` answers for (this build has no
+    /// code for it) counts with evidence only, and never for a process of
+    /// the system account.
     pub(super) fn resolve(
         agents: &[String],
         plan_of: impl Fn(&str) -> Option<AgentStopPlanJSON>,
+        published_only: impl Fn(&str) -> bool,
         platform: &str,
         title_runtimes: Vec<String>,
         start_tolerance_ms: u64,
@@ -236,13 +263,19 @@ impl Rules {
             match plan_of(&agent) {
                 Some(plan) => {
                     let of_platform = (here(&plan.separable), here(&plan.host));
+                    let guarded = published_only(&agent);
                     let sound = |entries: Vec<AgentStopEntryJSON>| -> Vec<AgentStopEntryJSON> {
-                        entries.into_iter().filter(entry_is_sound).collect()
+                        entries
+                            .into_iter()
+                            .filter(entry_is_sound)
+                            .filter(|entry| !guarded || stop_entry_is_evidenced(entry))
+                            .collect()
                     };
                     let listed = of_platform.0.len() + of_platform.1.len();
                     let plan = AgentStopPlanJSON {
                         separable: sound(of_platform.0),
                         host: sound(of_platform.1),
+                        include_privileged: plan.include_privileged && !guarded,
                         ..plan
                     };
                     if plan.separable.len() + plan.host.len() < listed {
@@ -261,6 +294,9 @@ impl Rules {
             plans,
             without_plan,
             with_unsound_entry,
+            editors: Editors::default(),
+            #[cfg(any(test, target_os = "windows"))]
+            services: Services::default(),
             title_runtimes,
             start_tolerance_ms,
         }
@@ -273,17 +309,27 @@ impl Rules {
         let platform = params::DesktopPlatform::current()
             .map(params::DesktopPlatform::as_str)
             .unwrap_or_default();
-        Self::resolve(
+        let rules = Self::resolve(
             agents,
             params::agent_stop_plan,
+            known_only_from_published_files,
             platform,
             params::agent_title_runtimes(),
             vuln_detector_params::session_binding_process_start_tolerance_ms(),
-        )
+        );
+        Self {
+            editors: Editors::published(agents, platform),
+            #[cfg(any(test, target_os = "windows"))]
+            services: Services::published(
+                rules.plans.iter().map(|(agent, _)| agent.as_str()),
+                platform,
+            ),
+            ..rules
+        }
     }
 }
 
-fn normalize_path(path: &str) -> String {
+pub(super) fn normalize_path(path: &str) -> String {
     path.trim().to_ascii_lowercase().replace('\\', "/")
 }
 
@@ -435,7 +481,7 @@ pub(super) fn entry_verdict(
 
 /// Whether `image` is a program of this product: by its name, by where it
 /// is installed, or because it is this very program.
-pub(super) fn is_own_program(image: &str, own_image: Option<&str>) -> bool {
+pub(in crate::process_control) fn is_own_program(image: &str, own_image: Option<&str>) -> bool {
     let path = normalize_path(image);
     let base = path.rsplit('/').next().unwrap_or(&path);
     base.starts_with("edamame")
@@ -499,8 +545,8 @@ struct Target {
 }
 
 /// The process table, by pid, with each process's children.
-struct Table {
-    rows: HashMap<u32, Row>,
+pub(super) struct Table {
+    pub rows: HashMap<u32, Row>,
     children: HashMap<u32, Vec<u32>>,
 }
 
@@ -553,7 +599,7 @@ impl Table {
     }
 
     /// The pids above `pid`, nearest first, through parent links that hold.
-    fn ancestors(&self, pid: u32) -> Vec<u32> {
+    pub(super) fn ancestors(&self, pid: u32) -> Vec<u32> {
         let mut above = Vec::new();
         let mut current = pid;
         while let Some(parent) = self.parent(current) {
@@ -597,15 +643,37 @@ impl Table {
 }
 
 /// What this process must never stop, whatever a plan says.
-struct Guard {
+pub(super) struct Guard {
     self_pid: u32,
     above_self: HashSet<u32>,
     own_image: Option<String>,
 }
 
 impl Guard {
+    #[cfg(test)]
+    pub(super) fn of_test(self_pid: u32, own_image: Option<String>) -> Self {
+        Self {
+            self_pid,
+            above_self: HashSet::new(),
+            own_image,
+        }
+    }
+
+    /// Why a program is never stopped, nor started, whoever runs it.
+    pub(super) fn refusal_of_program(&self, image: &str) -> Option<String> {
+        if is_own_program(image, self.own_image.as_deref()) {
+            return Some("a program of EDAMAME".to_string());
+        }
+        let tool = image_tool_name(image)?;
+        if super::super::is_protected_basename(&tool) {
+            return Some(format!("{tool} is a protected process"));
+        }
+        vuln_detector_params::is_desktop_session_root_role(&tool)
+            .then(|| format!("{tool} is a session process"))
+    }
+
     /// Why the process is never stopped; `None` when it may be.
-    fn refusal(
+    pub(super) fn refusal(
         &self,
         pid: u32,
         image: Option<&str>,
@@ -626,13 +694,8 @@ impl Guard {
         let Some(image) = image else {
             return Some(IMAGE_UNREADABLE.to_string());
         };
-        if is_own_program(image, self.own_image.as_deref()) {
-            return Some("a program of EDAMAME".to_string());
-        }
-        if let Some(tool) = image_tool_name(image) {
-            if vuln_detector_params::is_desktop_session_root_role(&tool) {
-                return Some(format!("{tool} is a session process"));
-            }
+        if let Some(reason) = self.refusal_of_program(image) {
+            return Some(reason);
         }
         match owner {
             Owner::User => None,
@@ -768,7 +831,9 @@ fn instance_of(
     let Some(image) = detail.image.as_deref() else {
         return Err(row(IMAGE_UNREADABLE));
     };
-    if !super::super::paths_match(&root.image, image) {
+    // Whoever names the root may have read the path it was started by.
+    let named = |path: &str| super::super::paths_match(&root.image, path);
+    if !named(image) && !detail.started_as.as_deref().is_some_and(named) {
         return Err(row("the pid runs another image"));
     }
     // The process itself, or the nearest process above it, that a plan
@@ -1275,7 +1340,53 @@ fn top_first(targets: &[Target], pick: impl Fn(&Target) -> bool) -> Vec<usize> {
     order
 }
 
-/// Probe or stop, over `host`, with the plans of `rules`.
+/// What the request says of the services of its agents: nothing for one
+/// instance of an agent, which brings none, and for a caller that did not
+/// ask.
+#[cfg(any(test, target_os = "windows"))]
+fn services_of(
+    run: &mut Run<'_>,
+    request: &AgentStopRequest,
+    targets: &[Target],
+) -> Vec<AgentProcessOutcome> {
+    let starts = request.action == AgentStopAction::StartServices;
+    let Some(manager) = run.host.services() else {
+        return Vec::new();
+    };
+    if request.root.is_some() || !(starts || request.services == Some(true)) {
+        return Vec::new();
+    }
+    let services = &run.rules.services;
+    if !services.with_unsound_entry.is_empty() {
+        run.notes.push(format!(
+            "a service entry that could name another product's service was left out: {}",
+            services.with_unsound_entry.join(", ")
+        ));
+    }
+    let round = Round {
+        host: run.host,
+        manager,
+        guard: &run.guard,
+        deadline: run.started + run.budget.saturating_sub(Duration::from_secs(1)),
+    };
+    let rows = |found: Vec<Found>| found.iter().map(Found::row).collect();
+    if starts {
+        return rows(round.start(services));
+    }
+    let acted_on = targets
+        .iter()
+        .filter(|target| !matches!(target.progress, Progress::Refused(_)))
+        .map(|target| target.pid)
+        .collect();
+    let mut found = round.running(services, &acted_on);
+    if request.action == AgentStopAction::Stop {
+        round.stop(&mut found, run.grace);
+    }
+    rows(found)
+}
+
+/// Probe, stop, or start the services again, over `host`, with the plans of
+/// `rules`.
 pub(super) fn run(request: &AgentStopRequest, rules: &Rules, host: &dyn Host) -> AgentStopReport {
     let started = Instant::now();
     let Some(rows) = host.table() else {
@@ -1313,14 +1424,35 @@ pub(super) fn run(request: &AgentStopRequest, rules: &Rules, host: &dyn Host) ->
             rules.with_unsound_entry.join(", ")
         ));
     }
-    let mut targets = run.select(request, &table);
+    let mut targets = match request.action {
+        AgentStopAction::Probe | AgentStopAction::Stop => run.select(request, &table),
+        // It stops nothing, so it looks for nothing to stop.
+        AgentStopAction::StartServices => Vec::new(),
+    };
     if request.action == AgentStopAction::Stop {
         run.stop(&mut targets);
     }
+    // After the application's own processes: one that runs could start its
+    // service again.
+    #[cfg(any(test, target_os = "windows"))]
+    let services = services_of(&mut run, request, &targets);
     targets.sort_by_key(|target| (target.depth, target.pid));
+    let mut processes: Vec<AgentProcessOutcome> =
+        targets.iter().map(|target| run.outcome(target)).collect();
+    #[cfg(any(test, target_os = "windows"))]
+    processes.extend(services);
+    // What a stop is asked for is what it acts on: an editor is shown to
+    // whoever looks, and is in no report of a stop.
+    if request.action == AgentStopAction::Probe && request.root.is_none() {
+        let (rows, untold) = rules.editors.rows(host, &table);
+        processes.extend(rows);
+        if untold {
+            run.notes.push(super::editors::UNTOLD.to_string());
+        }
+    }
     AgentStopReport {
         measured: true,
         detail: run.notes.join("; "),
-        processes: targets.iter().map(|target| run.outcome(target)).collect(),
+        processes,
     }
 }

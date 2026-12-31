@@ -192,6 +192,11 @@ pub enum ManagedKillSwitchMode {
     Warn,
     /// The agent is stopped.
     Enforce,
+    /// The agent is stopped and its launch programs are made non-runnable
+    /// for as long as the block lasts. The policy trigger only
+    /// (`AgentKillSwitchPolicy`): an attack stop ends with the run, so the
+    /// attack trigger does not take it.
+    Quarantine,
 }
 
 impl ManagedKillSwitchMode {
@@ -201,6 +206,7 @@ impl ManagedKillSwitchMode {
             Self::Off => "off",
             Self::Warn => "warn",
             Self::Enforce => "enforce",
+            Self::Quarantine => "quarantine",
         }
     }
 
@@ -211,6 +217,7 @@ impl ManagedKillSwitchMode {
             "off" => Some(Self::Off),
             "warn" => Some(Self::Warn),
             "enforce" => Some(Self::Enforce),
+            "quarantine" => Some(Self::Quarantine),
             _ => None,
         }
     }
@@ -447,14 +454,24 @@ impl ManagedPolicy {
                 None
             }
         };
+        // `quarantine` is a value of the policy trigger only: a quarantine
+        // lasts until a policy says the device complies or the agent is
+        // allowed again, and an attack stop has no such end.
         let mut kill_switch_mode = |key: &str| {
             let name = string_value(values, key, &mut errors)?;
-            let mode = ManagedKillSwitchMode::from_policy_name(&name);
+            let takes_quarantine = key == KEY_AGENT_KILL_SWITCH_POLICY;
+            let mode = ManagedKillSwitchMode::from_policy_name(&name)
+                .filter(|mode| takes_quarantine || *mode != ManagedKillSwitchMode::Quarantine);
             if mode.is_none() {
                 errors.push(format!(
-                    "{}: '{}' is not one of off, warn, enforce",
+                    "{}: '{}' is not one of {}",
                     key,
-                    name.to_ascii_lowercase()
+                    name.to_ascii_lowercase(),
+                    if takes_quarantine {
+                        "off, warn, enforce, quarantine"
+                    } else {
+                        "off, warn, enforce"
+                    }
                 ));
             }
             mode
@@ -1180,6 +1197,68 @@ mod tests {
         }
         assert_eq!(ManagedPolicy::default().agent_kill_switch_policy, None);
         assert_eq!(ManagedPolicy::default().agent_kill_switch_attacks, None);
+    }
+
+    /// `quarantine` is a position of the policy trigger only. For the
+    /// attack trigger it is an error that sets nothing: an attack stop ends
+    /// with the run, and nothing would ever lift a quarantine it started.
+    #[test]
+    fn quarantine_is_a_value_of_the_policy_trigger_only() {
+        for text in ["quarantine", " Quarantine ", "QUARANTINE"] {
+            let policy =
+                ManagedPolicy::from_values(&values(&[(KEY_AGENT_KILL_SWITCH_POLICY, s(text))]));
+            assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+            assert_eq!(
+                policy.agent_kill_switch_policy,
+                Some(ManagedKillSwitchMode::Quarantine)
+            );
+            assert_eq!(policy.agent_kill_switch_attacks, None);
+            assert!(policy.manages_kill_switch() && policy.manages_protection());
+
+            let policy =
+                ManagedPolicy::from_values(&values(&[(KEY_AGENT_KILL_SWITCH_ATTACKS, s(text))]));
+            assert_eq!(policy.agent_kill_switch_attacks, None, "{text}");
+            assert_eq!(policy.agent_kill_switch_policy, None, "{text}");
+            assert!(!policy.manages_kill_switch());
+            assert_eq!(
+                policy.errors,
+                vec![format!(
+                    "{KEY_AGENT_KILL_SWITCH_ATTACKS}: 'quarantine' is not one of off, warn, enforce"
+                )]
+            );
+        }
+        // Set together: the policy trigger takes it, the attack trigger is
+        // refused alone, and a lock still holds for what was set.
+        let policy = ManagedPolicy::from_values(&values(&[
+            (KEY_AGENT_KILL_SWITCH_POLICY, s("quarantine")),
+            (KEY_AGENT_KILL_SWITCH_ATTACKS, s("quarantine")),
+            (KEY_LOCK_PROTECTION, ManagedValue::Bool(true)),
+        ]));
+        assert_eq!(
+            policy.agent_kill_switch_policy,
+            Some(ManagedKillSwitchMode::Quarantine)
+        );
+        assert_eq!(policy.agent_kill_switch_attacks, None);
+        assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+        assert!(policy.lock_protection);
+
+        assert_eq!(
+            ManagedKillSwitchMode::Quarantine.policy_name(),
+            "quarantine"
+        );
+        assert_eq!(
+            ManagedKillSwitchMode::from_policy_name("quarantine"),
+            Some(ManagedKillSwitchMode::Quarantine)
+        );
+        // A wrong value of the policy trigger names the four it takes.
+        let policy =
+            ManagedPolicy::from_values(&values(&[(KEY_AGENT_KILL_SWITCH_POLICY, s("lock"))]));
+        assert_eq!(
+            policy.errors,
+            vec![format!(
+                "{KEY_AGENT_KILL_SWITCH_POLICY}: 'lock' is not one of off, warn, enforce, quarantine"
+            )]
+        );
     }
 
     /// `LockProtection` covers the agent kill switch: it holds with a

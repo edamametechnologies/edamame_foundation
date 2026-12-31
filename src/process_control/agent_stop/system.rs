@@ -1,7 +1,11 @@
 //! The running system, as the stop engine reads and signals it.
 
 use super::engine::{Detail, Host, Owner, Row, Sent, Signal};
+use super::homes::Homes;
+#[cfg(any(test, target_os = "windows"))]
+use super::services::ServiceManager;
 use flodbadd::process_events::{process_start_ms, rundown_row_holds};
+use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
@@ -26,7 +30,27 @@ fn has_ended(process: &sysinfo::Process) -> bool {
     )
 }
 
-fn image_of(process: &sysinfo::Process) -> Option<String> {
+/// The file a process runs, which is what a program is known by. On macOS
+/// and Windows the library gives the path the program was started by, which
+/// may be a link; the kernel gives the file, as the library does on Linux.
+///
+/// The kernel gives none on macOS for a file that was removed since the
+/// start (an agent that updated itself): what the program was started by is
+/// then all there is. For one that was replaced it gives the path, where the
+/// new file is.
+fn image_of(pid: u32, process: &sysinfo::Process) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(file) = super::super::process_image_path(pid) {
+        return Some(file);
+    }
+    #[cfg(target_os = "linux")]
+    let _ = pid;
+    started_as(process)
+}
+
+/// The path of a process's program as the library gives it: see
+/// [`image_of`].
+fn started_as(process: &sysinfo::Process) -> Option<String> {
     process
         .exe()
         .map(|path| path.to_string_lossy().into_owned())
@@ -85,12 +109,27 @@ fn owner_of(process: &sysinfo::Process) -> Owner {
     }
 }
 
+/// The home of an account (a number, or a SID on Windows), from the system's
+/// own list of accounts.
+fn home_of(account: &str) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    return crate::secret_store::account_home_dir(account.parse().ok()?);
+    #[cfg(target_os = "windows")]
+    return crate::runner_cli::profile_path_from_sid(account);
+}
+
+static HOMES: Lazy<Homes> = Lazy::new(|| Homes::new(home_of));
+
 impl Host for System {
     fn self_pid(&self) -> u32 {
         std::process::id()
     }
 
     fn own_image(&self) -> Option<String> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(file) = super::super::process_image_path(std::process::id()) {
+            return Some(file);
+        }
         std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().into_owned())
@@ -115,7 +154,7 @@ impl Host for System {
                 ppid: process.parent().map(Pid::as_u32),
                 started_secs: process.start_time(),
                 name: lower_name(process.name()),
-                image: image_of(process),
+                image: image_of(pid.as_u32(), process),
             })
             .collect();
         // An empty table is one that was not read.
@@ -151,7 +190,8 @@ impl Host for System {
             let argv = command_line_of(*pid, process);
             let detail = Detail {
                 start_ms: before.unwrap_or(0),
-                image: image_of(process),
+                image: image_of(*pid, process),
+                started_as: started_as(process),
                 // An empty command line is one that was not read (rights, a
                 // process that is exiting).
                 argv: (!argv.is_empty()).then_some(argv),
@@ -179,8 +219,36 @@ impl Host for System {
         platform::signal(pid, start_ms, signal)
     }
 
+    fn homes_hold(&self, pids: &[u32], folders: &[String]) -> HashMap<u32, (u64, Option<bool>)> {
+        let wanted: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
+        let mut system = sysinfo::System::new();
+        // The account alone: a command line can be made to be waited for.
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&wanted),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_user(UpdateKind::Always)
+                .without_tasks(),
+        );
+        pids.iter()
+            .filter_map(|pid| {
+                let process = system.process(Pid::from_u32(*pid))?;
+                let start_ms = process_start_ms(*pid)?;
+                let holds = process.user_id().and_then(|user| {
+                    HOMES.known(&std::ops::Deref::deref(user).to_string(), folders)
+                });
+                Some((*pid, (start_ms, holds)))
+            })
+            .collect()
+    }
+
     fn no_quit_request(&self) -> Option<&'static str> {
         platform::NO_QUIT_REQUEST
+    }
+
+    #[cfg(any(test, target_os = "windows"))]
+    fn services(&self) -> Option<&dyn ServiceManager> {
+        platform::SERVICES
     }
 
     fn sleep(&self, duration: Duration) {
@@ -193,6 +261,9 @@ mod platform {
     use super::{process_start_ms, Sent, Signal};
 
     pub const NO_QUIT_REQUEST: Option<&str> = None;
+    /// No agent brings a service here.
+    #[cfg(test)]
+    pub const SERVICES: Option<&dyn super::ServiceManager> = None;
 
     fn number(signal: Signal) -> libc::c_int {
         match signal {
@@ -277,7 +348,8 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{process_start_ms, Sent, Signal};
+    use super::super::services_windows::Manager;
+    use super::{process_start_ms, Sent, ServiceManager, Signal};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -285,6 +357,8 @@ mod platform {
     };
 
     const STILL_ACTIVE: u32 = 259;
+
+    pub const SERVICES: Option<&dyn ServiceManager> = Some(&Manager);
 
     /// The helper is a service in session 0. A window message does not
     /// cross sessions, a console event would reach every program that

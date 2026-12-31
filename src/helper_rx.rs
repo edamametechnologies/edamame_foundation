@@ -214,7 +214,10 @@ const ORDER_BUDGET_HEADROOM: std::time::Duration = std::time::Duration::from_sec
 ///   [`crate::agent_cli_insight::INSIGHT_TIMEOUT_SECS`];
 /// - `agent_stop` waits for the processes it asked to quit, at most
 ///   [`crate::process_control::agent_stop_call_budget`] of the longest grace
-///   period.
+///   period;
+/// - `agent_quarantine` answers within
+///   [`crate::process_control::AGENT_QUARANTINE_CALL_BUDGET`], also when a
+///   home does not.
 fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Duration {
     use std::time::Duration;
     let budget = match (ordertype, subordertype) {
@@ -236,6 +239,9 @@ fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Durat
             crate::process_control::agent_stop_call_budget(
                 crate::process_control::AGENT_STOP_MAX_GRACE_MS,
             )
+        }
+        ("utilityorder", crate::process_control::AGENT_QUARANTINE_ORDER) => {
+            crate::process_control::AGENT_QUARANTINE_CALL_BUDGET
         }
         _ => return crate::helper_watchdog::SLOW_UTILITY_ORDER,
     };
@@ -576,6 +582,9 @@ impl ServerControl {
 
         // Kept current for as long as the server serves: ended with it.
         let _model_upkeep = spawn_model_upkeep(branch.to_string());
+        // Locks whose owner is gone are released, for as long as the server
+        // serves. After the kept models: the plans say where to look.
+        let _quarantine_upkeep = spawn_quarantine_upkeep();
         serve_until_stopped(server_future, &self.stop).await
     }
 
@@ -706,6 +715,50 @@ fn spawn_model_upkeep(branch: String) -> AbortOnDrop {
             }
         },
     )
+}
+
+/// Release the locks on agents' launch programs that nobody confirms any
+/// more: at once, then every
+/// [`crate::process_control::AGENT_QUARANTINE_UPKEEP`]. The core that asked
+/// for a lock may be gone while this process runs on (on macOS the
+/// application can be moved to the Trash without its helper), so a check at
+/// the start alone would leave the agent locked until the next restart.
+fn spawn_quarantine_upkeep() -> AbortOnDrop {
+    spawn_periodic(
+        crate::process_control::AGENT_QUARANTINE_UPKEEP,
+        || async move {
+            let released = tokio::task::spawn_blocking(
+                crate::process_control::release_unconfirmed_agent_quarantines,
+            )
+            .await;
+            match released {
+                Ok(report) => log_quarantine_upkeep(&report),
+                Err(e) => warn!("Agent quarantine upkeep did not finish: {}", e),
+            }
+        },
+    )
+}
+
+/// Counts and states only: a path names a user's home.
+fn log_quarantine_upkeep(report: &crate::process_control::AgentQuarantineReport) {
+    use crate::process_control::{QUARANTINE_FAILED, QUARANTINE_OPEN};
+    let released = report.count(QUARANTINE_OPEN);
+    let failed = report.count(QUARANTINE_FAILED);
+    if released > 0 {
+        info!(
+            "Agent quarantine: {} lock(s) nobody confirmed were removed",
+            released
+        );
+    }
+    if failed > 0 {
+        warn!(
+            "Agent quarantine: {} lock(s) nobody confirmed could not be removed, tried again in an hour",
+            failed
+        );
+    }
+    if !report.measured {
+        debug!("Agent quarantine upkeep: {}", report.detail);
+    }
 }
 
 /// Drive the server future until it ends or `stop` is notified.
@@ -1194,6 +1247,7 @@ pub async fn rpc_run(
             "read_instruction_content" => utility_read_instruction_content(arg1, arg2).await,
             "reveal_path_in_file_manager" => utility_reveal_path_in_file_manager(arg1, arg2).await,
             "kill_process" => utility_kill_process(arg1).await,
+            "agent_quarantine" => utility_agent_quarantine(arg1).await,
             "agent_stop" => utility_agent_stop(arg1).await,
             "collect_workspace_inventory" => utility_collect_workspace_inventory(arg1, arg2).await,
             "confirm_absent_instruction_paths" => {
@@ -1360,6 +1414,7 @@ mod tests {
         let sensor_params = at("crate::vuln_detector_params::sync_capture_params();");
         let copies = at("start_from_kept_models(branch).await;");
         let upkeep = at("let _model_upkeep = spawn_model_upkeep(branch.to_string());");
+        let quarantine = at("let _quarantine_upkeep = spawn_quarantine_upkeep();");
         let serve = at("serve_until_stopped(server_future, &self.stop).await");
         assert!(
             seed < at("Server::builder()"),
@@ -1380,6 +1435,10 @@ mod tests {
             "the kept copies and the held switches come before the first refresh"
         );
         assert!(upkeep < serve, "the upkeep starts before the server serves");
+        assert!(
+            copies < quarantine && quarantine < serve,
+            "locks nobody confirms are looked for with the kept plans, while the server serves"
+        );
     }
 
     // The Windows service's Stop control must reach a server that is serving:
@@ -3070,6 +3129,10 @@ mod tests {
         assert_eq!(
             order_slow_threshold("utilityorder", "agent_stop"),
             Duration::from_secs(30 + 2 + 5) + headroom
+        );
+        assert_eq!(
+            order_slow_threshold("utilityorder", "agent_quarantine"),
+            crate::process_control::AGENT_QUARANTINE_CALL_BUDGET + headroom
         );
         for order in ["get_sessions", "get_file_events", "process_events_since"] {
             assert_eq!(

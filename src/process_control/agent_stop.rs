@@ -27,6 +27,19 @@
 //! was started from, a login or remote session) is never a target: only what
 //! a plan recognises and what that started is.
 //!
+//! An agent that runs inside an editor has no process of its own there. A
+//! probe names that editor in a row of its own ([`ROLE_EMBEDDED`],
+//! [`OUTCOME_LEFT_OPEN`]), found by the published `agent_embedded_hosts`;
+//! a stop never does, and never acts on it.
+//!
+//! A service of the system that an agent's application brings runs without
+//! the application (published as `agent_stop_services`, Windows only). A
+//! caller that asks for it ([`AgentStopRequest::services`]) has it named by a
+//! probe and ended by a stop of whole agents, in a row of its own
+//! ([`ROLE_SERVICE`]); [`AgentStopAction::StartServices`] starts it again.
+//! For any other caller it is left alone and not named, as before it was
+//! known.
+//!
 //! A fact that could not be read is never taken for a match nor for an
 //! absence: a process that may be the agent's and could not be told apart is
 //! reported `refused` with what could not be read, and a process table that
@@ -48,7 +61,17 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod editors;
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod engine;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod homes;
+#[cfg(any(test, target_os = "windows"))]
+mod services;
+#[cfg(target_os = "windows")]
+mod services_windows;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(super) use engine::{is_own_program, may_name};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod system;
 #[cfg(test)]
@@ -66,6 +89,17 @@ pub const ROLE_HOST: &str = "host";
 /// A process started, directly or not, by a separable or host process.
 pub const ROLE_DESCENDANT: &str = "descendant";
 
+/// An editor that holds the agent's extension: the agent has no process of
+/// its own there. Named by a probe of whole agents only, never stopped. An
+/// agent with rows of this role alone was found inside an editor only.
+pub const ROLE_EMBEDDED: &str = "embedded";
+/// A service of the system the agent's application brings: it runs whether
+/// or not the agent does, so rows of this role alone do not say that the
+/// agent runs. Named and ended only for a caller that asked
+/// ([`AgentStopRequest::services`]). The detail names the service. Without
+/// a process, the pid is 0.
+pub const ROLE_SERVICE: &str = "service";
+
 /// `Probe`: the process runs and a stop would act on it.
 pub const OUTCOME_RUNNING: &str = "running";
 /// The process exited after it was asked to quit.
@@ -78,8 +112,14 @@ pub const OUTCOME_FORCED: &str = "forced";
 pub const OUTCOME_REFUSED: &str = "refused";
 /// The stop was tried and the process still runs, or the system refused it.
 pub const OUTCOME_FAILED: &str = "failed";
+/// The process runs and no stop acts on it: an editor ([`ROLE_EMBEDDED`]).
+pub const OUTCOME_LEFT_OPEN: &str = "left_open";
 /// The process ended, or its pid went to another process, before a signal.
 pub const OUTCOME_GONE: &str = "gone";
+/// `StartServices`: the service ([`ROLE_SERVICE`]) was stopped and runs
+/// again. One that ran already is `running`, one that is not installed is
+/// `gone`.
+pub const OUTCOME_STARTED: &str = "started";
 
 /// The longest wait between the request to quit and the forced stop; a
 /// larger `grace_ms` is read as this.
@@ -101,6 +141,11 @@ pub enum AgentStopAction {
     Probe,
     /// Ask to quit, wait, then force.
     Stop,
+    /// Start the services of the agents ([`ROLE_SERVICE`]) again: those that
+    /// are stopped and that the system starts with the machine. It stops
+    /// nothing, and does nothing for a service that runs. A helper from
+    /// before it refuses the request.
+    StartServices,
 }
 
 /// One running process, bound by its pid, its start and its image.
@@ -127,6 +172,12 @@ pub struct AgentStopRequest {
     /// The wait between the request to quit and the forced stop, at most
     /// [`AGENT_STOP_MAX_GRACE_MS`].
     pub grace_ms: u64,
+    /// Whether a probe names, and a stop ends, the services the agents'
+    /// applications bring ([`ROLE_SERVICE`]); for whole agents only. A
+    /// caller that does not know of them says nothing, and they are left
+    /// alone: it could not start them again, and would take a service that
+    /// always runs for the agent. A helper from before this ignores it.
+    pub services: Option<bool>,
 }
 
 /// What happened to one process.
@@ -138,7 +189,8 @@ pub struct AgentProcessOutcome {
     pub start_ms: u64,
     /// Empty when the image could not be read.
     pub image: String,
-    /// [`ROLE_SEPARABLE`], [`ROLE_HOST`] or [`ROLE_DESCENDANT`].
+    /// [`ROLE_SEPARABLE`], [`ROLE_HOST`], [`ROLE_DESCENDANT`],
+    /// [`ROLE_EMBEDDED`] or [`ROLE_SERVICE`].
     pub role: String,
     /// One of the `OUTCOME_*` values.
     pub outcome: String,
@@ -174,7 +226,8 @@ pub fn agent_stop_call_budget(grace_ms: u64) -> Duration {
     Duration::from_millis(grace_ms.min(AGENT_STOP_MAX_GRACE_MS)) + FORCE_CONFIRM + CALL_OVERHEAD
 }
 
-/// Stop (or probe) the running processes of the agents a request names.
+/// Stop (or probe) the running processes of the agents a request names, or
+/// start their services again.
 /// Blocking: process table reads and the waits; a caller on an async
 /// runtime runs it on the blocking pool. It returns within
 /// [`agent_stop_call_budget`] of the request's grace period.

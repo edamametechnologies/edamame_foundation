@@ -1157,6 +1157,10 @@ mod tests {
             ("/usr/lib/node_modules/cline/bin/.cline", "cline"),
             ("/usr/lib/node_modules/@cline/cli-linux-x64/bin/cline", "cline"),
             ("c:\\users\\me\\appdata\\roaming\\npm\\node_modules\\cline\\bin\\cline.exe", "cline"),
+            // The desktop application, whose programs have names of their own.
+            ("/usr/bin/cline-cli /usr/bin/cline-app", "cline"),
+            ("/bin/zsh /applications/cline.app/contents/macos/cline-cli", "cline"),
+            ("c:\\users\\me\\appdata\\local\\cline\\cline-cli.exe", "cline"),
             // The extension under an editor whose own directory holds it.
             (
                 "node /users/me/.cursor/extensions/saoudrizwan.claude-dev-4.1.30/dist/x.js",
@@ -1209,6 +1213,9 @@ mod tests {
             "curl title:pi image:pi script:bin/pi",
             "/home/me/src/decline/run.sh",
             "/home/me/src/incline-tools/bin/tool",
+            "/home/me/bin/cline-cli",
+            "/applications/not cline.app/contents/macos/cline-app",
+            "c:\\users\\me\\appdata\\local\\cline notes\\cline-app.exe",
             "c:\\tools\\pi.exe",
         ] {
             assert_eq!(agent_type_for_identity(identity), None, "{identity}");

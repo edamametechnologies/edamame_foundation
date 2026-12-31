@@ -96,6 +96,11 @@ pub fn copies_home(
 /// in this process's account. `None` where no account directory is known
 /// (Android: the core gives its storage directory to [`start_in`]).
 pub fn copies_dir(owner: CopiesOwner, branch: &str) -> Option<PathBuf> {
+    models_base().map(|base| copies_dir_under(&base, owner, branch))
+}
+
+/// The models directory of this process's account, in its EDAMAME folder.
+fn models_base() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = {
         let elevation = crate::admin::windows_elevation();
@@ -135,7 +140,25 @@ pub fn copies_dir(owner: CopiesOwner, branch: &str) -> Option<PathBuf> {
     };
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "android")))))]
     let base: Option<PathBuf> = None;
-    base.map(|base| copies_dir_under(&base, owner, branch))
+    base
+}
+
+/// The directory `name` in the EDAMAME folder of this process's account,
+/// beside the models directory, for a file every process of this product
+/// that runs as the account shares (the helper and a root posture: root's
+/// own `.edamame`; on Windows the machine's `ProgramData\EDAMAME`). `None`
+/// where no account directory is known. Nothing is created:
+/// [`prepare_shared_private_dir`] does.
+pub fn shared_private_dir(name: &str) -> Option<PathBuf> {
+    models_base()?.parent().map(|folder| folder.join(name))
+}
+
+/// Make `dir` ([`shared_private_dir`]) private to the account, as the
+/// directories of the copies are ([`prepare_copies_dir`]): another account
+/// (on Windows, anyone but SYSTEM and the Administrators for an elevated
+/// process) neither reads nor writes it.
+pub fn prepare_shared_private_dir(dir: &Path) -> std::io::Result<()> {
+    prepare_copies_dir(dir)
 }
 
 /// The directory of `owner`'s copies for `branch` below `base` (a models
@@ -180,14 +203,28 @@ pub fn directories_from(base: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
 /// `None` when the shell does not answer.
 #[cfg(target_os = "windows")]
 fn windows_program_data() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_ProgramData;
+    windows_known_folder(&FOLDERID_ProgramData, "The machine's ProgramData")
+}
+
+/// The folder the profiles of the machine's accounts are in
+/// (`FOLDERID_UserProfiles`), read as [`windows_program_data`] is.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_user_profiles() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_UserProfiles;
+    windows_known_folder(&FOLDERID_UserProfiles, "The machine's profiles folder")
+}
+
+#[cfg(target_os = "windows")]
+fn windows_known_folder(id: &windows::core::GUID, what: &str) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     // SAFETY: a known folder id and the default flags; the returned buffer
     // is the caller's to free with CoTaskMemFree, once read.
-    let path = match unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) } {
+    let path = match unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) } {
         Ok(path) => path,
         Err(e) => {
-            warn!("The machine's ProgramData is not known: {}", e);
+            warn!("{} is not known: {}", what, e);
             return None;
         }
     };
@@ -198,7 +235,7 @@ fn windows_program_data() -> Option<PathBuf> {
     match read {
         Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
         _ => {
-            warn!("The machine's ProgramData is not a path");
+            warn!("{} is not a path", what);
             None
         }
     }
@@ -245,16 +282,23 @@ mod windows_machine_dir {
     use windows::Win32::Security::{
         AddAccessAllowedAceEx, InitializeAcl, InitializeSecurityDescriptor, SetFileSecurityW,
         SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-        ACE_FLAGS, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        WinBuiltinUsersSid, ACE_FLAGS, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
     };
-    use windows::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS};
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    };
     use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 
     /// The directories from `ProgramData` (index 0) and `EDAMAME` (1) are the
     /// machine's; from `models` (2) on they are the copies'.
     const FIRST_OWN_DIRECTORY: usize = 2;
+    /// `EDAMAME`: whichever tool of the machine came first made it, and a
+    /// directory made without an access list of its own has the one
+    /// `ProgramData` hands down.
+    const SHARED_DIRECTORY: usize = 1;
     /// `EDAMAME` (1) and `models` (2): what holds the copies' directories,
     /// whose access list must let no other account write in them, delete
     /// from them or change their access (`machine_scope::dacl_admin_only`).
@@ -266,15 +310,27 @@ mod windows_machine_dir {
 
     /// The access list of the copies' directories: SYSTEM and the
     /// Administrators, full control, inherited by what is created in them,
-    /// nothing inherited from above (protected).
+    /// nothing inherited from above (protected). With `users_read`, every
+    /// account of the machine reads there too, and still writes nothing.
     struct ProtectedDescriptor {
         _acl: Vec<u64>,
         descriptor: Box<SECURITY_DESCRIPTOR>,
-        _sids: [Sid; 2],
+        _sids: Vec<Sid>,
     }
 
     impl ProtectedDescriptor {
-        fn new(system: Sid, administrators: Sid) -> io::Result<Self> {
+        fn new(users_read: bool) -> io::Result<Self> {
+            let administrators = Sid::administrators()?;
+            let mut grants = vec![
+                (Sid::system()?, FILE_ALL_ACCESS.0),
+                (Sid::administrators()?, FILE_ALL_ACCESS.0),
+            ];
+            if users_read {
+                grants.push((
+                    Sid::well_known(WinBuiltinUsersSid)?,
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
+                ));
+            }
             let mut acl = vec![0u64; 128];
             let pacl = acl.as_mut_ptr() as *mut ACL;
             let mut descriptor = Box::new(SECURITY_DESCRIPTOR::default());
@@ -285,12 +341,12 @@ mod windows_machine_dir {
             unsafe {
                 InitializeAcl(pacl, (acl.len() * 8) as u32, ACL_REVISION)
                     .map_err(|e| failed("access list", e))?;
-                for sid in [&system, &administrators] {
+                for (sid, rights) in &grants {
                     AddAccessAllowedAceEx(
                         pacl,
                         ACL_REVISION,
                         ACE_FLAGS(OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0),
-                        FILE_ALL_ACCESS.0,
+                        *rights,
                         sid.psid(),
                     )
                     .map_err(|e| failed("access entry", e))?;
@@ -307,16 +363,56 @@ mod windows_machine_dir {
                 SetSecurityDescriptorOwner(psd, Some(administrators.psid()), false)
                     .map_err(|e| failed("owner", e))?;
             }
+            let mut sids: Vec<Sid> = grants.into_iter().map(|(sid, _)| sid).collect();
+            sids.push(administrators);
             Ok(Self {
                 _acl: acl,
                 descriptor,
-                _sids: [system, administrators],
+                _sids: sids,
             })
         }
 
         fn psd(&self) -> PSECURITY_DESCRIPTOR {
             PSECURITY_DESCRIPTOR(&*self.descriptor as *const SECURITY_DESCRIPTOR as *mut c_void)
         }
+
+        /// Gives `path` this access list and nothing from above. What is in
+        /// the directory keeps the list it has.
+        fn set_on(&self, path: &Path) -> io::Result<()> {
+            let path_w = wide(path);
+            // SAFETY: valid path and descriptor.
+            let set = unsafe {
+                SetFileSecurityW(
+                    PCWSTR(path_w.as_ptr()),
+                    OBJECT_SECURITY_INFORMATION(
+                        DACL_SECURITY_INFORMATION.0 | PROTECTED_DACL_SECURITY_INFORMATION.0,
+                    ),
+                    self.psd(),
+                )
+            };
+            if !set.as_bool() {
+                return Err(failed(
+                    &format!("access list of {}", path.display()),
+                    io::Error::last_os_error(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Takes a directory another account made at `path` out of the way,
+    /// beside it and with what it holds. A link is moved itself, what it
+    /// names is not. Only once the directory above lets no other account
+    /// change it: none can come back at that place.
+    fn set_aside(path: &Path) -> io::Result<()> {
+        let mut aside = path.as_os_str().to_os_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis())
+            .unwrap_or_default();
+        aside.push(format!(".set-aside-{now}"));
+        std::fs::rename(path, &aside)
+            .map_err(|e| failed(&format!("set aside {}", path.display()), e))
     }
 
     /// Make `dir`, below `program_data`, the copies' machine directory. Each
@@ -329,6 +425,11 @@ mod windows_machine_dir {
     /// and read again. The copies' own directories get that list again at
     /// every start. Once `EDAMAME` is checked, nothing below it can be
     /// swapped by another account, so the work below by path stays there.
+    ///
+    /// An `EDAMAME` of SYSTEM or the Administrators that lets another account
+    /// write (see [`SHARED_DIRECTORY`]) is not refused: that right is taken
+    /// away, reading is left. What another account made in it at the place of
+    /// the first directory of ours is then set aside.
     pub(super) fn ensure(program_data: &Path, dir: &Path) -> io::Result<()> {
         let directories = super::directories_from(program_data, dir).ok_or_else(|| {
             io::Error::other(format!(
@@ -337,10 +438,15 @@ mod windows_machine_dir {
                 program_data.display()
             ))
         })?;
-        let descriptor = ProtectedDescriptor::new(Sid::system()?, Sid::administrators()?)?;
+        let descriptor = ProtectedDescriptor::new(false)?;
         for (index, path) in directories.iter().enumerate() {
             let path_w = wide(path);
-            let inspected = match inspect(path) {
+            if index == FIRST_OWN_DIRECTORY
+                && inspect(path).is_ok_and(|found| found.require_owned(path, true).is_err())
+            {
+                set_aside(path)?;
+            }
+            let mut inspected = match inspect(path) {
                 Ok(inspected) => inspected,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && index > 0 => {
                     let attributes = SECURITY_ATTRIBUTES {
@@ -364,6 +470,11 @@ mod windows_machine_dir {
                 Err(e) => return Err(e),
             };
             inspected.require_owned(path, true)?;
+            if index == SHARED_DIRECTORY && !inspected.dacl_admin_only {
+                ProtectedDescriptor::new(true)?.set_on(path)?;
+                inspected = inspect(path)?;
+                inspected.require_owned(path, true)?;
+            }
             if ACCESS_CHECKED.contains(&index) && !inspected.dacl_admin_only {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -374,25 +485,120 @@ mod windows_machine_dir {
                 ));
             }
             if index >= FIRST_OWN_DIRECTORY {
-                // SAFETY: valid path and descriptor.
-                let set = unsafe {
-                    SetFileSecurityW(
-                        PCWSTR(path_w.as_ptr()),
-                        OBJECT_SECURITY_INFORMATION(
-                            DACL_SECURITY_INFORMATION.0 | PROTECTED_DACL_SECURITY_INFORMATION.0,
-                        ),
-                        descriptor.psd(),
-                    )
-                };
-                if !set.as_bool() {
-                    return Err(failed(
-                        &format!("access list of {}", path.display()),
-                        io::Error::last_os_error(),
-                    ));
-                }
+                descriptor.set_on(path)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        fn icacls(path: &Path, words: &[&str]) {
+            let run = std::process::Command::new("icacls")
+                .arg(path)
+                .args(words)
+                .output()
+                .expect("icacls runs");
+            assert!(run.status.success(), "{words:?}: {run:?}");
+        }
+
+        /// A folder that hands down what `ProgramData` does: every account
+        /// may create in what is made in it. `None` where the tests do not
+        /// run as an administrator: these directories are never one's own.
+        fn machine() -> Option<(tempfile::TempDir, PathBuf)> {
+            if crate::admin::windows_elevation() != Some(true) {
+                println!("SKIPPED: not run as an administrator");
+                return None;
+            }
+            let folder = tempfile::tempdir().expect("a folder");
+            let program_data = folder.path().join("ProgramData");
+            std::fs::create_dir(&program_data).expect("ProgramData");
+            icacls(&program_data, &["/setowner", "*S-1-5-32-544"]);
+            icacls(
+                &program_data,
+                &[
+                    "/grant",
+                    "*S-1-5-32-545:(OI)(CI)(RX)",
+                    "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)",
+                ],
+            );
+            Some((folder, program_data))
+        }
+
+        #[test]
+        fn a_shared_folder_another_tool_made_no_longer_lets_every_account_write() {
+            let Some((_folder, program_data)) = machine() else {
+                return;
+            };
+            let shared = program_data.join("EDAMAME");
+            let other = shared.join("Posture");
+            std::fs::create_dir_all(&other).expect("made without an access list of its own");
+            std::fs::write(other.join("conf"), "kept").expect("a file of the other tool");
+            icacls(&shared, &["/setowner", "*S-1-5-32-544"]);
+            assert!(!inspect(&shared).expect("read").dacl_admin_only);
+
+            let own = shared.join("agent-quarantine");
+            ensure(&program_data, &own).expect("the folder is made its own");
+
+            let read = inspect(&shared).expect("read again");
+            assert!(read.dacl_admin_only && read.owner_trusted);
+            let read = inspect(&own).expect("its own folder");
+            assert!(read.dacl_admin_only && read.owner_trusted && read.is_dir);
+            assert_eq!(
+                std::fs::read_to_string(other.join("conf")).expect("still there"),
+                "kept"
+            );
+            // Again, as at every start: nothing is refused and nothing moved.
+            ensure(&program_data, &own).expect("once more");
+            assert_eq!(std::fs::read_dir(&shared).expect("listed").count(), 2);
+        }
+
+        #[test]
+        fn what_another_account_put_at_the_place_of_our_folder_is_set_aside() {
+            let Some((_folder, program_data)) = machine() else {
+                return;
+            };
+            let own = program_data.join("EDAMAME").join("agent-quarantine");
+            std::fs::create_dir_all(&own).expect("the planted folder");
+            std::fs::write(own.join("ledger.json"), "planted").expect("the planted file");
+            icacls(
+                &program_data.join("EDAMAME"),
+                &["/setowner", "*S-1-5-32-544"],
+            );
+            icacls(&own, &["/setowner", "*S-1-5-32-545"]);
+
+            ensure(&program_data, &own).expect("the folder is made its own");
+
+            let read = inspect(&own).expect("its own folder");
+            assert!(read.dacl_admin_only && read.owner_trusted);
+            assert_eq!(std::fs::read_dir(&own).expect("listed").count(), 0);
+            let beside: Vec<String> = std::fs::read_dir(program_data.join("EDAMAME"))
+                .expect("listed")
+                .map(|entry| {
+                    let name = entry.expect("an entry").file_name();
+                    name.to_string_lossy().into_owned()
+                })
+                .filter(|name| name.starts_with("agent-quarantine.set-aside-"))
+                .collect();
+            assert_eq!(beside.len(), 1, "kept beside: {beside:?}");
+        }
+
+        #[test]
+        fn a_shared_folder_of_another_account_is_refused() {
+            let Some((_folder, program_data)) = machine() else {
+                return;
+            };
+            let shared = program_data.join("EDAMAME");
+            std::fs::create_dir(&shared).expect("the folder");
+            icacls(&shared, &["/setowner", "*S-1-5-32-545"]);
+            let own = shared.join("agent-quarantine");
+            let refused = ensure(&program_data, &own).expect_err("not ours to use");
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!own.exists());
+        }
     }
 }
 

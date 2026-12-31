@@ -1423,6 +1423,36 @@ pub async fn utility_agent_stop(arg1: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("Failed to serialize agent_stop report: {}", e))
 }
 
+/// Check, lock or release the launch programs of AI agents named by slug
+/// (L2 thin delegate). `arg1` is a `process_control::AgentQuarantineRequest`
+/// as JSON; the answer is its `AgentQuarantineReport` as JSON. The request
+/// names agents only: which files are an agent's launch programs is read
+/// here, from the published quarantine plans, and what is never locked is
+/// decided in the shared function. The plans name places under the user's
+/// home, so the home is needed and must be a user account's
+/// (`require_caller_home`), except to release every lock: that reads the
+/// ledger and every home.
+pub async fn utility_agent_quarantine(arg1: &str) -> Result<String> {
+    use crate::process_control::{
+        quarantine_agent_programs, AgentQuarantineAction, AgentQuarantineRequest,
+        AGENT_QUARANTINE_ORDER,
+    };
+    let mut request: AgentQuarantineRequest = serde_json::from_str(arg1)
+        .map_err(|e| anyhow::anyhow!("agent_quarantine: invalid arguments: {}", e))?;
+    // File reads and changes, and the wait for another process that is
+    // changing the locks.
+    run_blocking(AGENT_QUARANTINE_ORDER, move || {
+        if request.action != AgentQuarantineAction::RevertAll {
+            request.home = require_caller_home(&request.home, AGENT_QUARANTINE_ORDER)?
+                .to_string_lossy()
+                .into_owned();
+        }
+        serde_json::to_string(&quarantine_agent_programs(&request))
+            .map_err(|e| anyhow::anyhow!("Failed to serialize agent_quarantine report: {}", e))
+    })
+    .await?
+}
+
 /// Reveal a path in the operator's file manager. Crosses the macOS sandbox
 /// boundary so transcript / instruction folders under the real home are
 /// openable from the sandboxed app. `path` is absolute or a dash-encoded
@@ -2745,8 +2775,20 @@ mod tests {
             "grace_ms": 0,
         })
         .to_string();
+        // A check, of the same agent: refused for its home, or read.
+        let check = serde_json::json!({
+            "agents": ["no_such_agent"],
+            "action": "verify",
+            "home": home_text,
+            "images": [],
+        })
+        .to_string();
 
         let mut cases: Vec<(&'static str, BoxedOrder)> = vec![
+            (
+                "agent_quarantine",
+                Box::pin(async move { utility_agent_quarantine(&check).await }),
+            ),
             (
                 "agent_stop",
                 Box::pin(async move { utility_agent_stop(&probe).await }),
@@ -2783,7 +2825,7 @@ mod tests {
             let (gap, output) = longest_timer_gap_while(handler);
             let entered = blocking_probe::entered(order);
             blocking_probe::disarm(order);
-            if order == "read_instruction_content" {
+            if ["agent_quarantine", "read_instruction_content"].contains(&order) {
                 // A directory a test makes is no account's home: the home
                 // check, which reads the user database, refuses it from the
                 // blocking pool.
@@ -2853,6 +2895,47 @@ mod tests {
                     .starts_with("agent_stop: invalid arguments"),
                 "{error}"
             );
+        }
+    }
+
+    /// `agent_quarantine` takes a request as JSON and answers a report as
+    /// JSON. It works in a user account's home only, never in the helper's
+    /// own nor in any directory the caller names; a request it cannot read
+    /// changes nothing.
+    #[tokio::test]
+    #[serial_test::serial(launch_read_slot)]
+    async fn the_agent_quarantine_order_works_in_a_user_accounts_home_only() {
+        for unreadable in [
+            "",
+            "{}",
+            r#"{"agents":["no_such_agent"],"action":"lock","home":"/x","images":[]}"#,
+            r#"{"agents":["no_such_agent"],"action":"verify","home":"/x"}"#,
+            r#"{"agents":["no_such_agent"],"action":"verify","images":[]}"#,
+        ] {
+            let error = utility_agent_quarantine(unreadable)
+                .await
+                .expect_err("a request that cannot be read");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("agent_quarantine: invalid arguments"),
+                "{error}"
+            );
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().to_string_lossy().into_owned();
+        for action in ["verify", "apply", "revert"] {
+            for home in ["", "  ", elsewhere.as_str()] {
+                let request = serde_json::json!({
+                    "agents": ["no_such_agent"], "action": action, "home": home, "images": [],
+                });
+                let error = utility_agent_quarantine(&request.to_string())
+                    .await
+                    .expect_err("not a user account's home")
+                    .to_string();
+                assert!(error.starts_with("agent_quarantine: "), "{error}");
+                assert!(!error.contains("invalid arguments"), "{error}");
+            }
         }
     }
 

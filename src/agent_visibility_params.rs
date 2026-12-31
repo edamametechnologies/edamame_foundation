@@ -56,7 +56,8 @@
 //! `#[serde(default)]` fields: this model was born complete, the published
 //! JSON always contains every field, and a missing field is a publishing bug
 //! that must fail the parse (falling back to the embedded snapshot, which has
-//! all fields). Entries of a published list are read one by one where the
+//! all fields). One list may be missing, `agent_stop_services`: it is an
+//! `Option`, and says why. Entries of a published list are read one by one where the
 //! list opts in (`threatmodels_rs::tolerant`): an entry this build cannot
 //! read is skipped and counted (`skipped_entries`), never a reason to refuse
 //! the file; a list whose entries narrow a relief stays strict.
@@ -977,6 +978,173 @@ impl AgentStopPlanJSON {
     }
 }
 
+/// An editor an agent can run inside of as an extension: an entry of
+/// `agent_embedded_hosts`.
+///
+/// Inside an editor an agent has no process of its own, so nothing is
+/// stopped for it there: a stop plan never names an editor. What can be told
+/// is that the editor runs and holds the agent's extension: a program of one
+/// of `names` runs, and one of `folders` is under the home of the account it
+/// runs as. The folder says the extension is installed, not that it is at
+/// work.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentEmbeddedHostJSON {
+    /// Where the entry applies: `macos`, `linux`, `windows`.
+    pub platforms: Vec<String>,
+    /// Tool names of the editor's own program, as an image path names them:
+    /// lower case, without `.exe`.
+    pub names: Vec<String>,
+    /// Folders the extension is installed in, under the home (`~/...`).
+    pub folders: Vec<String>,
+}
+
+/// A service of the system an agent's application brings: an entry of
+/// `agent_stop_services`.
+///
+/// It runs without the application and as the system account, so no stop
+/// plan finds it. It is ended with the agent and started again when the agent
+/// is allowed again, and it is the agent's only when both hold: the service
+/// has one of `names`, and one of `image_needles` is in the real path of the
+/// program the system runs for it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentStopServiceJSON {
+    /// Where the entry applies: `windows`, the one platform with services a
+    /// client acts on.
+    pub platforms: Vec<String>,
+    /// Service names (not display names), as the system writes them.
+    pub names: Vec<String>,
+    /// Pieces of the path of the service's program, lower case with `/`.
+    pub image_needles: Vec<String>,
+}
+
+/// Where launch programs of an agent are on disk: an entry of an
+/// [`AgentQuarantinePlanJSON`].
+///
+/// A file is the entry's when the entry is published for this platform, the
+/// file is at one of `paths` or is what one of `commands` names in one of the
+/// user's usual program folders (`agent_quarantine_command_folders`), and its
+/// real path (every link resolved) holds one of `needles`. A path is written
+/// with `/`; a leading `~` is the home of the user account. Paths and
+/// commands are kept as written (a file system may tell cases apart);
+/// platforms and needles are lower case, and a needle is looked for in the
+/// lowercased real path with `\` read as `/`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuarantineEntryJSON {
+    /// Where the entry applies: `macos`, `linux`, `windows`.
+    pub platforms: Vec<String>,
+    /// Places of a launch program: absolute, or under the home (`~/...`).
+    pub paths: Vec<String>,
+    /// Names of a launch program, looked up in the user's usual program
+    /// folders.
+    pub commands: Vec<String>,
+    /// Evidence: the real path of the file holds one of these. Never empty:
+    /// without evidence nothing is the agent's.
+    pub needles: Vec<String>,
+}
+
+impl AgentQuarantineEntryJSON {
+    /// Whether the entry is published for `platform`.
+    pub fn applies_to(&self, platform: DesktopPlatform) -> bool {
+        self.platforms.iter().any(|name| name == platform.as_str())
+    }
+}
+
+/// Which files are the launch programs of one agent, made non-runnable while
+/// the agent is quarantined (`process_control::quarantine_agent_programs`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuarantinePlanJSON {
+    pub entries: Vec<AgentQuarantineEntryJSON>,
+    /// Whether the image of a process of the agent that was stopped is
+    /// locked too, when its real path holds a needle of the plan.
+    pub lock_images: bool,
+    /// The platforms the plan was measured on with the real product. A
+    /// quarantine locks nothing on a platform that is not listed.
+    pub validated_platforms: Vec<String>,
+    /// What is still to measure on real machines, in words.
+    pub to_measure: Vec<String>,
+}
+
+impl AgentQuarantinePlanJSON {
+    /// Whether the plan was measured on `platform` with the real product.
+    pub fn is_validated_on(&self, platform: DesktopPlatform) -> bool {
+        self.validated_platforms
+            .iter()
+            .any(|name| name == platform.as_str())
+    }
+
+    /// Whether the plan has an entry for `platform`.
+    pub fn applies_to(&self, platform: DesktopPlatform) -> bool {
+        self.entries.iter().any(|entry| entry.applies_to(platform))
+    }
+
+    /// The needles of the entries published for `platform`.
+    pub fn needles_on(&self, platform: DesktopPlatform) -> Vec<String> {
+        let mut needles: Vec<String> = Vec::new();
+        for entry in self.entries.iter().filter(|e| e.applies_to(platform)) {
+            for needle in &entry.needles {
+                if !needles.contains(needle) {
+                    needles.push(needle.clone());
+                }
+            }
+        }
+        needles
+    }
+}
+
+/// The folders a user account usually starts programs from, per desktop
+/// platform: where the `commands` of a quarantine plan are looked up. A
+/// folder is absolute or under the home (`~/...`), written with `/`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuarantineCommandFoldersJSON {
+    pub macos: Vec<String>,
+    pub linux: Vec<String>,
+    pub windows: Vec<String>,
+}
+
+impl AgentQuarantineCommandFoldersJSON {
+    /// The folders of `platform`.
+    pub fn for_platform(&self, platform: DesktopPlatform) -> &[String] {
+        match platform {
+            DesktopPlatform::Macos => &self.macos,
+            DesktopPlatform::Linux => &self.linux,
+            DesktopPlatform::Windows => &self.windows,
+        }
+    }
+}
+
+/// Where one agent this build has no code for leaves its files, below the
+/// home of a user account and `/`-separated: on every desktop platform
+/// (`common`) and per platform. One of them with content says the agent is
+/// installed (`published_agents`); none is ever opened. The same key for an
+/// agent the code knows is not read.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentInstallMarkersJSON {
+    pub common: Vec<String>,
+    pub macos: Vec<String>,
+    pub linux: Vec<String>,
+    pub windows: Vec<String>,
+}
+
+impl AgentInstallMarkersJSON {
+    /// The markers of `platform`, `common` first.
+    pub fn for_platform(&self, platform: DesktopPlatform) -> Vec<String> {
+        let listed = match platform {
+            DesktopPlatform::Macos => &self.macos,
+            DesktopPlatform::Linux => &self.linux,
+            DesktopPlatform::Windows => &self.windows,
+        };
+        self.common.iter().chain(listed).cloned().collect()
+    }
+
+    /// The markers of the platform this build runs on. Empty off the
+    /// desktop, where no agent runs.
+    pub fn for_this_platform(&self) -> Vec<String> {
+        DesktopPlatform::current()
+            .map(|platform| self.for_platform(platform))
+            .unwrap_or_default()
+    }
+}
+
 /// What the transcript parser does not take as the agent's own actions when
 /// it derives the expected traffic, ports and acted-on paths of a session.
 ///
@@ -1308,6 +1476,27 @@ pub struct AgentVisibilityParamsJSON {
     /// this build cannot read refuses the file, and nothing is stopped on a
     /// plan read in part.
     pub agent_stop_plans: std::collections::BTreeMap<String, AgentStopPlanJSON>,
+    /// Per agent type, the editors it can run inside of (see
+    /// [`AgentEmbeddedHostJSON`]).
+    pub agent_embedded_hosts: std::collections::BTreeMap<String, Vec<AgentEmbeddedHostJSON>>,
+    /// Per agent type, the services of the system its application brings (see
+    /// [`AgentStopServiceJSON`]). The one list a published file may lack: a
+    /// file from before it is taken, and names no service. An `Option`, so
+    /// that what is missing is read as missing and a list that is there is
+    /// read strictly.
+    pub agent_stop_services: Option<std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>>>,
+    /// Per agent type, which files are its launch programs, made
+    /// non-runnable while the agent is quarantined (see
+    /// [`AgentQuarantinePlanJSON`]). Not a tolerant list, for the reason
+    /// given for the stop plans: no file is changed on a plan read in part.
+    pub agent_quarantine_plans: std::collections::BTreeMap<String, AgentQuarantinePlanJSON>,
+    /// Where the `commands` of a quarantine plan are looked up (see
+    /// [`AgentQuarantineCommandFoldersJSON`]).
+    pub agent_quarantine_command_folders: AgentQuarantineCommandFoldersJSON,
+    /// Per agent type this build may have no code for, the files that say it
+    /// is installed (see [`AgentInstallMarkersJSON`]). Not a tolerant list,
+    /// like the stop plans: an agent is not looked for by part of its entry.
+    pub agent_install_markers: std::collections::BTreeMap<String, AgentInstallMarkersJSON>,
 }
 
 /// Normalized runtime snapshot of the agent-visibility params.
@@ -1372,6 +1561,27 @@ pub struct AgentVisibilityParams {
     /// and platforms lowercased, needles with `/`; an entry with an empty
     /// name, platform or needle dropped.
     pub agent_stop_plans: std::collections::BTreeMap<String, AgentStopPlanJSON>,
+    /// Per agent type (lower case), the editors it can run inside of:
+    /// platforms and names lowercased, folders as written; an entry with an
+    /// empty list or item, or a folder that is not under the home, dropped.
+    pub agent_embedded_hosts: std::collections::BTreeMap<String, Vec<AgentEmbeddedHostJSON>>,
+    /// Per agent type (lower case), the services its application brings:
+    /// platforms and needles lowercased, needles with `/`, names as written;
+    /// an entry with an empty list or item dropped. Empty for a file without
+    /// the list.
+    pub agent_stop_services: std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>>,
+    /// Per agent type (lower case), its quarantine plan: platforms and
+    /// needles lowercased, needles with `/`, paths and commands trimmed and
+    /// otherwise as written; an entry without a platform or a needle, or
+    /// with an empty item, dropped.
+    pub agent_quarantine_plans: std::collections::BTreeMap<String, AgentQuarantinePlanJSON>,
+    /// The folders the commands of a quarantine plan are looked up in,
+    /// trimmed, empty ones dropped.
+    pub agent_quarantine_command_folders: AgentQuarantineCommandFoldersJSON,
+    /// Per agent type, its install markers, as written; what cannot say that
+    /// a product is installed (`published_agents::is_a_marker`) dropped, and
+    /// so are an agent type that is no slug and one left without a marker.
+    pub agent_install_markers: std::collections::BTreeMap<String, AgentInstallMarkersJSON>,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -1688,6 +1898,192 @@ fn normalize_agent_stop_plans(
         .collect()
 }
 
+/// Lowercases the platforms and the needles of the quarantine plans and
+/// writes the needles with `/`; paths and commands are trimmed and otherwise
+/// kept as written. An entry without a platform or without a needle, or with
+/// an empty item, is dropped whole: an empty needle is in every path, and an
+/// entry that lost its evidence would take any file at its places for the
+/// agent's.
+fn normalize_agent_quarantine_plans(
+    plans: &std::collections::BTreeMap<String, AgentQuarantinePlanJSON>,
+) -> std::collections::BTreeMap<String, AgentQuarantinePlanJSON> {
+    let text = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|item| item.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let written = |list: &[String]| -> Vec<String> {
+        list.iter().map(|item| item.trim().to_string()).collect()
+    };
+    plans
+        .iter()
+        .map(|(agent, plan)| {
+            (
+                agent.trim().to_ascii_lowercase(),
+                AgentQuarantinePlanJSON {
+                    entries: plan
+                        .entries
+                        .iter()
+                        .map(|entry| AgentQuarantineEntryJSON {
+                            platforms: text(&entry.platforms),
+                            paths: written(&entry.paths),
+                            commands: written(&entry.commands),
+                            needles: entry
+                                .needles
+                                .iter()
+                                .map(|item| item.trim().to_ascii_lowercase().replace('\\', "/"))
+                                .collect(),
+                        })
+                        .filter(|entry| {
+                            !entry.platforms.is_empty()
+                                && !entry.needles.is_empty()
+                                && [
+                                    &entry.platforms,
+                                    &entry.paths,
+                                    &entry.commands,
+                                    &entry.needles,
+                                ]
+                                .iter()
+                                .all(|list| list.iter().all(|item| !item.is_empty()))
+                        })
+                        .collect(),
+                    lock_images: plan.lock_images,
+                    validated_platforms: text(&plan.validated_platforms),
+                    to_measure: plan.to_measure.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The editors agents run inside of. An entry that could name every program
+/// or every home is dropped whole.
+fn normalize_agent_embedded_hosts(
+    hosts: &std::collections::BTreeMap<String, Vec<AgentEmbeddedHostJSON>>,
+) -> std::collections::BTreeMap<String, Vec<AgentEmbeddedHostJSON>> {
+    let text = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|item| item.trim().to_ascii_lowercase())
+            .collect()
+    };
+    hosts
+        .iter()
+        .map(|(agent, entries)| {
+            let entries = entries
+                .iter()
+                .map(|entry| AgentEmbeddedHostJSON {
+                    platforms: text(&entry.platforms),
+                    names: text(&entry.names),
+                    folders: entry
+                        .folders
+                        .iter()
+                        .map(|folder| folder.trim().to_string())
+                        .collect(),
+                })
+                .filter(|entry| {
+                    [&entry.platforms, &entry.names, &entry.folders]
+                        .iter()
+                        .all(|list| !list.is_empty() && list.iter().all(|item| !item.is_empty()))
+                        && entry.folders.iter().all(|folder| {
+                            folder.strip_prefix("~/").is_some_and(|below| {
+                                below
+                                    .split('/')
+                                    .all(|name| !matches!(name, "" | "." | ".."))
+                            })
+                        })
+                })
+                .collect();
+            (agent.trim().to_ascii_lowercase(), entries)
+        })
+        .collect()
+}
+
+/// The services agents bring. An entry that lost a name or a piece of
+/// evidence could name another product's service: it is dropped whole.
+fn normalize_agent_stop_services(
+    services: &std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>>,
+) -> std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>> {
+    let text = |item: &String| item.trim().to_ascii_lowercase();
+    services
+        .iter()
+        .map(|(agent, entries)| {
+            let entries = entries
+                .iter()
+                .map(|entry| AgentStopServiceJSON {
+                    platforms: entry.platforms.iter().map(text).collect(),
+                    names: entry
+                        .names
+                        .iter()
+                        .map(|name| name.trim().to_string())
+                        .collect(),
+                    image_needles: entry
+                        .image_needles
+                        .iter()
+                        .map(|needle| text(needle).replace('\\', "/"))
+                        .collect(),
+                })
+                .filter(|entry| {
+                    [&entry.platforms, &entry.names, &entry.image_needles]
+                        .iter()
+                        .all(|list| !list.is_empty() && list.iter().all(|item| !item.is_empty()))
+                })
+                .collect();
+            (agent.trim().to_ascii_lowercase(), entries)
+        })
+        .collect()
+}
+
+fn normalize_agent_quarantine_command_folders(
+    folders: &AgentQuarantineCommandFoldersJSON,
+) -> AgentQuarantineCommandFoldersJSON {
+    let written = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect()
+    };
+    AgentQuarantineCommandFoldersJSON {
+        macos: written(&folders.macos),
+        linux: written(&folders.linux),
+        windows: written(&folders.windows),
+    }
+}
+
+/// Drops the markers that cannot say that a product is installed (a shared
+/// directory, a place outside the home): one of them would report the agent
+/// on every device. An agent type that is no slug, or without a marker left,
+/// is dropped.
+fn normalize_agent_install_markers(
+    published: &std::collections::BTreeMap<String, AgentInstallMarkersJSON>,
+) -> std::collections::BTreeMap<String, AgentInstallMarkersJSON> {
+    let usable = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .filter(|marker| crate::published_agents::is_a_marker(marker))
+            .cloned()
+            .collect()
+    };
+    published
+        .iter()
+        .filter(|(agent, _)| crate::published_agents::is_a_slug(agent))
+        .map(|(agent, markers)| {
+            (
+                agent.clone(),
+                AgentInstallMarkersJSON {
+                    common: usable(&markers.common),
+                    macos: usable(&markers.macos),
+                    linux: usable(&markers.linux),
+                    windows: usable(&markers.windows),
+                },
+            )
+        })
+        .filter(|(_, markers)| {
+            DesktopPlatform::ALL
+                .iter()
+                .any(|platform| !markers.for_platform(*platform).is_empty())
+        })
+        .collect()
+}
+
 impl AgentVisibilityParams {
     pub fn new_from_json(json: &AgentVisibilityParamsJSON) -> Self {
         let lower =
@@ -1840,6 +2236,17 @@ impl AgentVisibilityParams {
                 .collect(),
             agent_identity_paths: normalize_agent_identity_paths(&json.agent_identity_paths),
             agent_stop_plans: normalize_agent_stop_plans(&json.agent_stop_plans),
+            agent_embedded_hosts: normalize_agent_embedded_hosts(&json.agent_embedded_hosts),
+            agent_stop_services: json
+                .agent_stop_services
+                .as_ref()
+                .map(normalize_agent_stop_services)
+                .unwrap_or_default(),
+            agent_quarantine_plans: normalize_agent_quarantine_plans(&json.agent_quarantine_plans),
+            agent_quarantine_command_folders: normalize_agent_quarantine_command_folders(
+                &json.agent_quarantine_command_folders,
+            ),
+            agent_install_markers: normalize_agent_install_markers(&json.agent_install_markers),
             skipped_entries: Vec::new(),
         }
     }
@@ -1941,6 +2348,14 @@ pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
 
 pub fn params() -> Arc<AgentVisibilityParams> {
     PARAMS_SNAPSHOT.load().clone()
+}
+
+/// Whether the embedded copy is in force: no published file was read yet.
+pub(crate) fn is_embedded_copy() -> bool {
+    lazy_static! {
+        static ref EMBEDDED_SIGNATURE: String = build_fallback_params().signature;
+    }
+    PARAMS_SNAPSHOT.load().signature == *EMBEDDED_SIGNATURE
 }
 
 /// The entries of the published lists in force that this build could not
@@ -2206,6 +2621,47 @@ pub fn agent_stop_plan(agent_type: &str) -> Option<AgentStopPlanJSON> {
 /// Every published stop plan, by agent type.
 pub fn agent_stop_plans() -> std::collections::BTreeMap<String, AgentStopPlanJSON> {
     PARAMS_SNAPSHOT.load().agent_stop_plans.clone()
+}
+
+/// Per agent type, the editors it can run inside of.
+pub fn agent_embedded_hosts() -> std::collections::BTreeMap<String, Vec<AgentEmbeddedHostJSON>> {
+    PARAMS_SNAPSHOT.load().agent_embedded_hosts.clone()
+}
+
+/// Per agent type, the services of the system its application brings.
+pub fn agent_stop_services() -> std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>> {
+    PARAMS_SNAPSHOT.load().agent_stop_services.clone()
+}
+
+/// `agent_type`'s quarantine plan: which files are its launch programs.
+/// `None` for an agent type the params publish no plan for: no file of it is
+/// locked.
+pub fn agent_quarantine_plan(agent_type: &str) -> Option<AgentQuarantinePlanJSON> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_quarantine_plans
+        .get(&agent_type.trim().to_ascii_lowercase())
+        .cloned()
+}
+
+/// Every published quarantine plan, by agent type.
+pub fn agent_quarantine_plans() -> std::collections::BTreeMap<String, AgentQuarantinePlanJSON> {
+    PARAMS_SNAPSHOT.load().agent_quarantine_plans.clone()
+}
+
+/// The folders the `commands` of a quarantine plan are looked up in, per
+/// desktop platform.
+pub fn agent_quarantine_command_folders() -> AgentQuarantineCommandFoldersJSON {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_quarantine_command_folders
+        .clone()
+}
+
+/// Per agent type, the files that say it is installed, for the agents this
+/// build may have no code for.
+pub fn agent_install_markers() -> std::collections::BTreeMap<String, AgentInstallMarkersJSON> {
+    PARAMS_SNAPSHOT.load().agent_install_markers.clone()
 }
 
 /// The parent images `agent_type`'s tool processes have, and those of them
@@ -3362,6 +3818,290 @@ mod tests {
             assert!(
                 params_from_published_json(&value.to_string()).is_err(),
                 "{name}"
+            );
+        }
+    }
+
+    /// The editors an agent runs inside of are published for an agent that
+    /// has a stop plan, and no stop plan names an editor: such a program is
+    /// shown, never stopped.
+    #[test]
+    fn test_embedded_hosts_are_published_and_in_no_stop_plan() {
+        let params = build_fallback_params();
+        assert_eq!(
+            params.agent_embedded_hosts.keys().collect::<Vec<_>>(),
+            ["cline"]
+        );
+        for (agent, editors) in &params.agent_embedded_hosts {
+            assert!(!editors.is_empty() && params.agent_stop_plans.contains_key(agent));
+            for name in editors.iter().flat_map(|editor| &editor.names) {
+                let plan = &params.agent_stop_plans[agent];
+                assert!(
+                    !plan
+                        .separable
+                        .iter()
+                        .chain(&plan.host)
+                        .any(|entry| entry.names.contains(name)),
+                    "{agent}: {name}"
+                );
+            }
+        }
+        assert_eq!(agent_embedded_hosts(), params.agent_embedded_hosts);
+    }
+
+    /// Platforms and names are lowercased, folders stay as written. An entry
+    /// with an empty list or item, or a folder that is not under the home,
+    /// is dropped whole. A file without the list is refused.
+    #[test]
+    fn test_embedded_hosts_are_normalized_and_required() {
+        let mut value = embedded_visibility_value();
+        let entry = |platforms: &[&str], names: &[&str], folders: &[&str]| serde_json::json!({"platforms": platforms, "names": names, "folders": folders});
+        value["agent_embedded_hosts"] = serde_json::json!({
+            " Tool ": [
+                entry(&["Linux"], &[" Editor "], &[" ~/.Editor/extensions/tool-* "]),
+                entry(&[], &["editor"], &["~/.editor"]),
+                entry(&["linux"], &[], &["~/.editor"]),
+                entry(&["linux"], &["editor", " "], &["~/.editor"]),
+                entry(&["linux"], &["editor"], &[]),
+                entry(&["linux"], &["editor"], &["~/"]),
+                entry(&["linux"], &["editor"], &["~/.editor", "/opt/editor"]),
+                entry(&["linux"], &["editor"], &["~/../other/.editor"])
+            ]
+        });
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(
+            params.agent_embedded_hosts["tool"],
+            vec![AgentEmbeddedHostJSON {
+                platforms: vec!["linux".to_string()],
+                names: vec!["editor".to_string()],
+                folders: vec!["~/.Editor/extensions/tool-*".to_string()],
+            }]
+        );
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("agent_embedded_hosts");
+        assert!(params_from_published_json(&value.to_string()).is_err());
+    }
+
+    /// The services are published for an agent that has a stop plan for the
+    /// same platform, and none of that plan's programs is one: a service is
+    /// found through its own list only.
+    #[test]
+    fn test_stop_services_are_published_beside_a_stop_plan() {
+        let params = build_fallback_params();
+        assert_eq!(
+            params.agent_stop_services,
+            std::collections::BTreeMap::from([(
+                "claude_desktop".to_string(),
+                vec![AgentStopServiceJSON {
+                    platforms: vec!["windows".to_string()],
+                    names: vec!["CoworkVMService".to_string()],
+                    image_needles: vec!["/windowsapps/claude_".to_string()],
+                }]
+            )])
+        );
+        let plan = &params.agent_stop_plans["claude_desktop"];
+        assert!(plan
+            .host
+            .iter()
+            .any(|entry| entry.applies_to(DesktopPlatform::Windows)));
+        assert_eq!(agent_stop_services(), params.agent_stop_services);
+    }
+
+    /// Platforms and needles are lowercased, names stay as written. An entry
+    /// with an empty list or item is dropped whole.
+    #[test]
+    fn test_stop_services_are_normalized() {
+        let mut value = embedded_visibility_value();
+        let entry = |platforms: &[&str], names: &[&str], needles: &[&str]| serde_json::json!({"platforms": platforms, "names": names, "image_needles": needles});
+        value["agent_stop_services"] = serde_json::json!({
+            " Tool ": [
+                entry(&["Windows"], &[" ToolService "], &[" \\Program Files\\Tool\\ "]),
+                entry(&[], &["ToolService"], &["/tool/"]),
+                entry(&["windows"], &[], &["/tool/"]),
+                entry(&["windows"], &["ToolService", " "], &["/tool/"]),
+                entry(&["windows"], &["ToolService"], &[]),
+                entry(&["windows"], &["ToolService"], &["/tool/", ""])
+            ]
+        });
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(
+            params.agent_stop_services["tool"],
+            vec![AgentStopServiceJSON {
+                platforms: vec!["windows".to_string()],
+                names: vec!["ToolService".to_string()],
+                image_needles: vec!["/program files/tool/".to_string()],
+            }]
+        );
+    }
+
+    /// A published file from before the list is taken and names no service;
+    /// everything else of it is read. A list that is there and cannot be
+    /// read refuses the file, as a stop plan does.
+    #[test]
+    fn test_a_file_without_the_stop_services_is_taken() {
+        let mut value = embedded_visibility_value();
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("agent_stop_services")
+            .expect("the built-in copy has the list");
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert!(params.agent_stop_services.is_empty());
+        assert_eq!(
+            params.agent_stop_plans,
+            build_fallback_params().agent_stop_plans
+        );
+        for unreadable in [
+            serde_json::json!([]),
+            serde_json::json!({"tool": [{"platforms": ["windows"], "names": ["ToolService"]}]}),
+        ] {
+            value["agent_stop_services"] = unreadable;
+            assert!(params_from_published_json(&value.to_string()).is_err());
+        }
+    }
+
+    /// Every agent that has a stop plan has a quarantine plan, normalized,
+    /// whose entries name something to lock and carry evidence. The embedded
+    /// snapshot marks none as measured.
+    #[test]
+    fn test_quarantine_plans_are_published_for_every_agent_with_a_stop_plan() {
+        let params = build_fallback_params();
+        let plans = &params.agent_quarantine_plans;
+        assert_eq!(
+            plans.keys().collect::<Vec<_>>(),
+            params.agent_stop_plans.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(plans.len(), 9);
+        for (agent, plan) in plans {
+            assert!(plan.lock_images && !plan.to_measure.is_empty(), "{agent}");
+            assert!(plan.applies_to(DesktopPlatform::Linux), "{agent}");
+            assert!(plan.applies_to(DesktopPlatform::Macos), "{agent}");
+            for platform in DesktopPlatform::ALL {
+                assert!(!plan.is_validated_on(platform), "{agent}");
+                assert_eq!(
+                    plan.applies_to(platform),
+                    !plan.needles_on(platform).is_empty(),
+                    "{agent}"
+                );
+            }
+            for entry in &plan.entries {
+                assert!(
+                    !(entry.paths.is_empty() && entry.commands.is_empty())
+                        && !entry.needles.is_empty()
+                        && !entry.platforms.is_empty(),
+                    "{agent}"
+                );
+                for needle in &entry.needles {
+                    assert_eq!(needle, &needle.trim().to_ascii_lowercase(), "{agent}");
+                    assert!(!needle.contains('\\'), "{agent}: {needle}");
+                }
+            }
+        }
+        let folders = &params.agent_quarantine_command_folders;
+        for platform in DesktopPlatform::ALL {
+            assert!(!folders.for_platform(platform).is_empty());
+        }
+        assert_eq!(
+            agent_quarantine_plan(" Claude_Code "),
+            plans.get("claude_code").cloned()
+        );
+        assert!(agent_quarantine_plan("no_such_agent").is_none());
+        assert_eq!(&agent_quarantine_plans(), plans);
+        assert_eq!(&agent_quarantine_command_folders(), folders);
+    }
+
+    /// Platforms and needles are lowercased, needles written with `/`; places
+    /// and commands stay as written. An entry with an empty item is dropped
+    /// whole, and so is one without evidence or without a platform.
+    #[test]
+    fn test_quarantine_plans_are_normalized_and_a_broken_entry_is_dropped() {
+        let mut value = embedded_visibility_value();
+        let entry = |platforms: &[&str], paths: &[&str], commands: &[&str], needles: &[&str]| {
+            serde_json::json!({
+                "platforms": platforms, "paths": paths, "commands": commands, "needles": needles
+            })
+        };
+        value["agent_quarantine_plans"] = serde_json::json!({
+            " Tool ": {
+                "entries": [
+                    entry(&["Linux"], &[" ~/Tool/Run "], &["Tool"], &["\\Vendor\\Tool\\"]),
+                    entry(&["linux"], &["~/tool"], &["tool"], &[]),
+                    entry(&["linux"], &["~/tool"], &["tool"], &["/vendor/tool/", " "]),
+                    entry(&["linux"], &["~/tool", ""], &["tool"], &["/vendor/tool/"]),
+                    entry(&["linux"], &["~/tool"], &[""], &["/vendor/tool/"]),
+                    entry(&[], &["~/tool"], &["tool"], &["/vendor/tool/"])
+                ],
+                "lock_images": false,
+                "validated_platforms": ["Linux"],
+                "to_measure": ["As written."]
+            }
+        });
+        value["agent_quarantine_command_folders"] =
+            serde_json::json!({"macos": [" ~/Bin ", ""], "linux": [], "windows": ["C:/Tools"]});
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        let plan = params.agent_quarantine_plans.get("tool").expect("the plan");
+        assert_eq!(
+            plan.entries,
+            vec![AgentQuarantineEntryJSON {
+                platforms: vec!["linux".to_string()],
+                paths: vec!["~/Tool/Run".to_string()],
+                commands: vec!["Tool".to_string()],
+                needles: vec!["/vendor/tool/".to_string()],
+            }]
+        );
+        assert!(!plan.lock_images);
+        assert!(plan.is_validated_on(DesktopPlatform::Linux));
+        assert!(!plan.is_validated_on(DesktopPlatform::Windows));
+        assert_eq!(plan.to_measure, vec!["As written.".to_string()]);
+        let folders = &params.agent_quarantine_command_folders;
+        assert_eq!(folders.for_platform(DesktopPlatform::Macos), ["~/Bin"]);
+        assert!(folders.for_platform(DesktopPlatform::Linux).is_empty());
+        assert_eq!(folders.for_platform(DesktopPlatform::Windows), ["C:/Tools"]);
+    }
+
+    /// The quarantine plans are not a tolerant list: a file without them, or
+    /// with an entry this build cannot read, is refused.
+    #[test]
+    fn test_quarantine_plans_are_required_and_read_whole() {
+        type Edit = fn(&mut serde_json::Value);
+        let remove = |value: &mut serde_json::Value, key: &str| {
+            value.as_object_mut().expect("an object").remove(key);
+        };
+        let edits: [(&str, Edit); 5] = [
+            ("no plans", |v| {
+                v["agent_quarantine_plans"] = serde_json::Value::Null
+            }),
+            ("no folders", |v| {
+                v["agent_quarantine_command_folders"] = serde_json::Value::Null
+            }),
+            ("folders of two platforms", |v| {
+                v["agent_quarantine_command_folders"] =
+                    serde_json::json!({"macos": [], "linux": []})
+            }),
+            ("a plan without its flag", |v| {
+                v["agent_quarantine_plans"]["codex"]["lock_images"] = serde_json::Value::Null
+            }),
+            ("a needle that is not text", |v| {
+                v["agent_quarantine_plans"]["codex"]["entries"][0]["needles"][0] =
+                    serde_json::json!(7)
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut value = embedded_visibility_value();
+            edit(&mut value);
+            assert!(
+                params_from_published_json(&value.to_string()).is_err(),
+                "{name}"
+            );
+        }
+        for key in ["agent_quarantine_plans", "agent_quarantine_command_folders"] {
+            let mut value = embedded_visibility_value();
+            remove(&mut value, key);
+            assert!(
+                params_from_published_json(&value.to_string()).is_err(),
+                "{key}"
             );
         }
     }

@@ -19,7 +19,9 @@ use super::{
 
 /// `scopeParentPaths` from `edamame_cursor/service/config.mjs`.
 const CURSOR_SCOPE_PARENT_PATHS: &[&str] = &[
-    "*/Cursor.app/Contents/MacOS/Cursor",
+    // Not the folder's name: the vendor's macOS download is named
+    // `Grok Build.app` since 2026-11-30, and its program is still `Cursor`.
+    "*.app/Contents/MacOS/Cursor",
     "*/Cursor Helper*",
     "*/Cursor/Cursor.exe",
     "*\\Cursor\\Cursor.exe",

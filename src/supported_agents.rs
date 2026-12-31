@@ -60,6 +60,32 @@ pub struct SupportedAgentDefinition {
     pub registry_icon_relpath: Option<String>,
 }
 
+impl SupportedAgentDefinition {
+    /// An agent that is looked for on disk and nothing more: no plugin, no
+    /// MCP configuration, no icon of its own.
+    pub(crate) fn observed_only(
+        agent_type: &str,
+        display_name: &str,
+        description: &str,
+        sort_order: u32,
+    ) -> Self {
+        Self {
+            agent_type: agent_type.to_string(),
+            display_name: display_name.to_string(),
+            description: description.to_string(),
+            repo_name: String::new(),
+            strategy_kind: "observer_only".to_string(),
+            sort_order,
+            requires_workspace_arg: false,
+            repo_scripts: AgentRepoScripts::default(),
+            install_layout: AgentInstallLayout::none(),
+            mcp: None,
+            e2e: None,
+            registry_icon_relpath: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentRepoScripts {
     pub install_unix: Option<String>,
@@ -266,7 +292,14 @@ impl SupportedAgentDefinition {
     /// Cline, Pi and Paseo name the files the product itself writes instead:
     /// installers of skills fill `~/.cline/skills` and `~/.pi/agent/skills`
     /// for whichever agent may come, so the root alone is no sign of either.
+    ///
+    /// The markers of an agent this build has no code for are the published
+    /// ones ([`crate::published_agents`]).
     pub fn host_install_markers(&self, home: &Path) -> Vec<PathBuf> {
+        let published = crate::published_agents::install_markers(&self.agent_type, home);
+        if !published.is_empty() {
+            return published;
+        }
         match self.agent_type.as_str() {
             "cline" => return crate::agent_transcripts::cline::install_markers(home),
             "paseo" => return crate::agent_transcripts::paseo::install_markers(home),
@@ -420,8 +453,30 @@ pub fn supported_agent_types() -> Vec<String> {
         .collect()
 }
 
+/// `agents` of the registry and those the published files name, each once:
+/// the registry file may list one this build has no code for.
+fn with_published(
+    mut agents: Vec<SupportedAgentDefinition>,
+    published: Vec<SupportedAgentDefinition>,
+) -> Vec<SupportedAgentDefinition> {
+    for agent in published {
+        if !agents
+            .iter()
+            .any(|listed| listed.agent_type == agent.agent_type)
+        {
+            agents.push(agent);
+        }
+    }
+    agents
+}
+
+/// The agents of the registry, then those the published files name
+/// ([`crate::published_agents`]).
 pub fn ordered_supported_agents() -> Vec<SupportedAgentDefinition> {
-    let mut agents = load_supported_agents().index.agents;
+    let mut agents = with_published(
+        load_supported_agents().index.agents,
+        crate::published_agents::definitions(),
+    );
     agents.sort_by(|a, b| {
         a.sort_order
             .cmp(&b.sort_order)
@@ -454,7 +509,7 @@ pub fn detect_host_install(agent_type: &str, home: &Path) -> bool {
 /// A marker counts only when it carries content: a non-empty file, or a
 /// directory with at least one entry. An empty leftover directory is not
 /// evidence that the agent product is installed.
-fn marker_has_content(path: &Path) -> bool {
+pub(crate) fn marker_has_content(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
             .map(|mut entries| entries.next().is_some())
@@ -993,6 +1048,27 @@ fn platform_state_dir_for_slug(home: &Path, slug: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent the registry file lists and this build has no code for, that
+    /// the published files name too, is one agent: the registry's.
+    #[test]
+    fn a_published_agent_the_registry_lists_is_listed_once() {
+        let agent = |agent_type: &str, name: &str| {
+            SupportedAgentDefinition::observed_only(agent_type, name, "", 900)
+        };
+        let listed: Vec<(String, String)> = with_published(
+            vec![agent("example", "Of the registry")],
+            vec![agent("example", "Published"), agent("other", "Other")],
+        )
+        .into_iter()
+        .map(|agent| (agent.agent_type, agent.display_name))
+        .collect();
+        assert_eq!(
+            listed,
+            [("example", "Of the registry"), ("other", "Other")]
+                .map(|(agent_type, name)| (agent_type.to_string(), name.to_string()))
+        );
+    }
 
     /// `CODEX_HOME=""` (or blank) is unset: the root falls back to
     /// `~/.codex` instead of an empty root that covers every path.

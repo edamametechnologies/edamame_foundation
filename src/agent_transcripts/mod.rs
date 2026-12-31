@@ -694,7 +694,8 @@ pub(crate) fn has_adapter(agent_type: &str) -> bool {
 /// `agent_type` MUST be one of `cursor`, `claude_code`, `claude_desktop`,
 /// `codex`, `hermes`, `openclaw`, `cline`, `paseo`, `pi`. Unknown agent types
 /// return an empty payload + diagnostics so upstream callers can surface "no
-/// observer for this agent" cleanly.
+/// observer for this agent" cleanly; one the published files name is reported
+/// as present when it is installed ([`crate::published_agents`]).
 pub fn collect(
     agent_type: &str,
     home: &Path,
@@ -702,10 +703,14 @@ pub fn collect(
 ) -> anyhow::Result<CollectResult> {
     let mut result = match adapter(agent_type) {
         Some(adapter) => adapter(home, options)?,
+        // No parser reads the sessions of an agent known from the published
+        // files alone: it is reported as there when one of its markers is.
         None => CollectResult {
             payload: empty_payload(agent_type, home),
             diagnostics: CollectDiagnostics {
-                transcripts_root_accessible: false,
+                transcripts_root_accessible: crate::published_agents::is_installed(
+                    agent_type, home,
+                ),
                 transcripts_roots: Vec::new(),
                 hostname: hostname_string(),
             },

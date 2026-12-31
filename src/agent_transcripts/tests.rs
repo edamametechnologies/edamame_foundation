@@ -855,6 +855,17 @@ fn collect_populates_identity_only_any_lineage_scope() {
             .any(|p| p == "*/node" || p == "*/flatpak/"),
         "generic runtime patterns must not leak into any-lineage scope"
     );
+    // The editor's main program on macOS is in scope whatever the application's
+    // folder is called.
+    for scope in [
+        &session.derived_scope_parent_paths,
+        &session.derived_scope_any_lineage_paths,
+    ] {
+        assert!(
+            scope.iter().any(|p| p == "*.app/Contents/MacOS/Cursor"),
+            "{scope:?}"
+        );
+    }
 }
 
 #[test]

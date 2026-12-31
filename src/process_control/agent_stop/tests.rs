@@ -2,15 +2,22 @@
 //! process table, and on Linux the stop itself, of processes each test
 //! starts under names of its own (copies of `sleep` and `sh`).
 
+use super::editors::Editors;
 use super::engine::{
     entry_is_sound, entry_verdict, image_tool_name, is_own_program, run, Detail, Host, Owner, Row,
     Rules, Sent, Signal, Verdict, ARGV_UNREADABLE, IMAGE_UNREADABLE, PROCESS_UNREADABLE,
     TABLE_UNREADABLE,
 };
+use super::services::ServiceManager;
 use super::*;
-use crate::agent_visibility_params::{AgentStopEntryJSON, AgentStopPlanJSON};
+use crate::agent_visibility_params::{
+    AgentEmbeddedHostJSON, AgentStopEntryJSON, AgentStopPlanJSON,
+};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// The services an agent brings.
+mod brought_services;
 
 #[test]
 fn the_wire_names_are_lowercase() {
@@ -19,10 +26,11 @@ fn the_wire_names_are_lowercase() {
         action: AgentStopAction::Probe,
         root: None,
         grace_ms: 5_000,
+        services: None,
     };
     assert_eq!(
         serde_json::to_string(&request).unwrap(),
-        r#"{"agents":["claude_code"],"action":"probe","root":null,"grace_ms":5000}"#
+        r#"{"agents":["claude_code"],"action":"probe","root":null,"grace_ms":5000,"services":null}"#
     );
     let stop: AgentStopRequest = serde_json::from_str(
         r#"{"agents":["codex"],"action":"stop","root":{"pid":7,"start_ms":9,"image":"/x/codex"},"grace_ms":0}"#,
@@ -92,6 +100,17 @@ fn plan(separable: Vec<AgentStopEntryJSON>, host: Vec<AgentStopEntryJSON>) -> Ag
 }
 
 fn rules_on(platform: &str, agents: &[&str], plans: &[(&str, AgentStopPlanJSON)]) -> Rules {
+    rules_for(platform, agents, plans, false)
+}
+
+/// The rules of agents this build has code for, or knows from the published
+/// files only (`published_only`).
+fn rules_for(
+    platform: &str,
+    agents: &[&str],
+    plans: &[(&str, AgentStopPlanJSON)],
+    published_only: bool,
+) -> Rules {
     let plans: HashMap<String, AgentStopPlanJSON> = plans
         .iter()
         .map(|(agent, plan)| (agent.to_string(), plan.clone()))
@@ -99,6 +118,7 @@ fn rules_on(platform: &str, agents: &[&str], plans: &[(&str, AgentStopPlanJSON)]
     Rules::resolve(
         &list(agents),
         |agent| plans.get(agent).cloned(),
+        |_| published_only,
         platform,
         list(&["bun", "node"]),
         2_000,
@@ -115,6 +135,7 @@ fn request(agents: &[&str], action: AgentStopAction) -> AgentStopRequest {
         action,
         root: None,
         grace_ms: 40,
+        services: None,
     }
 }
 
@@ -159,6 +180,7 @@ fn process(pid: u32, ppid: u32, image: &str) -> Process {
         detail: Some(Detail {
             start_ms: start_ms_of(pid),
             image: Some(image.to_string()),
+            started_as: None,
             argv: Some(vec![image.to_string()]),
             owner: Owner::User,
         }),
@@ -180,6 +202,10 @@ impl Process {
     fn no_image(mut self) -> Self {
         self.row.image = None;
         self.detail.as_mut().unwrap().image = None;
+        self
+    }
+    fn started_as(mut self, path: &str) -> Self {
+        self.detail.as_mut().unwrap().started_as = Some(path.to_string());
         self
     }
     fn named(mut self, name: &str) -> Self {
@@ -220,6 +246,11 @@ struct Machine {
     after_signal: RefCell<Vec<(u32, Change)>>,
     /// What happens on the machine right before this read of the table.
     before_table_read: RefCell<Vec<(u32, Change)>>,
+    /// The folders under the home of the account a pid runs as; a pid that
+    /// is not here has no known home.
+    homes: HashMap<u32, Vec<String>>,
+    /// The services of the machine; `None` on a platform without any.
+    services: Option<brought_services::Manager>,
 }
 
 impl Machine {
@@ -240,6 +271,8 @@ impl Machine {
             no_quit_request: None,
             after_signal: RefCell::new(Vec::new()),
             before_table_read: RefCell::new(Vec::new()),
+            homes: HashMap::new(),
+            services: None,
         }
     }
 
@@ -343,8 +376,23 @@ impl Host for Machine {
         }
         sent
     }
+    fn homes_hold(&self, pids: &[u32], folders: &[String]) -> HashMap<u32, (u64, Option<bool>)> {
+        let holds = |pid: &u32| {
+            let home = self.homes.get(pid)?;
+            Some(folders.iter().any(|folder| home.contains(folder)))
+        };
+        pids.iter()
+            .filter(|pid| self.is_running(**pid))
+            .map(|pid| (*pid, (start_ms_of(*pid), holds(pid))))
+            .collect()
+    }
     fn no_quit_request(&self) -> Option<&'static str> {
         self.no_quit_request
+    }
+    fn services(&self) -> Option<&dyn ServiceManager> {
+        self.services
+            .is_some()
+            .then_some(self as &dyn ServiceManager)
     }
     fn sleep(&self, _duration: Duration) {
         std::thread::sleep(Duration::from_millis(1));
@@ -1126,6 +1174,30 @@ fn a_root_stops_that_instance_only() {
 }
 
 #[test]
+fn a_root_may_be_named_by_the_path_it_was_started_by() {
+    let machine = Machine::new(vec![process(
+        5_000_300,
+        5_000_200,
+        "/home/u/tools/2.1/agent-cli",
+    )
+    .started_as("/home/u/bin/shortcut")]);
+    let rules = rules(&["ag"], &cli_and_editor());
+    let mut stop = request(&["ag"], AgentStopAction::Stop);
+    stop.root = root_of(5_000_300, "/home/u/bin/another");
+    let report = run(&stop, &rules, &machine);
+    assert_eq!(report.processes[0].detail, "the pid runs another image");
+    assert!(machine.is_running(5_000_300));
+
+    stop.root = root_of(5_000_300, "/home/u/bin/shortcut");
+    let report = run(&stop, &rules, &machine);
+    assert_eq!(
+        rows(&report),
+        vec![(5_000_300, ROLE_SEPARABLE, OUTCOME_STOPPED)]
+    );
+    assert_eq!(report.processes[0].image, "/home/u/tools/2.1/agent-cli");
+}
+
+#[test]
 fn a_root_that_is_not_the_running_process_is_refused() {
     let machine = Machine::new(vec![
         process(5_000_300, 5_000_200, "/home/u/bin/agent-cli"),
@@ -1590,34 +1662,156 @@ fn our_programs_are_known_by_name_by_place_and_by_being_this_one() {
 // The published plans
 // ---------------------------------------------------------------------------
 
+/// What the published stop plan of `agent` takes `process` for on `platform`.
+fn published_role(agent: &str, platform: &str, process: &Process) -> Option<&'static str> {
+    let titles = crate::agent_visibility_params::agent_title_runtimes();
+    let plan = crate::agent_visibility_params::agent_stop_plan(agent)
+        .unwrap_or_else(|| panic!("no plan for {agent}"));
+    let holds = |entries: &[AgentStopEntryJSON]| {
+        entries.iter().any(|entry| {
+            entry.platforms.iter().any(|name| name == platform)
+                && entry_verdict(
+                    entry,
+                    &process.row,
+                    process.detail.as_ref().unwrap(),
+                    &titles,
+                ) == Verdict::Yes
+        })
+    };
+    if holds(&plan.separable) {
+        Some(ROLE_SEPARABLE)
+    } else if holds(&plan.host) {
+        Some(ROLE_HOST)
+    } else {
+        None
+    }
+}
+
+/// Every program the published quarantine plan of an agent names, by its
+/// place or as a command at its evidence, is one the stop plan of that agent
+/// takes: itself, as the script of a runtime, or by the program it starts.
+/// What is locked and never stopped would go on running.
+#[test]
+fn every_program_that_is_locked_is_one_that_is_stopped() {
+    // Scripts that start another program: a piece of their path, the program
+    // and its first argument. `{folder}` is the folder of the script.
+    let starters = [
+        ("cursor", "/cursor-agent/versions/", "{folder}/node", "{folder}/index.js"),
+        ("cursor", "/caskroom/cursor-cli/", "{folder}/node", "{folder}/index.js"),
+        ("cursor", "/usr/share/cursor/bin/grok-build", "/usr/share/cursor/cursor", ""),
+        (
+            "codex",
+            // The second name of the script of the installed package.
+            "/.bun/install/cache/@openai/codex@",
+            "/usr/bin/node",
+            "~/.bun/install/global/node_modules/@openai/codex/bin/codex.js",
+        ),
+        (
+            "openclaw",
+            "/.openclaw/bin/openclaw",
+            "/usr/bin/node",
+            "~/.openclaw/lib/node_modules/openclaw/dist/entry.js",
+        ),
+        (
+            "pi",
+            "/.pi/agent/",
+            "/usr/bin/node",
+            "~/.pi/agent/install/releases/1/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+        ),
+    ];
+    // The program of an application whose folder is named with a wildcard.
+    let applications = [
+        ("/Grok Build.app/", "Cursor"),
+        ("/Hermes Agent.app/", "Hermes Agent"),
+        ("/OpenClaw.app/", "OpenClaw"),
+    ];
+    let mut used = std::collections::BTreeSet::new();
+    let mut seen = 0;
+    for (agent, plan) in crate::agent_visibility_params::agent_quarantine_plans() {
+        for entry in &plan.entries {
+            for platform in &entry.platforms {
+                let (home, exe) = match platform.as_str() {
+                    "windows" => ("C:/Users/u", ".exe"),
+                    "macos" => ("/Users/u", ""),
+                    _ => ("/home/u", ""),
+                };
+                let full = |path: &str| path.replacen('~', home, 1);
+                let mut programs: Vec<String> = entry
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        let path = match applications.iter().find(|(app, _)| path.contains(app)) {
+                            Some((_, name)) => path.replace("/*", &format!("/{name}")),
+                            None => path.clone(),
+                        };
+                        full(&path.replace('*', "1.2.3"))
+                    })
+                    .collect();
+                // A command is a link, or a script, whose real path holds a
+                // piece of the evidence.
+                for command in &entry.commands {
+                    for needle in &entry.needles {
+                        let name = format!("{command}{exe}");
+                        programs.push(if needle.ends_with(&format!("/{name}")) {
+                            full(&format!("~{needle}")).replace(&format!("{home}/usr/"), "/usr/")
+                        } else if needle.ends_with('/') {
+                            full(&format!("~{needle}{name}"))
+                        } else {
+                            full(&format!("~{needle}1.2.3/{name}"))
+                        });
+                    }
+                }
+                for program in programs {
+                    let run = |image: &str, script: &str| {
+                        let of_the_system = |path: &str| {
+                            if platform == "windows" {
+                                path.replace('/', "\\")
+                            } else {
+                                path.to_string()
+                            }
+                        };
+                        let (image, script) = (of_the_system(image), of_the_system(script));
+                        published_role(
+                            &agent,
+                            platform,
+                            &process(7, 1, &image).argv(&[image.as_str(), script.as_str()]),
+                        )
+                        .is_some()
+                    };
+                    seen += 1;
+                    let low = program.to_lowercase();
+                    let starter = starters
+                        .iter()
+                        .find(|(of, piece, ..)| *of == agent && low.contains(piece));
+                    if let Some((_, piece, image, script)) = starter {
+                        let folder = program.rsplit_once('/').expect("a folder").0;
+                        let [image, script] =
+                            [image, script].map(|path| full(&path.replace("{folder}", folder)));
+                        assert!(
+                            run(&image, &script),
+                            "{agent} on {platform}: {program} starts {image} {script}, never stopped"
+                        );
+                        used.insert(*piece);
+                    } else {
+                        assert!(
+                            run(&program, "") || run("/usr/bin/node", &program),
+                            "{agent} on {platform}: {program} is locked and never stopped"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen > 100, "{seen}");
+    assert_eq!(used.len(), starters.len(), "{used:?}");
+}
+
 /// What each published plan makes of the processes its own data names. The
 /// plans are still to validate on real machines: this holds them to what was
 /// written, not to what the products do.
 #[test]
 fn the_published_plans_read_the_processes_they_were_written_for() {
-    use crate::agent_visibility_params::agent_stop_plan;
-    let titles = crate::agent_visibility_params::agent_title_runtimes();
-    let role_of = |agent: &str, platform: &str, process: &Process| -> Option<&'static str> {
-        let plan = agent_stop_plan(agent).unwrap_or_else(|| panic!("no plan for {agent}"));
-        let holds = |entries: &[AgentStopEntryJSON]| {
-            entries.iter().any(|entry| {
-                entry.platforms.iter().any(|name| name == platform)
-                    && entry_verdict(
-                        entry,
-                        &process.row,
-                        process.detail.as_ref().unwrap(),
-                        &titles,
-                    ) == Verdict::Yes
-            })
-        };
-        if holds(&plan.separable) {
-            Some(ROLE_SEPARABLE)
-        } else if holds(&plan.host) {
-            Some(ROLE_HOST)
-        } else {
-            None
-        }
-    };
+    let role_of = published_role;
     let node = |argv: &[&str]| process(7, 1, "/usr/bin/node").argv(argv);
     let cases: Vec<(&str, &str, Process, Option<&str>)> = vec![
         ("claude_code", "linux", process(7, 1, "/home/u/.local/share/claude/versions/2.1.251"), Some(ROLE_SEPARABLE)),
@@ -1635,6 +1829,38 @@ fn the_published_plans_read_the_processes_they_were_written_for() {
         ("claude_desktop", "linux", process(7, 1, "/usr/bin/claude-desktop"), Some(ROLE_HOST)),
         ("cline", "linux", process(7, 1, "/usr/local/bin/cline"), Some(ROLE_SEPARABLE)),
         ("cline", "linux", node(&["node", "/usr/lib/node_modules/cline/dist/cli.js"]), Some(ROLE_SEPARABLE)),
+        // The vendor's desktop application, and the program it runs the
+        // agent in.
+        ("cline", "linux", process(7, 1, "/usr/bin/cline-app"), Some(ROLE_SEPARABLE)),
+        ("cline", "linux", process(7, 1, "/usr/bin/cline-cli"), Some(ROLE_SEPARABLE)),
+        ("cline", "macos", process(7, 1, "/Applications/Cline.app/Contents/MacOS/cline-app"), Some(ROLE_SEPARABLE)),
+        ("cline", "macos", process(7, 1, "/Applications/Cline.app/Contents/MacOS/cline-cli"), Some(ROLE_SEPARABLE)),
+        ("cline", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\Cline\\cline-app.exe"), Some(ROLE_SEPARABLE)),
+        ("cline", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\Cline\\cline-cli.exe"), Some(ROLE_SEPARABLE)),
+        // A program that only has the name, or only the folder, of it.
+        ("cline", "linux", process(7, 1, "/home/u/bin/cline-app"), None),
+        ("cline", "linux", process(7, 1, "/home/u/cline-app/server"), None),
+        ("cline", "linux", process(7, 1, "/usr/bin/cline-app-notes"), None),
+        ("cline", "macos", process(7, 1, "/Users/u/bin/cline-cli"), None),
+        ("cline", "macos", process(7, 1, "/Applications/Not Cline.app/Contents/MacOS/cline-app"), None),
+        ("cline", "macos", process(7, 1, "/Applications/Cline.app/Contents/MacOS/updater"), None),
+        ("cline", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\Cline Notes\\cline-app.exe"), None),
+        ("cline", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\Cline\\uninstall.exe"), None),
+        ("cline", "windows", process(7, 1, "C:\\Tools\\cline-app.exe"), None),
+        // An editor, and what its extension starts there.
+        ("cline", "macos", process(7, 1, "/Applications/Visual Studio Code.app/Contents/MacOS/Code"), None),
+        ("cline", "linux", process(7, 1, "/usr/share/code/code"), None),
+        ("cline", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"), None),
+        (
+            "cline",
+            "linux",
+            process(7, 1, "/usr/share/code/code").argv(&[
+                "code",
+                "/home/u/.vscode/extensions/saoudrizwan.claude-dev-4.1.30/dist/plugin-runtime/node_modules/@cline/core/dist/hub/daemon/entry.js",
+                "--cline-hub-daemon",
+            ]),
+            None,
+        ),
         ("codex", "linux", process(7, 1, "/usr/local/bin/codex"), Some(ROLE_SEPARABLE)),
         ("codex", "macos", process(7, 1, "/Applications/Codex.app/Contents/Resources/codex"), Some(ROLE_SEPARABLE)),
         // The desktop application's own window process is not an entry.
@@ -1681,7 +1907,41 @@ fn the_published_plans_read_the_processes_they_were_written_for() {
         ("cursor", "macos", process(7, 1, "/Users/u/bin/cursor"), None),
         ("cursor", "linux", process(7, 1, "/usr/share/cursor/cursor"), Some(ROLE_HOST)),
         ("cursor", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\Programs\\cursor\\Cursor.exe"), Some(ROLE_HOST)),
-        ("hermes", "linux", process(7, 1, "/home/u/.local/bin/hermes"), Some(ROLE_SEPARABLE)),
+        // The terminal agent of Cursor runs on the runtime of its own folder.
+        // It is of the host like the editor: a separable one would keep the
+        // editor open.
+        (
+            "cursor",
+            "linux",
+            process(7, 1, "/home/u/.local/share/cursor-agent/versions/2026.12.29-c9d2c23/node").argv(&[
+                "/home/u/.local/bin/cursor-agent",
+                "--use-system-ca",
+                "/home/u/.local/share/cursor-agent/versions/2026.12.29-c9d2c23/index.js",
+            ]),
+            Some(ROLE_HOST),
+        ),
+        ("cursor", "macos", process(7, 1, "/Users/u/.local/share/cursor-agent/versions/2026.12.29-c9d2c23/node"), Some(ROLE_HOST)),
+        ("cursor", "macos", process(7, 1, "/opt/homebrew/Caskroom/cursor-cli/2026.12.29-c9d2c23/dist-package/node"), Some(ROLE_HOST)),
+        ("cursor", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\cursor-agent\\versions\\2026.12.29-c9d2c23\\node.exe"), Some(ROLE_HOST)),
+        ("cursor", "linux", node(&["node", "/home/u/src/cursor-agent/index.js"]), None),
+        ("cursor", "linux", node(&["cursor-agent"]), None),
+        ("cursor", "linux", node(&["node", "/srv/app/server.js", "/home/u/.local/share/cursor-agent/versions/"]), None),
+        ("hermes", "linux", process(7, 1, "/home/u/.local/share/hermes/bundles/1.4.0/bin/hermes"), Some(ROLE_SEPARABLE)),
+        ("hermes", "macos", process(7, 1, "/Users/u/.hermes/bin/hermes"), Some(ROLE_SEPARABLE)),
+        ("hermes", "windows", process(7, 1, "C:\\Users\\u\\AppData\\Local\\hermes\\bin\\hermes.exe"), Some(ROLE_SEPARABLE)),
+        ("hermes", "windows", process(7, 1, "C:\\Program Files\\WindowsApps\\NousResearch.HermesBundled_1.4.0.0_x64__abc\\app\\resources\\agent-payload\\bin\\hermes.exe"), Some(ROLE_SEPARABLE)),
+        ("cline", "macos", process(7, 1, "/Users/u/.npm-global/lib/node_modules/cline/bin/.cline"), Some(ROLE_SEPARABLE)),
+        ("cline", "macos", process(7, 1, "/Users/u/.bun/install/global/node_modules/@cline/cli-darwin-arm64/bin/cline"), Some(ROLE_SEPARABLE)),
+        ("openclaw", "macos", process(7, 1, "/Applications/OpenClaw.app/Contents/MacOS/OpenClaw"), Some(ROLE_SEPARABLE)),
+        // Another program of the same name.
+        ("cline", "macos", process(7, 1, "/Users/u/bin/cline"), None),
+        ("openclaw", "macos", process(7, 1, "/Users/u/bin/openclaw"), None),
+        ("paseo", "macos", process(7, 1, "/Users/u/bin/paseo"), None),
+        // Other programs are called hermes.
+        ("hermes", "linux", process(7, 1, "/usr/local/bin/hermes"), None),
+        ("hermes", "linux", process(7, 1, "/home/u/.cargo/bin/hermes"), None),
+        ("hermes", "macos", process(7, 1, "/Users/u/app/node_modules/hermes-engine/osx-bin/hermes"), None),
+        ("hermes", "windows", process(7, 1, "C:\\Tools\\hermes.exe"), None),
         (
             "hermes",
             "linux",
@@ -1733,6 +1993,63 @@ fn the_published_plans_read_the_processes_they_were_written_for() {
     }
 }
 
+/// One stop of Cursor ends the editor, the agent in its terminal and the one
+/// in another terminal, with the published plan of each platform, and leaves
+/// the terminals and the other programs on that runtime.
+#[test]
+fn one_stop_of_cursor_ends_the_editor_and_its_terminal_agent() {
+    let plan = crate::agent_visibility_params::agent_stop_plan("cursor").expect("its plan");
+    for (platform, editor, agent) in [
+        (
+            "linux",
+            "/usr/share/cursor/cursor",
+            "/home/u/.local/share/cursor-agent/versions/1/node",
+        ),
+        (
+            "macos",
+            "/Applications/Cursor.app/Contents/MacOS/Cursor",
+            "/Users/u/.local/share/cursor-agent/versions/1/node",
+        ),
+        (
+            "windows",
+            "C:\\Users\\u\\AppData\\Local\\Programs\\cursor\\Cursor.exe",
+            "C:\\Users\\u\\AppData\\Local\\cursor-agent\\versions\\1\\node.exe",
+        ),
+    ] {
+        let machine = Machine::new(vec![
+            process(5_000_300, 1, editor),
+            process(5_000_310, 5_000_300, "/usr/bin/zsh"),
+            process(5_000_320, 5_000_310, agent),
+            process(5_000_330, 5_000_200, agent),
+            process(5_000_340, 5_000_200, "/usr/bin/node").argv(&["node", "/srv/app/server.js"]),
+        ]);
+        let resolved = rules_on(platform, &["cursor"], &[("cursor", plan.clone())]);
+        let report = run(
+            &request(&["cursor"], AgentStopAction::Stop),
+            &resolved,
+            &machine,
+        );
+        let mut ended: Vec<u32> = report
+            .processes
+            .iter()
+            .map(|row| {
+                assert!(
+                    [OUTCOME_STOPPED, OUTCOME_FORCED].contains(&row.outcome.as_str()),
+                    "{platform}: {row:?}"
+                );
+                row.pid
+            })
+            .collect();
+        ended.sort_unstable();
+        // The shell in the editor's terminal is the editor's.
+        assert_eq!(
+            ended,
+            vec![5_000_300, 5_000_310, 5_000_320, 5_000_330],
+            "{platform}: {report:?}"
+        );
+    }
+}
+
 /// The function a caller reaches, on this machine and with the published
 /// plans: a probe, which stops nothing.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1747,12 +2064,15 @@ fn a_probe_of_this_machine_is_measured() {
         action: AgentStopAction::Probe,
         root: None,
         grace_ms: 0,
+        services: Some(true),
     });
     assert!(report.measured, "{}", report.detail);
     assert!(report.detail.contains("no_such_agent"), "{}", report.detail);
     for row in &report.processes {
         assert!(
-            row.outcome == OUTCOME_RUNNING || row.outcome == OUTCOME_REFUSED,
+            row.outcome == OUTCOME_RUNNING
+                || row.outcome == OUTCOME_REFUSED
+                || (row.outcome == OUTCOME_LEFT_OPEN && row.role == ROLE_EMBEDDED),
             "a probe only lists: {row:?}"
         );
     }
@@ -1911,6 +2231,98 @@ fn a_plan_never_claims_what_cannot_be_an_agents() {
     assert!(machine.delivered().is_empty());
 }
 
+/// An agent this build has no code for is stopped on evidence only, and never
+/// as the system account; the same plan of an agent the code knows is used as
+/// it is written.
+#[test]
+fn an_agent_known_from_the_published_files_only_is_held_to_evidence() {
+    let machine_of = || {
+        Machine::new(vec![
+            process(5_000_300, 1, "/home/me/.example/bin/example"),
+            process(5_000_310, 1, "/usr/bin/example"),
+            process(5_000_320, 1, "/home/me/.example/bin/example").owned_by(Owner::Privileged),
+            process(5_000_330, 1, "/opt/google/chrome/chrome"),
+        ])
+    };
+    let stopped = |plan: &AgentStopPlanJSON, published_only: bool| {
+        let resolved = rules_for(
+            "linux",
+            &["example"],
+            &[("example", plan.clone())],
+            published_only,
+        );
+        let left_out = !resolved.with_unsound_entry.is_empty();
+        let machine = machine_of();
+        let report = run(
+            &request(&["example"], AgentStopAction::Stop),
+            &resolved,
+            &machine,
+        );
+        assert!(report.measured);
+        let mut pids: Vec<u32> = machine.delivered().iter().map(|(pid, _)| *pid).collect();
+        pids.sort_unstable();
+        (pids, left_out)
+    };
+    let with_places = |names: &[&str], places: &[&str]| {
+        let mut entry = entry(names);
+        entry.path_needles = list(places);
+        entry
+    };
+    let evidenced = with_places(&["example"], &["/.example/bin/"]);
+    let mut privileged = plan(vec![evidenced.clone()], Vec::new());
+    privileged.include_privileged = true;
+    for (what, plan, known, published) in [
+        (
+            "evidence of its own",
+            plan(vec![evidenced.clone()], Vec::new()),
+            (vec![5_000_300], false),
+            (vec![5_000_300], false),
+        ),
+        (
+            "a name alone",
+            plan(vec![entry(&["example"])], Vec::new()),
+            (vec![5_000_300, 5_000_310], false),
+            (vec![], true),
+        ),
+        (
+            "a name alone, as the host",
+            plan(Vec::new(), vec![entry(&["example"])]),
+            (vec![5_000_300, 5_000_310], false),
+            (vec![], true),
+        ),
+        (
+            "a place every program is in",
+            plan(vec![with_places(&["example"], &["/usr/bin/"])], Vec::new()),
+            (vec![5_000_310], false),
+            (vec![], true),
+        ),
+        (
+            "an ordinary program at its own place",
+            plan(
+                vec![with_places(&["chrome"], &["/opt/google/chrome/"])],
+                Vec::new(),
+            ),
+            (vec![5_000_330], false),
+            (vec![], true),
+        ),
+        (
+            "an entry that counts beside one that does not",
+            plan(vec![entry(&["chrome"]), evidenced], Vec::new()),
+            (vec![5_000_300, 5_000_330], false),
+            (vec![5_000_300], true),
+        ),
+        (
+            "the system account's processes asked for",
+            privileged,
+            (vec![5_000_300, 5_000_320], false),
+            (vec![5_000_300], false),
+        ),
+    ] {
+        assert_eq!(stopped(&plan, false), known, "{what}: known to the code");
+        assert_eq!(stopped(&plan, true), published, "{what}: published only");
+    }
+}
+
 /// Every published entry is one this build uses: none is left out.
 #[test]
 fn every_published_entry_is_sound() {
@@ -1926,6 +2338,7 @@ fn every_published_entry_is_sound() {
         let rules = Rules::resolve(
             &agents,
             crate::agent_visibility_params::agent_stop_plan,
+            crate::published_agents::known_only_from_published_files,
             platform,
             crate::agent_visibility_params::agent_title_runtimes(),
             2_000,
@@ -1936,9 +2349,455 @@ fn every_published_entry_is_sound() {
 }
 
 // ---------------------------------------------------------------------------
-// Real processes: each test starts its own, under names of its own. Linux
-// only: the module copies `/bin/sleep` and `/bin/sh` and was not run on
-// another Unix, where a copied shell may run under another image.
+// An agent inside an editor
+// ---------------------------------------------------------------------------
+
+const EXTENSION: &str = "~/.editor/extensions/tool-*";
+
+/// The rules of `tool`, which can run on its own or inside `editor`.
+fn rules_with_editor(agents: &[&str]) -> Rules {
+    let editors = BTreeMap::from([(
+        "tool".to_string(),
+        vec![
+            AgentEmbeddedHostJSON {
+                platforms: list(&["linux"]),
+                names: list(&["editor"]),
+                folders: list(&[EXTENSION]),
+            },
+            AgentEmbeddedHostJSON {
+                platforms: list(&["windows"]),
+                names: list(&["kitty"]),
+                folders: list(&[EXTENSION]),
+            },
+        ],
+    )]);
+    Rules {
+        editors: Editors::of(&list(agents), &editors, "linux"),
+        ..rules(
+            agents,
+            &[
+                ("tool", plan(vec![entry(&["tool"])], vec![])),
+                ("other", plan(vec![entry(&["other"])], vec![])),
+            ],
+        )
+    }
+}
+
+/// An editor with a helper process of its own program and a terminal, where
+/// the agent runs too. `folders` are under its user's home.
+fn machine_with_editor(folders: &[&str]) -> Machine {
+    let mut machine = Machine::new(vec![
+        process(5_000_300, 1, "/usr/share/editor/editor"),
+        process(5_000_301, 5_000_300, "/usr/share/editor/editor"),
+        process(5_000_302, 5_000_300, "/usr/bin/bash"),
+    ]);
+    machine.homes = HashMap::from([(5_000_300, list(folders)), (5_000_301, list(folders))]);
+    machine
+}
+
+/// The editor is named by its top process, in a row a client that does not
+/// know the role takes for nothing that runs or failed.
+#[test]
+fn an_editor_that_holds_the_agents_extension_is_shown() {
+    let machine = machine_with_editor(&[EXTENSION]);
+    let probe = request(&[" Tool "], AgentStopAction::Probe);
+    let report = run(&probe, &rules_with_editor(&[" Tool "]), &machine);
+    assert!(report.measured && report.detail.is_empty(), "{report:?}");
+    assert_eq!(
+        rows(&report),
+        [(5_000_300, ROLE_EMBEDDED, OUTCOME_LEFT_OPEN)]
+    );
+    let row = &report.processes[0];
+    assert_eq!(row.agent, "tool");
+    assert_eq!(row.image, "/usr/share/editor/editor");
+    assert_eq!(row.start_ms, start_ms_of(5_000_300));
+    assert!(!row.detail.is_empty());
+}
+
+/// A stop never names nor touches the editor, alone or with the agent
+/// running in the editor's own terminal.
+#[test]
+fn an_editor_is_never_stopped_for_the_agent_inside_it() {
+    let machine = machine_with_editor(&[EXTENSION]);
+    let stop = request(&["tool"], AgentStopAction::Stop);
+    let rules = rules_with_editor(&["tool"]);
+    assert!(run(&stop, &rules, &machine).processes.is_empty());
+    assert!(machine.signals.borrow().is_empty());
+
+    machine
+        .processes
+        .borrow_mut()
+        .push(process(5_000_303, 5_000_302, "/usr/bin/tool"));
+    let probe = request(&["tool"], AgentStopAction::Probe);
+    assert_eq!(
+        rows(&run(&probe, &rules, &machine)),
+        [
+            (5_000_303, ROLE_SEPARABLE, OUTCOME_RUNNING),
+            (5_000_300, ROLE_EMBEDDED, OUTCOME_LEFT_OPEN)
+        ]
+    );
+    assert_eq!(
+        rows(&run(&stop, &rules, &machine)),
+        [(5_000_303, ROLE_SEPARABLE, OUTCOME_STOPPED)]
+    );
+    assert_eq!(machine.delivered(), [(5_000_303, Signal::Quit)]);
+    assert!([5_000_300, 5_000_301, 5_000_302]
+        .iter()
+        .all(|pid| machine.is_running(*pid)));
+}
+
+/// Cline with the published plan: its desktop application ends whole, the
+/// background program it left beside it too, and the editor that holds the
+/// extension stays open.
+#[test]
+fn clines_desktop_application_is_stopped_and_the_editor_is_not() {
+    use crate::agent_visibility_params::{agent_embedded_hosts, agent_stop_plan};
+    let folders = &agent_embedded_hosts()["cline"][0].folders;
+    let mut machine = Machine::new(vec![
+        process(5_000_400, 1, "/usr/share/code/code"),
+        process(5_000_401, 5_000_400, "/usr/share/code/code"),
+        process(5_000_410, 1, "/usr/bin/cline-app"),
+        process(5_000_411, 5_000_410, "/usr/libexec/webkit/WebKitWebProcess"),
+        process(5_000_412, 5_000_410, "/usr/bin/cline-cli"),
+        process(5_000_413, 1, "/usr/bin/cline-cli"),
+        process(5_000_420, 1, "/home/u/bin/cline-app"),
+    ]);
+    machine.homes = HashMap::from([(5_000_400, folders.clone()), (5_000_401, folders.clone())]);
+    let plan = agent_stop_plan("cline").expect("a plan for cline");
+    let rules = Rules {
+        editors: Editors::of(&list(&["cline"]), &agent_embedded_hosts(), "linux"),
+        ..rules(&["cline"], &[("cline", plan)])
+    };
+    let probe = run(
+        &request(&["cline"], AgentStopAction::Probe),
+        &rules,
+        &machine,
+    );
+    assert!(
+        rows(&probe).contains(&(5_000_400, ROLE_EMBEDDED, OUTCOME_LEFT_OPEN)),
+        "{probe:?}"
+    );
+    let report = run(
+        &request(&["cline"], AgentStopAction::Stop),
+        &rules,
+        &machine,
+    );
+    let mut ended: Vec<u32> = report.processes.iter().map(|row| row.pid).collect();
+    ended.sort_unstable();
+    assert_eq!(ended, [5_000_410, 5_000_411, 5_000_412, 5_000_413]);
+    assert!(ended.iter().all(|pid| !machine.is_running(*pid)));
+    assert!([5_000_400, 5_000_401, 5_000_420]
+        .iter()
+        .all(|pid| machine.is_running(*pid)));
+}
+
+/// No row for an editor without the extension, for another agent, for the
+/// editor of another platform, nor for a probe of one instance. A home that
+/// is not known is said, not taken for one without the extension.
+#[test]
+fn an_editor_is_shown_only_when_it_holds_the_extension() {
+    let probe = request(&["tool"], AgentStopAction::Probe);
+    let rules = rules_with_editor(&["tool"]);
+    let report = run(&probe, &rules, &machine_with_editor(&["~/.editor"]));
+    assert!(report.processes.is_empty() && report.detail.is_empty());
+
+    let machine = machine_with_editor(&[EXTENSION]);
+    let other = request(&["other"], AgentStopAction::Probe);
+    let report = run(&other, &rules_with_editor(&["other"]), &machine);
+    assert!(report.processes.is_empty() && report.detail.is_empty());
+
+    let mut instance = probe.clone();
+    instance.root = Some(ProcessRef {
+        pid: 5_000_301,
+        start_ms: start_ms_of(5_000_301),
+        image: "/usr/share/editor/editor".to_string(),
+    });
+    let report = run(&instance, &rules, &machine);
+    assert_eq!(
+        rows(&report),
+        [(5_000_301, ROLE_SEPARABLE, OUTCOME_REFUSED)]
+    );
+
+    let mut unknown = machine_with_editor(&[]);
+    unknown.homes.clear();
+    let report = run(&probe, &rules, &unknown);
+    assert!(report.measured && report.processes.is_empty());
+    assert!(report.detail.contains("inside an editor"), "{report:?}");
+}
+
+/// The home of a process is its account's, and a folder is looked for there.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn a_folder_is_looked_for_in_the_home_of_the_process() {
+    // The first answer is that it is not known yet.
+    let holds = |folder: String| {
+        let own = std::process::id();
+        let folders = [folder];
+        for _ in 0..200 {
+            let found = super::system::System.homes_hold(&[own], &folders);
+            let (start_ms, holds) = found[&own];
+            assert_eq!(
+                Some(start_ms),
+                flodbadd::process_events::process_start_ms(own)
+            );
+            if holds.is_some() {
+                return holds;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    };
+    assert_eq!(
+        holds("~/no-such-folder-of-an-editor-*/x".to_string()),
+        Some(false)
+    );
+    #[cfg(unix)]
+    {
+        let uid = crate::secret_store::effective_uid();
+        let home = crate::secret_store::account_home_dir(uid).expect("this account has a home");
+        let folder = std::fs::read_dir(&home)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .find_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !name.contains('*'));
+        if let Some(folder) = folder {
+            assert_eq!(holds(format!("~/{folder}")), Some(true), "{folder}");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    assert_eq!(holds("~/AppData/Local".to_string()), Some(true));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod homes {
+    use super::super::homes::{holds, Homes};
+    use super::list;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    const TOOL: &str = "~/.editor/extensions/pub.tool-*";
+
+    /// Asks until the answer is `wanted`.
+    fn comes(homes: &Homes, account: &str, folders: &[String], wanted: Option<bool>) -> bool {
+        let until = Instant::now() + Duration::from_secs(20);
+        while homes.known(account, folders) != wanted {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// A read in one home that does not come back: whoever asks is answered
+    /// at once and told that it is not known, no second thread waits for the
+    /// same home, and the other homes are looked at. Once it comes back, what
+    /// it found is told, and what was asked for meanwhile is looked for.
+    #[test]
+    fn a_home_that_does_not_answer_holds_back_nothing() {
+        let (answer, answers) = mpsc::channel::<()>();
+        let answers = std::sync::Mutex::new(answers);
+        let (began, stuck) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (counted, waits) = (began.clone(), stuck.clone());
+        let look = move |account: &str, _: &[String]| {
+            if account != "stuck" {
+                return Some(true);
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            waits.fetch_add(1, Ordering::SeqCst);
+            let _ = answers.lock().map(|answers| answers.recv());
+            waits.fetch_sub(1, Ordering::SeqCst);
+            Some(true)
+        };
+        let limit = Duration::from_millis(100);
+        let homes = Homes::with(look, limit, Duration::ZERO);
+        let (one, two) = (list(&[TOOL]), list(&["~/.other/pub.tool-*"]));
+
+        let started = Instant::now();
+        for _ in 0..1_000 {
+            assert_eq!(homes.known("stuck", &one), None);
+            assert_eq!(homes.known("stuck", &two), None);
+        }
+        // A look that was waited for would not have ended at all.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(comes(&homes, "other", &one, Some(true)));
+        assert!(began.load(Ordering::SeqCst) <= 1);
+
+        // It comes back, and the next look does not: what was known holds
+        // until a look for it is late.
+        answer.send(()).expect("the look waits");
+        assert!(comes(&homes, "stuck", &one, Some(true)));
+        while began.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(limit * 2);
+        assert_eq!(homes.known("stuck", &one), None);
+        assert_eq!(stuck.load(Ordering::SeqCst), 1, "one thread for a home");
+
+        // Nothing holds the looks back any more.
+        drop(answer);
+        assert!(comes(&homes, "stuck", &one, Some(true)));
+        assert!(comes(&homes, "stuck", &two, Some(true)));
+    }
+
+    /// A home is not read again at every probe.
+    #[test]
+    fn what_a_look_found_holds_for_a_while() {
+        let began = Arc::new(AtomicUsize::new(0));
+        let counted = began.clone();
+        let look = move |_: &str, _: &[String]| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(false)
+        };
+        let minute = Duration::from_secs(60);
+        let homes = Homes::with(look, minute, minute);
+        assert_eq!(homes.known("one", &list(&[TOOL])), None, "not known yet");
+        assert!(comes(&homes, "one", &list(&[TOOL]), Some(false)));
+        for _ in 0..100 {
+            assert_eq!(homes.known("one", &list(&[TOOL])), Some(false));
+        }
+        assert_eq!(began.load(Ordering::SeqCst), 1);
+    }
+
+    /// A home with `folders` in it, and what a look for the extension finds.
+    fn home(folders: &[&str]) -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("a folder");
+        for folder in folders {
+            std::fs::create_dir_all(home.path().join(folder)).expect("a folder of the home");
+        }
+        home
+    }
+
+    fn found(home: &Path) -> Option<bool> {
+        holds(home, &list(&[TOOL]))
+    }
+
+    #[test]
+    fn an_extension_is_a_folder_of_its_name() {
+        assert_eq!(found(home(&[]).path()), Some(false));
+        assert_eq!(found(home(&[".editor/extensions"]).path()), Some(false));
+        let other = home(&[".editor/extensions/pub.other-1.0"]);
+        assert_eq!(found(other.path()), Some(false));
+        // A file is no extension.
+        std::fs::write(other.path().join(".editor/extensions/pub.tool-1.0"), "").unwrap();
+        assert_eq!(found(other.path()), Some(false));
+        let own = home(&[".editor/extensions/pub.tool-1.0"]);
+        assert_eq!(found(own.path()), Some(true));
+        let both = list(&["~/.other/pub.tool-*", TOOL]);
+        assert_eq!(holds(own.path(), &both), Some(true));
+        assert_eq!(found(&own.path().join("no-such-home")), Some(false));
+    }
+
+    /// Many extensions of others hide none, and past what is read the answer
+    /// is that it could not be told.
+    #[test]
+    fn an_extension_among_many_is_found() {
+        let home = home(&[".editor/extensions"]);
+        let extensions = home.path().join(".editor/extensions");
+        for other in 0..1_500 {
+            std::fs::create_dir(extensions.join(format!("another.thing-{other}"))).unwrap();
+        }
+        assert_eq!(found(home.path()), Some(false));
+        std::fs::create_dir(extensions.join("pub.tool-1.0")).unwrap();
+        assert_eq!(found(home.path()), Some(true));
+        std::fs::remove_dir(extensions.join("pub.tool-1.0")).unwrap();
+        for file in 0..20_000 {
+            std::fs::write(extensions.join(format!("{file}")), "").unwrap();
+        }
+        assert_eq!(found(home.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::secret_store::effective_uid() == 0 {
+            eprintln!("skipped: every folder can be read by this account");
+            return;
+        }
+        let home = home(&[".editor/extensions/pub.tool-1.0"]);
+        let extensions = home.path().join(".editor/extensions");
+        let mode = |mode| {
+            std::fs::set_permissions(&extensions, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        let unread = found(home.path());
+        mode(0o700);
+        assert_eq!(unread, None);
+        assert_eq!(found(home.path()), Some(true));
+    }
+
+    /// A link is followed inside the home only: where one leads outside, or
+    /// nowhere in a bounded number of steps, the answer is that it could not
+    /// be told, whatever is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_home_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let outside = home(&["extensions/pub.tool-1.0"]);
+        let link = |target: &Path, name: &str| {
+            let home = home(&[".editor", ".shared/pub.tool-1.0", "work/tool"]);
+            if name.contains("extensions/") {
+                std::fs::create_dir(home.path().join(".editor/extensions")).unwrap();
+            }
+            symlink(target, home.path().join(name)).unwrap();
+            home
+        };
+        let extensions = ".editor/extensions";
+        let entry = ".editor/extensions/pub.tool-2.0";
+        let away = outside.path().join("extensions");
+        assert_eq!(found(link(&away, extensions).path()), None);
+        assert_eq!(found(link(&away.join("pub.tool-1.0"), entry).path()), None);
+        // Up and out again, and in a circle.
+        let up = Path::new("../../../../../../../..").join(away.strip_prefix("/").unwrap());
+        assert_eq!(found(link(&up, extensions).path()), None);
+        assert_eq!(
+            found(link(Path::new("extensions"), extensions).path()),
+            None
+        );
+        // A way that ends in the extension after too many steps. It is in
+        // four links: macOS takes none longer than 1023 bytes.
+        let far = home(&[".editor", ".shared/pub.tool-1.0"]);
+        for (name, next) in [
+            ("extensions", "two"),
+            ("two", "three"),
+            ("three", "four"),
+            ("four", "../.shared"),
+        ] {
+            let target = "../.editor/".repeat(90) + next;
+            assert!(target.len() < 1_024);
+            symlink(target, far.path().join(".editor").join(name)).unwrap();
+        }
+        assert_eq!(found(far.path()), None);
+
+        // Two editors that share their extensions, and one being worked on.
+        assert_eq!(
+            found(link(Path::new("../.shared"), extensions).path()),
+            Some(true)
+        );
+        assert_eq!(
+            found(link(Path::new("../../work/tool"), entry).path()),
+            Some(true)
+        );
+        assert_eq!(
+            found(link(Path::new("../no-such"), extensions).path()),
+            Some(false)
+        );
+        let home = home(&[".editor", ".shared/pub.tool-1.0"]);
+        symlink(home.path().join(".shared"), home.path().join(extensions)).unwrap();
+        assert_eq!(found(home.path()), Some(true));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real processes: each test starts its own, under names of its own: copies
+// of `/bin/sleep` and of a shell. On macOS that shell is `/bin/bash`: its
+// `/bin/sh` only starts another shell, so a copy of it runs under another
+// image.
 //
 // A machine where these copies are not the programs they were copied from
 // cannot run the module, and neither can the system account for the tests
@@ -1947,7 +2806,7 @@ fn every_published_entry_is_sound() {
 // their own and the tests are an ordinary account's.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod real_processes {
     use super::super::engine::{run, Detail, Host, Row, Rules, Sent, Signal};
     use super::super::system::System;
@@ -1959,6 +2818,14 @@ mod real_processes {
     use std::time::Instant;
 
     static STAGES: AtomicU32 = AtomicU32::new(0);
+
+    /// The shell the tests copy: a program that stays what it is under
+    /// another name.
+    const SHELL: &str = if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    };
 
     /// The programs and processes of one test: copies of `sleep` and `sh`
     /// under names no other program has, each process in a group of its
@@ -2003,6 +2870,25 @@ mod real_processes {
         }
     }
 
+    /// Starts the test's own process. A copy another thread was still
+    /// writing when this one forked is busy until that thread's own child
+    /// has started.
+    fn spawned(command: &mut Command) -> Child {
+        let busy_until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match command.spawn() {
+                Ok(child) => return child,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ETXTBSY)
+                        && Instant::now() < busy_until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("the test's own process: {error}"),
+            }
+        }
+    }
+
     impl Stage {
         /// Why this machine cannot run a test of this module, when it
         /// cannot. `stops` is for a test that asks the engine to stop what
@@ -2012,11 +2898,14 @@ mod real_processes {
         fn unfit(stops: bool) -> Option<&'static str> {
             static COPIES_RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let copies_run = *COPIES_RUN.get_or_init(|| {
-                a_copy_runs("/bin/sleep", &["0"], 0) && a_copy_runs("/bin/sh", &["-c", "exit 7"], 7)
+                // Some releases of macOS end a copy of a program of theirs
+                // shortly after it started: a moment shows it.
+                let moment = if cfg!(target_os = "macos") { "1" } else { "0" };
+                a_copy_runs("/bin/sleep", &[moment], 0) && a_copy_runs(SHELL, &["-c", "exit 7"], 7)
             });
             if !copies_run {
                 return Some(
-                    "a copy of /bin/sleep or /bin/sh under another name is not that program here",
+                    "a copy of /bin/sleep or of the shell under another name is not that program here",
                 );
             }
             // SAFETY: takes no argument and cannot fail.
@@ -2102,21 +2991,7 @@ mod real_processes {
                     });
                 }
             }
-            // A copy another thread was still writing when this one forked
-            // is busy until that thread's own child has started.
-            let busy_until = Instant::now() + Duration::from_secs(10);
-            let child = loop {
-                match command.spawn() {
-                    Ok(child) => break child,
-                    Err(error)
-                        if error.raw_os_error() == Some(libc::ETXTBSY)
-                            && Instant::now() < busy_until =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(error) => panic!("the test's own process: {error}"),
-                }
-            };
+            let child = spawned(&mut command);
             let pid = child.id();
             self.children.push(child);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2144,15 +3019,15 @@ mod real_processes {
             arguments: &[&str],
             directory: &Path,
         ) -> u32 {
-            let child = Command::new(path)
-                .args(arguments)
-                .current_dir(directory)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-                .expect("the test's own process");
+            let child = spawned(
+                Command::new(path)
+                    .args(arguments)
+                    .current_dir(directory)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0),
+            );
             let pid = child.id();
             self.children.push(child);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2257,8 +3132,18 @@ mod real_processes {
             }
             sent
         }
+        fn homes_hold(
+            &self,
+            pids: &[u32],
+            folders: &[String],
+        ) -> HashMap<u32, (u64, Option<bool>)> {
+            System.homes_hold(pids, folders)
+        }
         fn no_quit_request(&self) -> Option<&'static str> {
             System.no_quit_request()
+        }
+        fn services(&self) -> Option<&dyn ServiceManager> {
+            None
         }
         fn sleep(&self, duration: Duration) {
             System.sleep(duration)
@@ -2271,7 +3156,31 @@ mod real_processes {
             action: AgentStopAction::Stop,
             root: None,
             grace_ms,
+            services: None,
         }
+    }
+
+    /// The rows of `report`, where the agent `waiting` only waits for what it
+    /// started. What it started is asked to quit first, and the agent may
+    /// end by itself on that, before its own request: the report then says
+    /// `gone`, and nothing was sent to it. Read here as stopped; any other
+    /// `gone`, and one of a process that was sent something, is not.
+    fn rows_once_it_ended<'a>(
+        report: &'a AgentStopReport,
+        host: &Watched,
+        waiting: u32,
+    ) -> Vec<(u32, &'a str, &'a str)> {
+        let asked = host.signals.borrow().iter().any(|(pid, _)| *pid == waiting);
+        rows(report)
+            .into_iter()
+            .map(|(pid, role, outcome)| {
+                if pid == waiting && outcome == OUTCOME_GONE && !asked {
+                    (pid, role, OUTCOME_STOPPED)
+                } else {
+                    (pid, role, outcome)
+                }
+            })
+            .collect()
     }
 
     fn alive(pid: u32) -> bool {
@@ -2287,8 +3196,8 @@ mod real_processes {
         let Some(mut stage) = Stage::new() else {
             return;
         };
-        let shell = stage.program("shell", "/bin/sh");
-        let agent = stage.program("agent", "/bin/sh");
+        let shell = stage.program("shell", SHELL);
+        let agent = stage.program("agent", SHELL);
         let tool = stage.sleeper("tool");
         // A shell the user would have started the agent from, the agent, and
         // a tool the agent runs.
@@ -2308,7 +3217,7 @@ mod real_processes {
         let report = run(&stop(3_000), &rules, &host);
         assert!(report.measured, "{}", report.detail);
         assert_eq!(
-            rows(&report),
+            rows_once_it_ended(&report, &host, agent_pid),
             vec![
                 (agent_pid, ROLE_SEPARABLE, OUTCOME_STOPPED),
                 (tool_pid, ROLE_DESCENDANT, OUTCOME_STOPPED),
@@ -2516,7 +3425,7 @@ mod real_processes {
         let Some(mut stage) = Stage::new() else {
             return;
         };
-        let agent = stage.program("agent", "/bin/sh");
+        let agent = stage.program("agent", SHELL);
         let tool = stage.sleeper("tool");
         let script = format!("{} 300 & wait", tool.display());
         let agent_pid = stage.start(&agent, &["-c", &script], false);
@@ -2575,7 +3484,7 @@ mod real_processes {
         let link = stage.root.join("links").join(&name);
         std::fs::create_dir_all(link.parent().expect("a directory")).expect("the directory");
         std::os::unix::fs::symlink(&other, &link).expect("a link");
-        let shell = stage.program("shell", "/bin/sh");
+        let shell = stage.program("shell", SHELL);
         let named_directory = stage.root.join("cwd").join(&name);
         std::fs::create_dir_all(&named_directory).expect("the directory");
 
@@ -2625,6 +3534,109 @@ mod real_processes {
         }
     }
 
+    /// A program is known by the file it runs, not by the link that started
+    /// it: the agent's program started through a link of another name is the
+    /// agent, and another program started through a link that has the
+    /// agent's name is not.
+    #[test]
+    fn a_program_is_known_by_its_file_and_not_by_the_link_that_started_it() {
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
+        let name = stage.name("agent");
+        let home = stage.root.join(format!("{}-home", stage.label));
+        let agent = home.join(&name);
+        stage.copy_to("/bin/sleep", &agent);
+        let other = stage.sleeper("other");
+        let links = stage.root.join("links");
+        std::fs::create_dir_all(&links).expect("the directory");
+        let shortcut = links.join("shortcut");
+        std::os::unix::fs::symlink(&agent, &shortcut).expect("a link");
+        let namesake = links.join(&name);
+        std::os::unix::fs::symlink(&other, &namesake).expect("a link");
+
+        let directory = stage.root.clone();
+        let linked = stage.start_through(&shortcut, &agent, &["300"], &directory);
+        let relative = stage.start_through(Path::new("./shortcut"), &agent, &["300"], &links);
+        let other_linked = stage.start_through(&namesake, &other, &["300"], &directory);
+        let other_relative =
+            stage.start_through(&Path::new(".").join(&name), &other, &["300"], &links);
+
+        // By the name alone, then by the name at the place of the plan.
+        for needles in [Vec::new(), vec![format!("/{}-home/", stage.label)]] {
+            let mut entry = stage.entry(&["agent"]);
+            entry.path_needles = needles;
+            let rules = stage.rules(plan(vec![entry], Vec::new()));
+            assert!(rules.with_unsound_entry.is_empty());
+            let mut probe = stop(0);
+            probe.action = AgentStopAction::Probe;
+            let report = run(&probe, &rules, &Watched::new());
+            let mut found: Vec<u32> = report.processes.iter().map(|row| row.pid).collect();
+            found.sort_unstable();
+            let mut agents = vec![linked, relative];
+            agents.sort_unstable();
+            assert_eq!(found, agents, "{report:?}");
+            for row in &report.processes {
+                assert_eq!(Path::new(&row.image), agent, "{report:?}");
+            }
+        }
+
+        let rules = stage.rules(plan(vec![stage.entry(&["agent"])], Vec::new()));
+        let host = Watched::new();
+        let report = run(&stop(3_000), &rules, &host);
+        assert_eq!(report.processes.len(), 2, "{report:?}");
+        for row in &report.processes {
+            assert_eq!(row.outcome, OUTCOME_STOPPED, "{report:?}");
+        }
+        assert!(!alive(linked) && !alive(relative));
+        assert!(alive(other_linked) && alive(other_relative));
+        assert!(host
+            .signals
+            .borrow()
+            .iter()
+            .all(|(pid, _)| *pid == linked || *pid == relative));
+    }
+
+    /// An agent that updated itself while it runs is still the agent, both
+    /// when its file was removed and when another took its place.
+    #[test]
+    fn an_agent_whose_file_was_removed_or_replaced_is_still_found() {
+        let Some(mut stage) = Stage::new() else {
+            return;
+        };
+        let name = stage.name("agent");
+        let removed = stage.root.join("removed").join(&name);
+        let replaced = stage.root.join("replaced").join(&name);
+        stage.copy_to("/bin/sleep", &removed);
+        stage.copy_to("/bin/sleep", &replaced);
+        let removed_pid = stage.start(&removed, &["300"], false);
+        let replaced_pid = stage.start(&replaced, &["300"], false);
+        std::fs::remove_file(&removed).expect("the file is removed");
+        let update = stage.root.join("replaced").join("update");
+        stage.copy_to("/bin/sleep", &update);
+        std::fs::rename(&update, &replaced).expect("the file is replaced");
+        for (what, pid) in [("removed", removed_pid), ("replaced", replaced_pid)] {
+            let kernel = crate::process_control::process_image_path(pid);
+            eprintln!("the file was {what}: the kernel names {kernel:?}");
+        }
+
+        let rules = stage.rules(plan(vec![stage.entry(&["agent"])], Vec::new()));
+        let report = run(&stop(3_000), &rules, &Watched::new());
+        let mut images: Vec<(u32, &Path, &str)> = report
+            .processes
+            .iter()
+            .map(|row| (row.pid, Path::new(&row.image), row.outcome.as_str()))
+            .collect();
+        images.sort_unstable();
+        let mut expected = vec![
+            (removed_pid, removed.as_path(), OUTCOME_STOPPED),
+            (replaced_pid, replaced.as_path(), OUTCOME_STOPPED),
+        ];
+        expected.sort_unstable();
+        assert_eq!(images, expected, "{report:?}");
+        assert!(!alive(removed_pid) && !alive(replaced_pid));
+    }
+
     /// A runtime is the agent's by the script it runs. Another script on
     /// the same runtime is not; nor, as the plans stand, is the agent's
     /// script started through a link in another directory: its command
@@ -2634,7 +3646,7 @@ mod real_processes {
         let Some(mut stage) = Stage::new() else {
             return;
         };
-        let runtime = stage.program("rt", "/bin/sh");
+        let runtime = stage.program("rt", SHELL);
         let tool = stage.sleeper("tool");
         let package = stage
             .root
@@ -2668,7 +3680,7 @@ mod real_processes {
         let host = Watched::new();
         let report = run(&stop(3_000), &rules, &host);
         assert_eq!(
-            rows(&report),
+            rows_once_it_ended(&report, &host, agent_pid),
             vec![
                 (agent_pid, ROLE_SEPARABLE, OUTCOME_STOPPED),
                 (agent_tool, ROLE_DESCENDANT, OUTCOME_STOPPED),
@@ -2689,7 +3701,7 @@ mod real_processes {
         let Some(mut stage) = Stage::new() else {
             return;
         };
-        let agent = stage.program("agent", "/bin/sh");
+        let agent = stage.program("agent", SHELL);
         let tool = stage.sleeper("tool");
         let detached = stage.sleeper("detached");
         // The inner shell starts the detached program and ends at once.
@@ -2723,7 +3735,7 @@ mod real_processes {
         let host = Watched::new();
         let report = run(&stop(3_000), &rules, &host);
         assert_eq!(
-            rows(&report),
+            rows_once_it_ended(&report, &host, agent_pid),
             vec![
                 (agent_pid, ROLE_SEPARABLE, OUTCOME_STOPPED),
                 (tool_pid, ROLE_DESCENDANT, OUTCOME_STOPPED),
@@ -2743,7 +3755,7 @@ mod real_processes {
         let Some(mut stage) = Stage::new() else {
             return;
         };
-        let editor = stage.program("editor", "/bin/sh");
+        let editor = stage.program("editor", SHELL);
         let tool = stage.sleeper("tool");
         // The application: its top process, a second process of its own
         // under it, and a tool that one runs. `start` makes the top ignore
@@ -2810,6 +3822,41 @@ mod macos_reads {
     use super::super::system::System;
     use std::process::{Command, Stdio};
 
+    /// A program started through a link, or by a path relative to a
+    /// directory, is the file it runs, as on the other systems.
+    #[test]
+    fn the_image_is_the_file_that_runs_whatever_it_was_started_by() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let link = directory.path().join("another-name");
+        std::os::unix::fs::symlink("/bin/sleep", &link).expect("a link");
+        for path in [link.as_path(), std::path::Path::new("./another-name")] {
+            let mut child = Command::new(path)
+                .arg("30")
+                .current_dir(directory.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("the test's own process");
+            let pid = child.id();
+            let listed = System
+                .table()
+                .and_then(|table| table.into_iter().find(|row| row.pid == pid));
+            let detail = System.details(&[pid]).remove(&pid);
+            // The test's own child, not yet collected: its number is its own.
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = detail.expect("the test's own process");
+            assert_eq!(detail.image.as_deref(), Some("/bin/sleep"));
+            assert_eq!(
+                listed.and_then(|row| row.image).as_deref(),
+                Some("/bin/sleep")
+            );
+            let started_as = detail.started_as.expect("the path it was started by");
+            assert!(started_as.ends_with("another-name"), "{started_as}");
+        }
+    }
+
     /// A program that replaced its command line with a title leaves empty
     /// arguments behind the title. The environment that follows the
     /// arguments is never read as more of them: a title is read whole, and
@@ -2842,5 +3889,85 @@ mod macos_reads {
             "the environment was read as arguments"
         );
         assert_eq!(argv.len(), 4, "the empty arguments are not kept: {argv:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows: what is read of a process there. It starts a command interpreter
+// of its own, copied into a temporary directory, and ends it.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod windows_reads {
+    use super::super::engine::Host;
+    use super::super::system::System;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    fn command_interpreter() -> PathBuf {
+        crate::account_session::windows_dir()
+            .join("System32")
+            .join("cmd.exe")
+    }
+
+    /// The image the engine reads of a program started by `path`, and the
+    /// path the library gives for it.
+    fn read_of(path: &Path) -> (Option<String>, Option<String>) {
+        // It waits for a line on a pipe nothing is written to.
+        let mut child = Command::new(path)
+            .args(["/d", "/q", "/k"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the test's own process");
+        let pid = child.id();
+        let detail = System.details(&[pid]).remove(&pid);
+        // The test's own child: its handle is open, its number is its own.
+        let _ = child.kill();
+        let _ = child.wait();
+        let detail = detail.expect("the test's own process");
+        (detail.image, detail.started_as)
+    }
+
+    /// A program started through a link, or through a directory that is a
+    /// link, is the file it runs, as on the other systems.
+    #[test]
+    fn the_image_is_the_file_that_runs_whatever_it_was_started_by() {
+        let temporary = tempfile::tempdir().expect("a directory");
+        let root = temporary.path().canonicalize().expect("its real path");
+        let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        let file = root.join("real").join("the-file.exe");
+        std::fs::create_dir(root.join("real")).expect("the directory");
+        std::fs::copy(command_interpreter(), &file).expect("a copy of the program");
+
+        let joined = root.join("joined");
+        let made = Command::new(command_interpreter())
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&joined)
+            .arg(root.join("real"))
+            .output()
+            .expect("the command interpreter starts");
+        assert!(made.status.success(), "{made:?}");
+        let mut paths = vec![file.clone(), joined.join("the-file.exe")];
+        // An account without the right to make one leaves this case out.
+        let link = root.join("another-name.exe");
+        match std::os::windows::fs::symlink_file(&file, &link) {
+            Ok(()) => paths.push(link),
+            Err(error) => eprintln!("no symbolic link was tried: {error}"),
+        }
+        for path in paths {
+            let (image, started_as) = read_of(&path);
+            eprintln!("started by {path:?}: the library gives {started_as:?}");
+            let image = image.expect("the image");
+            assert!(
+                Path::new(&image)
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&file.to_string_lossy()),
+                "started by {path:?}: {image}"
+            );
+        }
+        // The junction goes before the directory it leads to.
+        std::fs::remove_dir(&joined).expect("the junction is removed");
     }
 }

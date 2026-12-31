@@ -26,13 +26,31 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+mod agent_quarantine;
 mod agent_stop;
+mod quarantine_release;
+#[cfg(all(
+    feature = "testing",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+pub use agent_quarantine::quarantine_agent_programs_to_measure;
+pub use agent_quarantine::{
+    quarantine_agent_programs, release_unconfirmed_agent_quarantines, AgentQuarantineAction,
+    AgentQuarantineFile, AgentQuarantineReport, AgentQuarantineRequest,
+    AGENT_QUARANTINE_CALL_BUDGET, AGENT_QUARANTINE_ORDER, AGENT_QUARANTINE_RELEASE_ALL_BUDGET,
+    AGENT_QUARANTINE_UNCONFIRMED_MAX, AGENT_QUARANTINE_UNSUPPORTED, AGENT_QUARANTINE_UPKEEP,
+    QUARANTINE_ALSO_NAMED, QUARANTINE_AWAY, QUARANTINE_FAILED, QUARANTINE_GONE, QUARANTINE_LOCKED,
+    QUARANTINE_LOCKED_AGAIN, QUARANTINE_LOCKED_NOW, QUARANTINE_MISSING, QUARANTINE_OPEN,
+    QUARANTINE_REFUSED, QUARANTINE_RELEASED,
+};
 pub use agent_stop::{
     agent_stop_call_budget, stop_agent_processes, AgentProcessOutcome, AgentStopAction,
     AgentStopReport, AgentStopRequest, ProcessRef, AGENT_STOP_MAX_GRACE_MS, AGENT_STOP_ORDER,
-    AGENT_STOP_UNSUPPORTED, OUTCOME_FAILED, OUTCOME_FORCED, OUTCOME_GONE, OUTCOME_REFUSED,
-    OUTCOME_RUNNING, OUTCOME_STOPPED, ROLE_DESCENDANT, ROLE_HOST, ROLE_SEPARABLE,
+    AGENT_STOP_UNSUPPORTED, OUTCOME_FAILED, OUTCOME_FORCED, OUTCOME_GONE, OUTCOME_LEFT_OPEN,
+    OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_STARTED, OUTCOME_STOPPED, ROLE_DESCENDANT,
+    ROLE_EMBEDDED, ROLE_HOST, ROLE_SEPARABLE, ROLE_SERVICE,
 };
+pub use quarantine_release::{release_every_quarantine, QUARANTINE_MACOS_REFUSES};
 
 /// Outcome of one kill request. `Refused` and `IdentityMismatch` mean the
 /// kill was NOT attempted.
