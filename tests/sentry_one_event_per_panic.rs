@@ -8,6 +8,8 @@
 //! The test runs the real logger against a local listener that records what
 //! Sentry receives (its own binary: the logger and Sentry are process-wide).
 
+#![cfg(feature = "crash-reports")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;

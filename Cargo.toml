@@ -15,14 +15,15 @@ default = ["platform_certs", "monitoring"]
 #
 # Without it (`default-features = false`) this crate is the posture engine
 # alone: the threat models and their signatures, the checks and how they are
-# run, the score, the logger, and the client side of the helper channel.
-# flodbadd is then not a dependency at all, on any platform, and neither are
-# the network libraries below that are optional. `ci/check_posture_only.sh`
-# verifies it.
+# run, the score, the managed configuration, the logger, and the client side
+# of the helper channel. flodbadd and Sentry are then not dependencies at all,
+# on any platform, and neither are the network libraries below that are
+# optional. `ci/check_posture_only.sh` verifies it.
 #
 # A crate that turns the default features off and watches the machine
-# (edamame_core) names `monitoring` itself.
+# (edamame_core) names `monitoring` itself. It gets `crash-reports` with it.
 monitoring = [
+    "crash-reports",
     "dep:flodbadd",
     "dep:arp-toolkit",
     "dep:network-interface",
@@ -30,6 +31,12 @@ monitoring = [
     "dep:sysinfo",
     "dep:wez-mdns",
 ]
+# Crash and error reports to Sentry (logger.rs). Part of `monitoring`, whose
+# helper server has the order that turns them on, so no product can name
+# `monitoring` and lose its reports. Without the feature
+# `logger::set_error_reporting_enabled` does not exist: a crate that offers
+# the crash-report setting fails to compile instead of never reporting.
+crash-reports = [ "dep:sentry", "dep:sentry-tracing" ]
 # Trust the OS/platform certificate store (system CAs, including enterprise
 # TLS-inspection proxies such as Netskope or Zscaler) for outbound HTTPS, via
 # the shared threatmodels_rs::tls helper. Propagates to flodbadd and covers
@@ -82,14 +89,14 @@ flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "
 #threatmodels_rs = { path = "../threatmodels-rs", default-features = false, features = ["blocking"] }
 threatmodels_rs = { git = "https://github.com/edamametechnologies/threatmodels-rs", branch = "main", default-features = false, features = ["blocking"] }
 
-# Sentry
+# Sentry (`crash-reports`)
 # Beware it will use reqwest with native-tls by default, not rustls
 # Use rustls for sentry (reqwest 0.12 uses ring)
 # backtrace, panic, debug-images: a panic reaches Sentry as one event with its
 # stack trace and the list of loaded images, which the uploaded debug files
 # symbolicate (logger.rs keeps the panic hook's own log line out of Sentry).
-sentry = { version = "0.46.0", default-features = false, features = ["reqwest", "rustls", "backtrace", "panic", "debug-images"] }
-sentry-tracing = "0.46.0"
+sentry = { version = "0.46.0", default-features = false, features = ["reqwest", "rustls", "backtrace", "panic", "debug-images"], optional = true }
+sentry-tracing = { version = "0.46.0", optional = true }
 
 # Real OS hostname (agent observer instance ids). Env vars alone are not a
 # reliable source: a macOS/Linux daemon has no $HOSTNAME in its environment.

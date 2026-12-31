@@ -1,13 +1,11 @@
 use crate::log_retention;
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Utc};
 use fmt::MakeWriter;
-use lazy_static::lazy_static;
-use regex::Regex;
-use sentry_tracing::EventFilter;
 use serde::Serialize;
+#[cfg(any(feature = "crash-reports", test))]
+use std::time::{Duration, Instant};
 use std::{
-    collections::HashMap,
     env::{current_exe, var},
     fs::{create_dir_all, File},
     io::{self, Write},
@@ -17,9 +15,8 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Once, OnceLock,
     },
-    time::{Duration, Instant, SystemTime},
+    time::SystemTime,
 };
-use tracing::Level;
 #[cfg(target_os = "android")]
 use tracing_android;
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
@@ -27,6 +24,12 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
+// What only the Sentry half uses.
+#[cfg(feature = "crash-reports")]
+use {
+    arc_swap::ArcSwap, lazy_static::lazy_static, regex::Regex, sentry_tracing::EventFilter,
+    std::collections::HashMap, tracing::Level,
+};
 
 const MAX_LOG_LINES: usize = 20000;
 
@@ -756,9 +759,12 @@ fn create_panic_artifact(
     });
 }
 
+#[cfg(feature = "crash-reports")]
 const SENTRY_DEDUP_WINDOW_SECS: u64 = 60;
+#[cfg(feature = "crash-reports")]
 const SENTRY_DEDUP_MAX_ENTRIES: usize = 500;
 /// Share of transactions sampled while error reporting is on.
+#[cfg(feature = "crash-reports")]
 const SENTRY_TRACES_SAMPLE_RATE: f32 = 0.2;
 
 /// Whether this process may send anything to Sentry: the user's crash-report
@@ -770,10 +776,12 @@ const SENTRY_TRACES_SAMPLE_RATE: f32 = 0.2;
 /// reports nothing before that. While off, error events are dropped in
 /// `before_send` and no transaction is sampled, whatever logged them (Flutter
 /// logs forwarded to the core included).
+#[cfg(feature = "crash-reports")]
 static ERROR_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Turn this process's Sentry reports on or off (see
 /// [`ERROR_REPORTING_ENABLED`]). Takes effect for the next event.
+#[cfg(feature = "crash-reports")]
 pub fn set_error_reporting_enabled(enabled: bool) {
     let previous = ERROR_REPORTING_ENABLED.swap(enabled, Ordering::Relaxed);
     if previous != enabled {
@@ -785,11 +793,13 @@ pub fn set_error_reporting_enabled(enabled: bool) {
 }
 
 /// Whether this process sends its error reports to Sentry now.
+#[cfg(feature = "crash-reports")]
 pub fn error_reporting_enabled() -> bool {
     ERROR_REPORTING_ENABLED.load(Ordering::Relaxed)
 }
 
 /// The transaction sample rate the error-reporting setting allows.
+#[cfg(feature = "crash-reports")]
 fn sentry_traces_sample_rate() -> f32 {
     if error_reporting_enabled() {
         SENTRY_TRACES_SAMPLE_RATE
@@ -801,6 +811,7 @@ fn sentry_traces_sample_rate() -> f32 {
 /// What `before_send` does with an error event: nothing leaves while error
 /// reporting is off; otherwise the event is scrubbed, then dropped when it
 /// repeats one sent inside the dedup window.
+#[cfg(feature = "crash-reports")]
 fn sentry_event_to_send(
     event: sentry::protocol::Event<'static>,
 ) -> Option<sentry::protocol::Event<'static>> {
@@ -838,6 +849,7 @@ fn sentry_event_to_send(
     Some(event)
 }
 
+#[cfg(feature = "crash-reports")]
 lazy_static! {
     /// Fingerprint -> last time an event with it was sent. Replaced whole on
     /// each error event (`rcu`): error events are rare, and this runs inside
@@ -848,6 +860,7 @@ lazy_static! {
 
 /// Whether an event with `fingerprint` seen at `now` is a repeat inside the
 /// dedup window; records it otherwise (and prunes the table past its size).
+#[cfg(feature = "crash-reports")]
 fn sentry_event_is_repeat(fingerprint: u64, now: Instant) -> bool {
     let mut repeat = false;
     SENTRY_DEDUP.rcu(|seen| {
@@ -867,6 +880,7 @@ fn sentry_event_is_repeat(fingerprint: u64, now: Instant) -> bool {
     repeat
 }
 
+#[cfg(feature = "crash-reports")]
 fn sentry_event_fingerprint(event: &sentry::protocol::Event) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -886,6 +900,7 @@ fn sentry_event_fingerprint(event: &sentry::protocol::Event) -> u64 {
     hasher.finish()
 }
 
+#[cfg(feature = "crash-reports")]
 fn scrub_sentry_value(value: &mut serde_json::Value) {
     use crate::redaction::{is_secret_field_name, redact_log_line, REDACTED};
     match value {
@@ -913,6 +928,7 @@ fn scrub_sentry_value(value: &mut serde_json::Value) {
     }
 }
 
+#[cfg(feature = "crash-reports")]
 fn scrub_sentry_map(map: &mut sentry::protocol::Map<String, serde_json::Value>) {
     use crate::redaction::{is_secret_field_name, REDACTED};
     for (name, field) in map.iter_mut() {
@@ -928,6 +944,7 @@ fn scrub_sentry_map(map: &mut sentry::protocol::Map<String, serde_json::Value>) 
 /// of an event goes through the shared redaction module before it leaves the
 /// process. The log writers already scrub what they write, but the
 /// sentry_tracing layer builds its event from the raw tracing record.
+#[cfg(feature = "crash-reports")]
 pub(crate) fn scrub_sentry_event(
     mut event: sentry::protocol::Event<'static>,
 ) -> sentry::protocol::Event<'static> {
@@ -1027,6 +1044,7 @@ pub(crate) fn scrub_sentry_event(
     event
 }
 
+#[cfg(feature = "crash-reports")]
 lazy_static! {
     /// The account segment of a home directory: `/Users/<name>/`,
     /// `/home/<name>/`, `<drive>:\Users\<name>\` (either slash).
@@ -1034,6 +1052,7 @@ lazy_static! {
         Regex::new(r"(?i)((?:^|[\\/])(?:Users|home)[\\/])([^\\/]+)([\\/]|$)").unwrap();
 }
 
+#[cfg(feature = "crash-reports")]
 lazy_static! {
     /// Where a home directory starts in free text: `/Users/`, `/home/`, or
     /// `\Users\` (either slash), at the start or after a separator.
@@ -1041,6 +1060,7 @@ lazy_static! {
 }
 
 /// Profile folders that name no account.
+#[cfg(feature = "crash-reports")]
 fn is_shared_profile(name: &str) -> bool {
     ["Shared", "Public", "Default", "All Users"]
         .iter()
@@ -1054,6 +1074,7 @@ fn is_shared_profile(name: &str) -> bool {
 /// follows with no character a file name cannot hold in between. Otherwise
 /// (macOS and Linux names hold neither, or no separator follows) it ends at
 /// whitespace, a quote, a bracket or punctuation, so the words after it stay.
+#[cfg(feature = "crash-reports")]
 fn account_name_end(text: &str, from: usize, after_drive: bool) -> usize {
     let rest = &text[from..];
     if after_drive {
@@ -1093,6 +1114,7 @@ fn account_name_end(text: &str, from: usize, after_drive: bool) -> usize {
 /// Replaces the account name of a home directory quoted in a message with
 /// `<user>`. `/Users/Shared` (and Windows' shared profiles) and an already
 /// scrubbed `<user>` stay.
+#[cfg(feature = "crash-reports")]
 fn scrub_home_account_in_text(text: &mut String) {
     if !HOME_IN_TEXT.is_match(text) {
         return;
@@ -1122,6 +1144,7 @@ fn scrub_home_account_in_text(text: &mut String) {
 }
 
 /// Replaces the account name of a home directory in a path with `<user>`.
+#[cfg(feature = "crash-reports")]
 fn scrub_home_account(path: &mut String) {
     if HOME_ACCOUNT.is_match(path) {
         *path = HOME_ACCOUNT
@@ -1138,6 +1161,7 @@ fn scrub_home_account(path: &mut String) {
 
 /// Whether the event carries a stack trace anywhere: the only events the
 /// loaded-image list helps symbolicate.
+#[cfg(feature = "crash-reports")]
 fn sentry_event_has_stacktrace(event: &sentry::protocol::Event<'_>) -> bool {
     event.stacktrace.is_some()
         || event
@@ -1152,6 +1176,7 @@ fn sentry_event_has_stacktrace(event: &sentry::protocol::Event<'_>) -> bool {
             .any(|t| t.stacktrace.is_some() || t.raw_stacktrace.is_some())
 }
 
+#[cfg(feature = "crash-reports")]
 fn init_sentry(url: &str, release: &str) {
     let release = release.to_string();
     let sentry_guard = sentry::init((
@@ -1191,6 +1216,13 @@ fn init_sentry(url: &str, release: &str) {
     }
 
     forget(sentry_guard);
+}
+
+/// Without `crash-reports` nothing can be sent: an address given to such a
+/// build is said, not dropped in silence.
+#[cfg(not(feature = "crash-reports"))]
+fn init_sentry(_url: &str, _release: &str) {
+    eprintln!("This build has no crash reports: the Sentry address is ignored");
 }
 
 /// Serializes `init_logger`: the first call sets everything up while any
@@ -1498,8 +1530,10 @@ fn init_logger_once(
 
     // Register the proper layers based on sentry availability and platform
     if !url.is_empty() {
+        #[cfg(feature = "crash-reports")]
         let filter_strings: Vec<String> =
             sentry_error_filter.iter().map(|&s| s.to_string()).collect();
+        #[cfg(feature = "crash-reports")]
         let sentry_layer = sentry_tracing::layer().event_filter(move |md| {
             if md.target() == PANIC_LOG_TARGET {
                 // Reported by Sentry's panic integration (init_sentry).
@@ -1517,6 +1551,12 @@ fn init_logger_once(
                 EventFilter::Ignore
             }
         });
+        // `sentry_error_filter` has nothing to filter then.
+        #[cfg(not(feature = "crash-reports"))]
+        let sentry_layer = {
+            let _ = sentry_error_filter;
+            tracing_subscriber::layer::Identity::new()
+        };
         if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             {
@@ -2574,6 +2614,7 @@ mod tests {
         assert_eq!(sanitize_keywords(log, &[]), log);
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_events_are_scrubbed_before_they_leave() {
         use sentry::protocol::{Breadcrumb, Context, Event, Exception, LogEntry, Map};
@@ -2641,6 +2682,7 @@ mod tests {
         assert!(serialized.contains("LLM error: 401"), "{serialized}");
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_frames_and_images_keep_no_account_name() {
         use sentry::protocol::{
@@ -2706,6 +2748,7 @@ mod tests {
 
     /// The text fields that quote a path: each keeps the path and loses the
     /// account name of a home directory.
+    #[cfg(feature = "crash-reports")]
     fn scrubbed_text(field: &str, text: &str) -> String {
         use sentry::protocol::{Event, Exception, LogEntry};
         let mut event = Event::default();
@@ -2734,6 +2777,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_message_keeps_no_account_name() {
         assert_eq!(
@@ -2749,6 +2793,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_culprit_keeps_no_account_name() {
         assert_eq!(
@@ -2760,6 +2805,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_exception_value_keeps_no_account_name() {
         assert_eq!(
@@ -2779,6 +2825,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_contexts_tags_extra_breadcrumbs_params_keep_no_account_name() {
         use sentry::protocol::{Breadcrumb, Context, Event, LogEntry, Map};
@@ -2837,6 +2884,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn a_windows_profile_name_with_spaces_goes_whole() {
         assert_eq!(
@@ -2865,6 +2913,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn loaded_images_only_for_events_with_a_stack_trace() {
         use sentry::protocol::{Event, Exception, Stacktrace};
@@ -2887,6 +2936,7 @@ mod tests {
 
     /// E-mail addresses keep the redaction they had (redact_log_line); the
     /// home-path pass does not change it.
+    #[cfg(feature = "crash-reports")]
     #[test]
     fn sentry_text_email_redaction_is_unchanged() {
         let text = "account alice@example.com for /Users/alice/x";
@@ -2908,6 +2958,7 @@ mod tests {
     /// `set_error_reporting` utility order), and nothing once the user turns
     /// reports off: no error event, no transaction. The only test that
     /// touches the process-wide switch. The order is the helper's.
+    #[cfg(feature = "crash-reports")]
     #[cfg(feature = "monitoring")]
     #[tokio::test]
     async fn test_error_reports_follow_the_crash_report_setting() {
