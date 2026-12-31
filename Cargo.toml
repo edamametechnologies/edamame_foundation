@@ -8,23 +8,44 @@ license = "Apache-2.0"
 async_fn_in_trait = "allow"
 
 [features]
-default = ["platform_certs"]
+default = ["platform_certs", "monitoring"]
+# Everything that watches the machine: the network, file and process sensors
+# (flodbadd), the attack-pattern and AI-agent modules that read them, and the
+# privileged helper's server. On by default.
+#
+# Without it (`default-features = false`) this crate is the posture engine
+# alone: the threat models and their signatures, the checks and how they are
+# run, the score, the logger, and the client side of the helper channel.
+# flodbadd is then not a dependency at all, on any platform, and neither are
+# the network libraries below that are optional. `ci/check_posture_only.sh`
+# verifies it.
+#
+# A crate that turns the default features off and watches the machine
+# (edamame_core) names `monitoring` itself.
+monitoring = [
+    "dep:flodbadd",
+    "dep:arp-toolkit",
+    "dep:network-interface",
+    "dep:rusqlite",
+    "dep:sysinfo",
+    "dep:wez-mdns",
+]
 # Trust the OS/platform certificate store (system CAs, including enterprise
 # TLS-inspection proxies such as Netskope or Zscaler) for outbound HTTPS, via
 # the shared threatmodels_rs::tls helper. Propagates to flodbadd and covers
 # agent-plugin downloads and the supported-agent registry fetch. No-op on Android.
-platform_certs = ["threatmodels_rs/platform_certs", "flodbadd/platform_certs"]
+platform_certs = ["threatmodels_rs/platform_certs", "flodbadd?/platform_certs"]
 tokio-console = []
-packetcapture = [ "flodbadd/packetcapture" ]
-fim = [ "flodbadd/fim" ]
+packetcapture = [ "monitoring", "flodbadd/packetcapture" ]
+fim = [ "monitoring", "flodbadd/fim" ]
 # App Store eligibility ONLY -- forwards to flodbadd's `appstore` feature so the
 # macOS/iOS app build restricts sysinfo to stay App Store eligible. NEVER enable
 # this for the privileged helper or standalone posture CLI (it disables process
 # lineage enumeration). See flodbadd's `appstore` feature for details.
-appstore = [ "flodbadd/appstore", "sysinfo/apple-app-store" ]
+appstore = [ "flodbadd?/appstore", "sysinfo?/apple-app-store" ]
 # Opt-in undeadlock hold-time / contention instrumentation in release builds.
 # Forwarded from edamame_core's `lock-diagnostics`. Never in `default`.
-lock-diagnostics = [ "undeadlock/diagnostics", "flodbadd/lock-diagnostics" ]
+lock-diagnostics = [ "undeadlock/diagnostics", "flodbadd?/lock-diagnostics" ]
 # Authenticate every downloaded model and consent page against the
 # Ed25519-signed manifests of the threatmodels repository (threatmodels_rs
 # `authenticity`). Covers flodbadd's CloudModels too (same crate). Off until
@@ -55,8 +76,8 @@ edamame_backend = { git = "https://github.com/edamametechnologies/edamame_backen
 #undeadlock = { path = "../undeadlock" }
 undeadlock = { git = "https://github.com/edamametechnologies/undeadlock", branch = "main" }
 # Local copy in order to allow rapid development/debug
-#flodbadd = { path = "../flodbadd", default-features = false }
-flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "main", default-features = false }
+#flodbadd = { path = "../flodbadd", default-features = false, optional = true }
+flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "main", default-features = false, optional = true }
 # Local copy in order to allow rapid development/debug
 #threatmodels_rs = { path = "../threatmodels-rs", default-features = false, features = ["blocking"] }
 threatmodels_rs = { git = "https://github.com/edamametechnologies/threatmodels-rs", branch = "main", default-features = false, features = ["blocking"] }
@@ -153,7 +174,7 @@ ipnet = "2.11.0"
 # mdns discovery that works on all platforms and tolerates foreign language characters
 # wez-mdns = "0.1.1"
 # Our own mdns implementation forked from wez-mdns
-wez-mdns = { git = "https://github.com/edamametechnologies/mdns" }
+wez-mdns = { git = "https://github.com/edamametechnologies/mdns", optional = true }
 
 # Misc
 rand = "0.9.2"
@@ -199,7 +220,7 @@ tracing-android = "0.2.0"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 # Not supported on iOS an Android (only implemented in Flutter for those platforms)
-network-interface = "2.0.3"
+network-interface = { version = "2.0.3", optional = true }
 # Desktop-only: the modern Codex CLI/app stores its conversation thread index
 # in a SQLite database (~/.codex/state_*.sqlite). The host-side transcript
 # observer reads it directly so divergence/visibility work without a plugin.
@@ -210,15 +231,15 @@ network-interface = "2.0.3"
 # libsqlite3-sys 0.38.x whose build.rs uses the still-unstable `cfg_select!`
 # macro, which fails to compile on the pinned toolchain. Bump when the
 # toolchain ships a stable `cfg_select`.
-rusqlite = { version = "0.41.0", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"], optional = true }
 # Other processes' environment names (process_credential_signals), read in
 # the helper and in standalone core.
-sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
+sysinfo = { version = "0.37.2", default-features = false, features = ["system"], optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 uzers = "0.12.2"
 # Arp-toolkit depends on Libpnet, a dependency that is not working on iOS/Android and depends on WinPcap on windows (we use an alternative on Windows)
-arp-toolkit = "0.3.2"
+arp-toolkit = { version = "0.3.2", optional = true }
 
 # Windows
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -226,8 +247,10 @@ windows = { version = "0.62.0", features = [ "Data_Xml_Dom", "Win32_Foundation",
 
 [dev-dependencies]
 serial_test = "3.2.0"
-# This crate with its test hooks (`testing`), for its integration tests.
-edamame_foundation = { path = ".", features = ["testing"] }
+# This crate with its test hooks (`testing`), for its integration tests. No
+# default features here: they would put `monitoring` back in a posture-only
+# test run.
+edamame_foundation = { path = ".", default-features = false, features = ["testing"] }
 # Test signers and planted kept copies (`threatmodels_rs::testing`).
 # Local copy in order to allow rapid development/debug
 #threatmodels_rs = { path = "../threatmodels-rs", default-features = false, features = ["blocking", "testing"] }
@@ -241,5 +264,13 @@ tonic-prost-build = "0.14.2"
 [target.'cfg(target_os = "windows")'.build-dependencies]
 # For the winpcap installation support in Windows
 # Local copy in order to allow rapid development/debug
-#flodbadd = { path = "../flodbadd", features = [ "packetcapture", "asyncpacketcapture" ] }
-flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "main", features = [ "packetcapture", "asyncpacketcapture" ] }
+#flodbadd = { path = "../flodbadd", features = [ "packetcapture", "asyncpacketcapture" ], optional = true }
+flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "main", features = [ "packetcapture", "asyncpacketcapture" ], optional = true }
+
+[[example]]
+name = "bench_session_cache"
+required-features = ["monitoring"]
+
+[[example]]
+name = "interactive_fix_launch"
+required-features = ["monitoring"]

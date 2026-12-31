@@ -93,6 +93,40 @@ jobs:
           path: target/clippy/
           if-no-files-found: ignore
 
+  posture-only:
+    name: Posture-only build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install || rustup show active-toolchain
+
+      - name: Install protoc
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y protobuf-compiler
+
+      - name: No flodbadd in the dependency graph
+        run: ./ci/check_posture_only.sh
+
+      - name: Test without the monitoring feature
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo test --locked --no-default-features --features platform_certs,model-signatures
+
   lint:
     name: Shell and workflow lint ratchet
     runs-on: ubuntu-latest

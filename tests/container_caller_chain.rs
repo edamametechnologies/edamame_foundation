@@ -8,6 +8,7 @@
 //! and root (as another user the container's process is not visible, and
 //! the test says so and returns). Ignored in the default run:
 //! `sudo cargo test --features packetcapture --test container_caller_chain -- --ignored --nocapture`.
+#![cfg(feature = "monitoring")]
 #![cfg(all(target_os = "linux", feature = "packetcapture"))]
 
 use edamame_foundation::vuln_detector_params::caller_chain_passes_through_container_runtime;

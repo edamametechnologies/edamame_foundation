@@ -162,7 +162,8 @@ fn require_admin_only(path: &Path, _directory: bool) -> io::Result<()> {
     ))
 }
 
-#[cfg(target_os = "windows")]
+// For `model_copies`.
+#[cfg(all(target_os = "windows", feature = "monitoring"))]
 pub(crate) use win::{inspect, wide, Sid};
 
 #[cfg(target_os = "windows")]

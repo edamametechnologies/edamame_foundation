@@ -9,6 +9,7 @@
 //!
 //! A test binary of its own: the hold is process-wide and armed once, and
 //! the hook is set once.
+#![cfg(feature = "monitoring")]
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 
 use edamame_foundation::switch_hold::{self, Known, SwitchModel, HOLD};

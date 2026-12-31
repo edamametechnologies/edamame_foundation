@@ -5,6 +5,7 @@
 //! A test binary of its own, so a process of its own: the store and the hold
 //! are once per process, as at a real start. The copies are signed by a test
 //! key the test hands to the start (the production keys are offline).
+#![cfg(feature = "monitoring")]
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 
 use edamame_foundation::agent_visibility_params::AGENT_VISIBILITY_PARAMS;

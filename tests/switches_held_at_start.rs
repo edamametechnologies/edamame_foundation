@@ -6,6 +6,7 @@
 //! once per process, as at a real start. The refresh asks the threatmodels
 //! origin for a branch that does not exist: it fails whether or not the
 //! network answers.
+#![cfg(feature = "monitoring")]
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 
 use edamame_foundation::cve_detection_params_db::CVE_DETECTION_PARAMS_DB;

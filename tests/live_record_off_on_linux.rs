@@ -10,6 +10,7 @@
 //!
 //! A test binary of its own, so a process of its own: the call changes the
 //! process's event stream for good. It compiles and runs on Linux only.
+#![cfg(feature = "monitoring")]
 #![cfg(target_os = "linux")]
 
 use edamame_foundation::process_event_relay::{

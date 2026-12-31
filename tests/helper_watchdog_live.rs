@@ -9,6 +9,8 @@
 //! together (a watchdog that reads the clock instead of the heartbeat, or a
 //! heartbeat that stops beating, fails it).
 
+#![cfg(feature = "monitoring")]
+
 use edamame_foundation::helper_watchdog::{start, track_order};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};

@@ -1,7 +1,7 @@
 use edamame_backend::helper_state_backend::HelperStateBackend;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "monitoring"))]
 use tracing::error;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
@@ -28,8 +28,11 @@ impl Display for HelperState {
     }
 }
 
-/// Probe helper capability flags. On macOS, checks TCC full-disk-access by
-/// attempting to open the TCC database; on other platforms returns an empty string.
+/// Probe helper capability flags: the peer rule's (`helper_peer_rule`), after
+/// TCC full-disk-access on macOS (an attempt to open the TCC database). Empty
+/// on the platforms without a helper. The helper calls it: only its build
+/// (`monitoring`) has the peer rule.
+#[cfg(feature = "monitoring")]
 pub fn get_helper_flags() -> String {
     #[cfg(target_os = "macos")]
     {

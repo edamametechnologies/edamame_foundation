@@ -7,6 +7,7 @@
 //! A test binary of its own, so a process of its own: the store and the hold
 //! are once per process. The refresh asks for a branch that does not exist:
 //! it fails whether or not the network answers.
+#![cfg(feature = "monitoring")]
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 
 use edamame_foundation::agent_visibility_params::{self, AGENT_VISIBILITY_PARAMS};

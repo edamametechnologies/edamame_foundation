@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "monitoring"))]
     flodbadd::windows_npcap::configure_build_linking_from_metadata();
 
     // Tonic/proto.

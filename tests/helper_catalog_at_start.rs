@@ -10,6 +10,7 @@
 //!
 //! This file is a test binary of its own, so a process of its own: nothing
 //! refreshed the snapshots before the test, as at a real start.
+#![cfg(feature = "monitoring")]
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 
 use edamame_foundation::helper_rx::ServerControl;

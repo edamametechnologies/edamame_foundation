@@ -432,7 +432,8 @@ async fn run_command_with_timeout(
 
     // From the handle this process holds: the child is not reaped yet, so
     // the handle names it and no other process.
-    #[cfg(target_os = "windows")]
+    // The file monitor reads that record: without it there is nothing to say.
+    #[cfg(all(target_os = "windows", feature = "monitoring"))]
     if own_check {
         if let Some(handle) = child.raw_handle() {
             if flodbadd::own_checks::record_launched(handle).is_none() {
@@ -440,7 +441,7 @@ async fn run_command_with_timeout(
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(all(target_os = "windows", feature = "monitoring")))]
     let _ = own_check;
 
     let pid = child.id();
@@ -770,7 +771,10 @@ pub(crate) fn escape_pwsh_single_quoted(value: &str) -> String {
 }
 
 /// `value` as a PowerShell single-quoted literal, the quotes included.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "monitoring")),
+    allow(dead_code)
+)]
 pub(crate) fn pwsh_single_quoted(value: &str) -> String {
     format!("'{}'", escape_pwsh_single_quoted(value))
 }

@@ -2907,7 +2907,8 @@ mod tests {
     /// (the Helper's case until the app's core tells it, through the
     /// `set_error_reporting` utility order), and nothing once the user turns
     /// reports off: no error event, no transaction. The only test that
-    /// touches the process-wide switch.
+    /// touches the process-wide switch. The order is the helper's.
+    #[cfg(feature = "monitoring")]
     #[tokio::test]
     async fn test_error_reports_follow_the_crash_report_setting() {
         use crate::helper_rx_utility::utility_set_error_reporting;

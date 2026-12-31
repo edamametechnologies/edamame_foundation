@@ -6,6 +6,7 @@
 //! A test binary of its own, so a process of its own: the params in force
 //! and the published fact are once per process. The model is served
 //! locally (no network), with a mode the embedded snapshot does not carry.
+#![cfg(feature = "monitoring")]
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 
 use edamame_foundation::cve_detection_params_db::CVE_DETECTION_PARAMS_DB;
