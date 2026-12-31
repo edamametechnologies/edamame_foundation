@@ -1124,6 +1124,8 @@ mod files {
     mod links;
     mod marks;
     mod random;
+    mod refused;
+    mod replaced;
     mod volumes;
 
     const START: u64 = 1_800_000_000;

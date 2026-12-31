@@ -7,7 +7,7 @@
 //! than one for an account.
 
 use crate::process_control::agent_quarantine::matches;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -25,8 +25,8 @@ const MAX_ACCOUNTS: usize = 64;
 /// The most folder entries one look reads: an editor with thousands of
 /// extensions is none.
 const MAX_ENTRIES: usize = 20_000;
-/// The most folders and links one look goes through, which also bounds how
-/// deep it goes: links can lead to each other.
+/// The most folders and links one look goes through: links can lead to each
+/// other.
 const MAX_STEPS: usize = 512;
 
 type Look = dyn Fn(&str, &[String]) -> Option<bool> + Send + Sync;
@@ -163,12 +163,8 @@ pub(super) fn holds(home: &Path, folders: &[String]) -> Option<bool> {
         steps: MAX_STEPS,
     };
     any(folders.iter().map(|folder| {
-        let names: Vec<OsString> = folder
-            .strip_prefix("~/")?
-            .split('/')
-            .map(Into::into)
-            .collect();
-        walk.holds(Path::new(""), &names)
+        let names = folder.strip_prefix("~/")?.split('/').map(Into::into);
+        walk.holds(PathBuf::new(), names.collect())
     }))
 }
 
@@ -197,18 +193,37 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Whether `names` leads to a folder from `here`, a folder of the home
-    /// without a link in its path (written from the home on).
-    fn holds(&mut self, here: &Path, names: &[OsString]) -> Option<bool> {
-        let Some((name, rest)) = names.split_first() else {
-            return Some(true);
-        };
-        self.steps = self.steps.checked_sub(1)?;
-        if name == ".." {
-            return self.holds(here.parent()?, rest);
+    /// without a link in its path (written from the home on). Link after link
+    /// is followed in this loop and not by a call in a call: how many there
+    /// are is the user's, and the stack of a thread is not.
+    fn holds(&mut self, mut here: PathBuf, mut names: VecDeque<OsString>) -> Option<bool> {
+        while let Some(name) = names.pop_front() {
+            self.steps = self.steps.checked_sub(1)?;
+            if name == ".." {
+                if !here.pop() {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(pattern) = name.to_str().filter(|name| name.contains('*')) {
+                return self.one_holds(&here, pattern, &names);
+            }
+            if let Err(answer) = self.enter(&mut here, &name, &mut names) {
+                return answer;
+            }
         }
-        let Some(pattern) = name.to_str().filter(|name| name.contains('*')) else {
-            return self.enters(here, name, rest);
-        };
+        Some(true)
+    }
+
+    /// The same for one of the entries of `here` whose name is as `pattern`
+    /// says. No link adds a pattern, so this is entered at most once for each
+    /// one of what is asked for.
+    fn one_holds(
+        &mut self,
+        here: &Path,
+        pattern: &str,
+        names: &VecDeque<OsString>,
+    ) -> Option<bool> {
         let entries = match std::fs::read_dir(self.home.join(here)) {
             Ok(entries) => entries,
             Err(error) => return absent(&error),
@@ -224,7 +239,12 @@ impl Walk<'_> {
             if !matches(pattern, &name.to_string_lossy()) {
                 continue;
             }
-            match self.enters(here, &name, rest) {
+            let (mut there, mut rest) = (here.to_path_buf(), names.clone());
+            let answer = match self.enter(&mut there, &name, &mut rest) {
+                Ok(()) => self.holds(there, rest),
+                Err(answer) => answer,
+            };
+            match answer {
                 Some(true) => return Some(true),
                 Some(false) => {}
                 None => found = None,
@@ -233,41 +253,53 @@ impl Walk<'_> {
         found
     }
 
-    /// The same for the entry `name` of `here`, whatever it is.
-    fn enters(&mut self, here: &Path, name: &OsStr, rest: &[OsString]) -> Option<bool> {
-        let path = self.home.join(here).join(name);
+    /// Goes into the entry `name` of `here`: a folder becomes `here`, and
+    /// where a link leads is put before the `names` that are left. An error
+    /// is the answer of the look: the way ends at this entry.
+    fn enter(
+        &self,
+        here: &mut PathBuf,
+        name: &OsStr,
+        names: &mut VecDeque<OsString>,
+    ) -> Result<(), Option<bool>> {
+        let path = self.home.join(&*here).join(name);
         let kind = match std::fs::symlink_metadata(&path) {
             Ok(entry) => entry.file_type(),
-            Err(error) => return absent(&error),
+            Err(error) => return Err(absent(&error)),
         };
         if !kind.is_symlink() {
+            here.push(name);
             return if kind.is_dir() {
-                self.holds(&here.join(name), rest)
+                Ok(())
             } else {
-                Some(false)
+                Err(Some(false))
             };
         }
-        let target = std::fs::read_link(&path).ok()?;
-        let (from, target) = if target.is_absolute() {
-            (Path::new(""), target.strip_prefix(self.home).ok()?)
-        } else {
-            (here, target.as_path())
+        let target = std::fs::read_link(&path).map_err(|_| None)?;
+        let (from_home, target) = match target.is_absolute() {
+            true => (true, target.strip_prefix(self.home).map_err(|_| None)?),
+            false => (false, target.as_path()),
         };
-        let mut names = Vec::new();
+        let mut leads: Vec<OsString> = Vec::new();
         for part in target.components() {
             match part {
                 Component::CurDir => {}
-                Component::ParentDir => names.push("..".into()),
+                Component::ParentDir => leads.push("..".into()),
                 // A `*` in a target is a letter, and here it would be read
                 // as any text.
                 Component::Normal(name) if !name.to_string_lossy().contains('*') => {
-                    names.push(name.to_os_string());
+                    leads.push(name.to_os_string());
                 }
-                _ => return None,
+                _ => return Err(None),
             }
         }
-        names.extend_from_slice(rest);
-        self.holds(from, &names)
+        if from_home {
+            here.clear();
+        }
+        for name in leads.into_iter().rev() {
+            names.push_front(name);
+        }
+        Ok(())
     }
 }
 

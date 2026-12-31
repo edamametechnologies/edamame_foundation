@@ -631,7 +631,7 @@ impl World {
 }
 
 /// A copy of a file with its mode and its mark.
-fn copied(from: &Path, to: &Path) {
+pub(super) fn copied(from: &Path, to: &Path) {
     let keep_all = if cfg!(target_os = "macos") {
         "-p"
     } else {

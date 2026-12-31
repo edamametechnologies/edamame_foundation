@@ -13,9 +13,11 @@ mod platform;
 
 #[cfg(unix)]
 pub(super) use platform::list;
-pub(super) use platform::{folder_is_the_same, in_a_mark, names, open, resolve, Program};
+pub(super) use platform::{
+    folder_is_the_same, in_a_mark, names, open, resolve, Program, A_NUMBER_IS_ONE_FILES,
+};
 #[cfg(all(test, unix))]
-pub(super) use platform::{Way, NOT_AT_ITS_PATH, OPENED, WAY};
+pub(super) use platform::{Call, Way, NOT_AT_ITS_PATH, OPENED, REFUSED, WAY};
 use std::ffi::OsString;
 use std::path::Path;
 

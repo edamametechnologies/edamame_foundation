@@ -5,9 +5,12 @@ use super::{
     ByNumber, Change, Known, Listed, NotOpened, State, Trace, Volume, CHANGED, HARD_LINKED,
     MOST_NAMES, SPECIAL_FILE, TOO_MANY_NAMES,
 };
+use crate::process_control::QUARANTINE_MACOS_REFUSES;
 use folder::{is_a_link, Folder, Opened};
 #[cfg(test)]
 pub(in super::super) use folder::{Way, OPENED, WAY};
+#[cfg(test)]
+pub(in super::super) use refusal::{Call, REFUSED};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -17,6 +20,10 @@ use std::path::{Path, PathBuf};
 
 #[path = "folder_unix.rs"]
 mod folder;
+
+/// Whether the number of a file is never given to another one: here a new
+/// file may have the number of one that was removed.
+pub(in super::super) const A_NUMBER_IS_ONE_FILES: bool = false;
 
 const EXECUTE_BITS: u32 = 0o111;
 /// Set-user-id and set-group-id.
@@ -246,6 +253,34 @@ pub(in super::super) fn by_number(path: &Path, known: &Known) -> ByNumber {
     }
 }
 
+/// When the file was made. The standard library has no answer where it is
+/// built with musl, so the kernel is asked there without it.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn born(file: &File) -> Option<u64> {
+    // SAFETY: a plain structure of numbers, for which zero is a value.
+    let mut told: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the file is open, the name is empty and ends with a zero byte,
+    // and the kernel writes the one structure it is given.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_BTIME,
+            &mut told as *mut libc::statx,
+        )
+    };
+    if done != 0 || told.stx_mask & libc::STATX_BTIME == 0 {
+        return None;
+    }
+    let seconds = u64::try_from(told.stx_btime.tv_sec).ok()?;
+    seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(told.stx_btime.tv_nsec.into())
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
 fn born(file: &File) -> Option<u64> {
     let born = file.metadata().ok()?.created().ok()?;
     let since = born.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -393,10 +428,15 @@ impl Program {
         if self.state()? != *seen || Self::change_for(seen, Some(lock.change)) != lock.change {
             return Err(CHANGED.to_string());
         }
+        let earlier = attribute::read(&self.file);
         self.mark(lock)?;
         let locked = self.set_mode(mode & !EXECUTE_BITS);
-        if locked.is_err() && seen.trace.is_none() {
-            let _ = attribute::remove(&self.file);
+        if locked.is_err() {
+            // No mark of a lock that was not made.
+            let _ = match earlier {
+                Some(earlier) => attribute::write(&self.file, &earlier),
+                None => attribute::remove(&self.file),
+            };
         }
         locked
     }
@@ -413,13 +453,13 @@ impl Program {
                      without the ledger, so none is applied"
                         .to_string()
                 }
-                _ => format!("its mark could not be written: {error}"),
+                _ => self.not_changed("its mark could not be written", &error),
             }
         })
     }
 
     /// Gives back what `change` says was removed, and nothing else, then
-    /// removes the mark.
+    /// removes the mark. An error: the file is locked as it was.
     pub(in super::super) fn release(&self, change: Change) -> Result<(), String> {
         let Change::ModeBits(bits) = change else {
             return Err("not a change of this platform".to_string());
@@ -429,15 +469,32 @@ impl Program {
         if given_back != mode {
             self.set_mode(given_back)?;
         }
-        attribute::remove(&self.file)
-            .map_err(|error| format!("its mark could not be removed: {error}"))
+        attribute::remove(&self.file).map_err(|error| {
+            if given_back != mode {
+                let _ = self.set_mode(mode);
+            }
+            self.not_changed("its mark could not be removed", &error)
+        })
+    }
+
+    /// Why a change of the file failed: `what`, and the word of the system.
+    fn not_changed(&self, what: &str, error: &io::Error) -> String {
+        match error.raw_os_error() {
+            Some(libc::EPERM) if refusal::is_for_want_of_access(&self.file) => {
+                QUARANTINE_MACOS_REFUSES.to_string()
+            }
+            _ => format!("{what}: {error}"),
+        }
     }
 
     /// Sets the mode through the descriptor and reads it back.
     fn set_mode(&self, mode: u32) -> Result<(), String> {
-        self.file
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|error| format!("its permissions could not be changed: {error}"))?;
+        refusal::of(refusal::Call::Mode)
+            .and_then(|()| {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                self.file.set_permissions(permissions)
+            })
+            .map_err(|error| self.not_changed("its permissions could not be changed", &error))?;
         match self.mode() {
             Ok(now) if now & EXECUTE_BITS == mode & EXECUTE_BITS => Ok(()),
             Ok(_) => Err("the change of its permissions did not take".to_string()),
@@ -682,9 +739,69 @@ mod access {
     }
 }
 
+/// macOS lets no program change an application that was opened once, one of
+/// root neither, unless it was given the access to the whole disk.
+mod refusal {
+    use std::fs::File;
+    use std::io;
+
+    /// The calls that change a file.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in super::super::super) enum Call {
+        Write,
+        Remove,
+        Mode,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Those the system refuses this thread, as macOS does.
+        pub(in super::super::super) static REFUSED: std::cell::Cell<&'static [Call]> =
+            const { std::cell::Cell::new(&[]) };
+    }
+
+    /// An error where a test wants `call` refused.
+    pub(super) fn of(call: Call) -> io::Result<()> {
+        #[cfg(test)]
+        if REFUSED.get().contains(&call) {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        let _ = call;
+        Ok(())
+    }
+
+    /// Whether a change of `file` the system did not permit wants nothing but
+    /// that access: root may change every other file, save one with a flag
+    /// that keeps everybody from it.
+    pub(super) fn is_for_want_of_access(file: &File) -> bool {
+        #[cfg(test)]
+        if !REFUSED.get().is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt;
+            /// `SF_RESTRICTED`: the files of the system itself.
+            const RESTRICTED: u32 = 0x0008_0000;
+            const KEPT: u32 = libc::UF_IMMUTABLE
+                | libc::UF_APPEND
+                | libc::SF_IMMUTABLE
+                | libc::SF_APPEND
+                | RESTRICTED;
+            let has_no_flag = |metadata: std::fs::Metadata| metadata.st_flags() & KEPT == 0;
+            crate::secret_store::effective_uid() == 0 && file.metadata().is_ok_and(has_no_flag)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = file;
+            false
+        }
+    }
+}
+
 /// The extended attribute on the open file.
 mod attribute {
-    use super::MARK_MAX_BYTES;
+    use super::{refusal, MARK_MAX_BYTES};
     use std::ffi::CStr;
     use std::fs::File;
     use std::io;
@@ -730,6 +847,7 @@ mod attribute {
     }
 
     pub(super) fn write(file: &File, text: &str) -> io::Result<()> {
+        refusal::of(refusal::Call::Write)?;
         // SAFETY: an open descriptor, a NUL-terminated name, and a value of
         // the length given.
         #[cfg(target_os = "macos")]
@@ -764,6 +882,7 @@ mod attribute {
 
     /// Removes the attribute; one that is not there is removed.
     pub(super) fn remove(file: &File) -> io::Result<()> {
+        refusal::of(refusal::Call::Remove)?;
         // SAFETY: an open descriptor and a NUL-terminated name.
         #[cfg(target_os = "macos")]
         let rc = unsafe { libc::fremovexattr(file.as_raw_fd(), NAME.as_ptr(), 0) };

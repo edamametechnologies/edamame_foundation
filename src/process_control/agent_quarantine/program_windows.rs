@@ -35,6 +35,10 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 
+/// Whether the number of a file is never given to another one: here it says
+/// how often its place in the table of files was used.
+pub(in super::super) const A_NUMBER_IS_ONE_FILES: bool = true;
+
 /// The longest path the system gives, in characters.
 const PATH_MAX_CHARS: usize = 32_768;
 

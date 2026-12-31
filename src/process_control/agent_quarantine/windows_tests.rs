@@ -813,3 +813,117 @@ fn a_path_of_another_machine_is_not_opened() {
     }
     std::fs::remove_dir(&through).expect("the junction");
 }
+
+/// Puts a new program in the place of `file` as `File.Replace` of .NET and
+/// many updaters do: the system gives it the access list of the first one.
+/// `keeps`: that one stays beside it, under another name.
+fn replaced_by_the_system(file: &Path, keeps: bool) -> PathBuf {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+    let (new, first) = (
+        file.with_file_name("new.exe"),
+        file.with_file_name("first.exe"),
+    );
+    std::fs::copy(system_program("cmd.exe"), &new).expect("the new program");
+    let text = |path: &Path| HSTRING::from(path.to_string_lossy().as_ref());
+    let (at, by, kept) = (text(file), text(&new), text(&first));
+    let kept = match keeps {
+        true => PCWSTR(kept.as_ptr()),
+        false => PCWSTR::null(),
+    };
+    // SAFETY: three texts that outlive the call, or none for the last.
+    unsafe { ReplaceFileW(&at, &by, kept, REPLACE_FILE_FLAGS(0), None, None) }.expect("replaced");
+    first
+}
+
+/// The access list alone, without the name of the file the system writes
+/// before it.
+fn rights_of(path: &Path) -> Vec<u8> {
+    let saved = access_list_of(path);
+    let end = saved.windows(4).position(|w| w == [13, 0, 10, 0]);
+    saved[end.expect("a line")..].to_vec()
+}
+
+/// A new file that has the lock of the one it replaced is locked for the same
+/// agents, and every release takes our entry out of it: at a place of the
+/// plan and for the image of a process, after a new lock and without one.
+#[test]
+fn a_program_the_system_put_in_the_place_of_a_locked_one_is_released() {
+    use AgentQuarantineAction::{Apply, Revert, RevertAll};
+    let ways: [(&str, &[AgentQuarantineAction]); 5] = [
+        ("revert", &[Revert]),
+        ("revert all", &[RevertAll]),
+        ("apply and revert", &[Apply, Revert]),
+        ("apply and revert all", &[Apply, RevertAll]),
+        ("upkeep", &[]),
+    ];
+    for keeps in [false, true] {
+        for by_image in [false, true] {
+            for (way, orders) in ways {
+                let about = format!("{way}, first kept: {keeps}, by its image: {by_image}");
+                let machine = Machine::new();
+                let program = match by_image {
+                    true => machine.home().join("qtool").join("app").join("native.exe"),
+                    false => machine.program(),
+                };
+                machine.install(&program);
+                machine.set_plan(plan(
+                    &[],
+                    &["qtool"],
+                    &["/.local/bin/qtool.exe", "/qtool/app/"],
+                ));
+                let before = rights_of(&program);
+                // What the system makes of the list by itself.
+                replaced_by_the_system(&program, false);
+                let replaced = rights_of(&program);
+                if replaced != before {
+                    eprintln!("the system gives a new file another list than the first had");
+                }
+                let ask = |action| {
+                    let mut request = machine.request(action);
+                    if by_image && action != RevertAll {
+                        request.images = vec![program.to_string_lossy().into_owned()];
+                    }
+                    machine.with(|context| run(&request, context))
+                };
+                let row_of = |report: &AgentQuarantineReport| {
+                    let path = program.to_string_lossy();
+                    let mut rows = report.files.iter().filter(|file| file.path == path);
+                    rows.next().map(|file| file.state.clone())
+                };
+                ask(Apply);
+                assert_eq!(start(&program), DENIED, "{about}");
+                let first = replaced_by_the_system(&program, keeps);
+                assert_eq!(start(&program), DENIED, "{about}: it has the list");
+                let report = ask(AgentQuarantineAction::Verify);
+                assert_eq!(
+                    row_of(&report).as_deref(),
+                    Some(QUARANTINE_LOCKED),
+                    "{about}: {report:?}"
+                );
+                let mut last = report;
+                for order in orders {
+                    last = ask(*order);
+                    assert_eq!(last.count(QUARANTINE_FAILED), 0, "{about}: {last:?}");
+                }
+                if orders.is_empty() {
+                    machine.now.set(START + 80 * HOUR);
+                    last = machine.with(release_unconfirmed);
+                }
+                assert_eq!(
+                    row_of(&last).as_deref(),
+                    Some(QUARANTINE_OPEN),
+                    "{about}: {last:?}"
+                );
+                let has_its_list = |file: &Path| [&before, &replaced].contains(&&rights_of(file));
+                assert!(has_its_list(&program), "{about}: not the list it had");
+                assert_eq!(start(&program), RUNS, "{about}");
+                if keeps {
+                    assert!(has_its_list(&first), "{about}: the first one");
+                    assert_eq!(start(&first), RUNS, "{about}");
+                }
+                assert_eq!(machine.ledger().read().0.entries, [], "{about}");
+            }
+        }
+    }
+}

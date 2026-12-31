@@ -239,10 +239,47 @@ fn after_a_loss_the_upkeep_looks_in_every_home() {
         std::fs::rename(machine.home(), &away).unwrap();
         assert!(upkeep_of(&machine, Ok(homes.clone())));
         assert!(loss().is_some());
+        // Nothing is mounted there.
+        std::fs::create_dir(machine.home()).unwrap();
+        assert!(upkeep_of(&machine, Ok(homes.clone())));
+        assert!(loss().is_some());
+        std::fs::remove_dir(machine.home()).unwrap();
         std::fs::rename(&away, machine.home()).unwrap();
         assert!(upkeep_of(&machine, Ok(homes.clone())));
         assert_eq!(mode(&anns), if asks_again { 0o644 } else { 0o755 });
         assert_eq!(loss(), None);
         assert!(!upkeep_of(&machine, Ok(homes.clone())), "once is enough");
     }
+}
+
+/// A ledger that is lost again while the upkeep waits: those who asked again
+/// since the first loss have their time, and all of it ends. A loss after
+/// that has a time of its own.
+#[test]
+fn losses_without_end_keep_no_lock_for_good() {
+    let machine = Machine::new();
+    let program = machine.version("1.0.0");
+    let homes = vec![machine.home()];
+    machine.apply();
+    let upkeep_at = |hours: u64| {
+        machine.now.set(START + hours * HOUR);
+        if hours % 60 == 0 {
+            std::fs::remove_file(machine.ledger().file()).unwrap();
+        }
+        upkeep_of(&machine, Ok(homes.clone()))
+    };
+    for hours in (0..144).step_by(20) {
+        assert!(!upkeep_at(hours), "{hours}");
+        assert_eq!(mode(&program), 0o644, "{hours}");
+    }
+    assert!(upkeep_at(145));
+    assert_eq!(mode(&program), 0o755);
+    assert_eq!(machine.ledger().waits_since(), None);
+    machine.apply();
+    for hours in [180, 200, 251] {
+        assert!(!upkeep_at(hours), "{hours}");
+        assert_eq!(mode(&program), 0o644, "{hours}");
+    }
+    assert!(upkeep_at(253));
+    assert_eq!(mode(&program), 0o755);
 }

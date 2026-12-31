@@ -174,6 +174,20 @@ fn two_files_with_the_same_numbers_keep_an_entry_each() {
     assert_eq!(mode(&first), 0o755);
 }
 
+/// Whether the `cp` of this machine takes the options used here and copies the
+/// marks: the one of BusyBox does not.
+fn copies_marks() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    let told = std::process::Command::new("cp").arg("--version").output();
+    let is_it = told.is_ok_and(|told| String::from_utf8_lossy(&told.stdout).contains("GNU"));
+    if !is_it {
+        eprintln!("skipped: the cp of this machine copies no marks");
+    }
+    is_it
+}
+
 /// Puts a copy of the folder at `folder` in its place, and removes the
 /// folder: a home that was put back from a copy, on another disk.
 fn put_a_copy_back(folder: &Path, with_marks: bool) {
@@ -198,6 +212,9 @@ fn put_a_copy_back(folder: &Path, with_marks: bool) {
 /// released, also what only the ledger leads to.
 #[test]
 fn a_home_that_comes_back_as_a_copy_is_released() {
+    if !copies_marks() {
+        return;
+    }
     for locked_again in [false, true] {
         for of_all in [false, true] {
             let case = format!("locked again {locked_again}, of all {of_all}");
@@ -281,6 +298,9 @@ fn a_file_that_only_looks_like_the_copy_gets_nothing() {
 /// report says "released" of a program that does not run.
 #[test]
 fn a_copy_without_the_marks_is_never_told_as_released() {
+    if !copies_marks() {
+        return;
+    }
     for locked_again in [false, true] {
         let machine = Machine::new();
         let program = machine.version("1.0.0");

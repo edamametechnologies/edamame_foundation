@@ -60,6 +60,7 @@ use super::{
 use crate::agent_visibility_params::{
     AgentQuarantineEntryJSON, AgentQuarantinePlanJSON, DesktopPlatform,
 };
+use crate::process_control::QUARANTINE_MACOS_REFUSES;
 use crate::published_agents::{known_only_from_published_files, quarantine_entry_is_evidenced};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -510,8 +511,11 @@ impl Context<'_> {
             let again = program.state()?;
             if again == state {
                 let trace = state.trace.clone();
+                let recorded = entry_of(&ledger.entries, program).cloned();
+                let is_the_copy = |entry: &&Entry| recorded.is_none() && is_a_copy(entry, program);
                 return Ok(Seen {
-                    recorded: entry_of(&ledger.entries, program).cloned(),
+                    copy_of: ledger.entries.iter().find(is_the_copy).cloned(),
+                    recorded,
                     trace: trace.filter(|_| program.has_its_own_mark()),
                     ledger,
                     unread,
@@ -592,6 +596,9 @@ struct Seen {
     is_gone: bool,
     /// The entry of the file.
     recorded: Option<Entry>,
+    /// The entry of another file, which is elsewhere by now: this one took
+    /// its place, and has its lock.
+    copy_of: Option<Entry>,
 }
 
 /// `detail` with the other names of the file it is about.
@@ -722,6 +729,8 @@ pub(super) struct Order {
     /// The ledger that was lost, when the marks of what it held have not been
     /// looked for yet.
     loss: Option<Loss>,
+    /// Since when the upkeep waits for those who hold what a lost ledger held.
+    waits_since: Option<u64>,
     /// What was found while it was made ready.
     rows: Rows,
 }
@@ -758,6 +767,7 @@ pub(super) fn prepare(
         after: 0,
         may_miss_a_lock: false,
         loss: None,
+        waits_since: None,
         rows: Rows::default(),
     };
     if order.task == Task::ReleaseAll {
@@ -809,6 +819,7 @@ pub(super) fn prepare_upkeep(
         after: 0,
         may_miss_a_lock: false,
         loss: None,
+        waits_since: None,
         rows: Rows::default(),
     };
     if !context.ledger.as_ref().is_some_and(LedgerPlace::exists) {
@@ -1027,6 +1038,9 @@ impl Order {
         let ledger = changed.value;
         self.may_miss_a_lock = ledger.lost_one;
         self.loss = ledger.loss.clone();
+        if self.task == Task::Upkeep {
+            self.wait(place, context);
+        }
         let entries = match changed.written {
             Ok(()) => ledger.entries,
             Err(error) => {
@@ -1085,11 +1099,14 @@ impl Order {
             }
             (_, Part::Home(home)) => {
                 let away = self.release_entries(home, context, &mut rows);
-                let real = home_to_read(home).unwrap_or_else(|_| {
-                    // It may be back later.
-                    rows.is_partial = true;
-                    PathBuf::from(home)
-                });
+                let real = home_to_read(home);
+                // It may be back later: a folder without anything in it is
+                // where a volume is mounted.
+                let holds_something = |home: &PathBuf| {
+                    std::fs::read_dir(home).is_ok_and(|mut entries| entries.next().is_some())
+                };
+                rows.is_partial |= !real.as_ref().is_ok_and(holds_something);
+                let real = real.unwrap_or_else(|_| PathBuf::from(home));
                 self.release_marks(Within::Home(&real), away, context, &mut rows);
             }
             (_, Part::Outside) => {
@@ -1134,19 +1151,28 @@ impl Order {
         }
         let is_left = |file: &AgentQuarantineFile| file.state == QUARANTINE_FAILED;
         let looked_everywhere = !rows.is_partial && !rows.files.iter().any(is_left);
-        if self.task == Task::Upkeep && looked_everywhere && !self.waits_for_holders(context) {
+        let place = context.ledger.as_ref().filter(|place| place.exists());
+        if let (Task::Upkeep, Some(_), Some(place), false) = (
+            self.task,
+            &self.loss,
+            place,
+            self.waits_for_holders(context),
+        ) {
+            // A loss after this one begins a wait of its own.
+            if let Err(error) = place.wait_since(None) {
+                rows.note(place.not_kept(&error));
+            }
             let made_up_for = |ledger: &mut Ledger| {
                 if ledger.loss == self.loss {
                     ledger.loss = None;
                 }
             };
-            if self.loss.is_some() {
+            if looked_everywhere {
                 if let Err(error) = context.change_ledger(made_up_for) {
                     rows.note(error);
                 }
             }
         }
-        let place = context.ledger.as_ref().filter(|place| place.exists());
         if let (Task::Release | Task::ReleaseAll, Some(place)) = (self.task, place) {
             if self.task == Task::ReleaseAll && !rows.files.iter().any(is_left) {
                 if let Err(error) = place.remove_if_empty() {
@@ -1240,12 +1266,19 @@ impl Order {
 
     /// Begins the step on a file that is to be released. Who holds it has to
     /// be known, but for a release of everything. The upkeep, which asks for
-    /// no agent by its name, began with a ledger, and goes by no other word.
+    /// no agent by its name, began with a ledger, and goes by no other word:
+    /// of a file with nothing of ours on it none is needed. Another order
+    /// released it, and removed the ledger that held nothing more.
     fn begin(&self, program: &Program, context: &Context) -> Result<(Option<Step>, Seen), String> {
         let (step, seen) = context.begin(program, false)?;
         match &seen.unread {
             Some(reason) if self.task != Task::ReleaseAll => Err(reason.clone()),
-            None if self.task == Task::Upkeep && seen.is_gone => Err(RECORD_LOST.to_string()),
+            None if self.task == Task::Upkeep
+                && seen.is_gone
+                && (seen.state.is_locked || seen.state.trace.is_some()) =>
+            {
+                Err(RECORD_LOST.to_string())
+            }
             _ => Ok((step, seen)),
         }
     }
@@ -1353,6 +1386,9 @@ impl Order {
             let noted = match whereabouts(entry) {
                 Whereabouts::Here(program) => {
                     self.release_file(entry, &program, context, rows);
+                    if program.path != entry.path {
+                        self.release_copy(entry, context, rows);
+                    }
                     Ok(())
                 }
                 Whereabouts::Gone(another) => {
@@ -1428,6 +1464,9 @@ impl Order {
             Ok(begun) => begun,
             Err(error) => return self.tell(entry, path, QUARANTINE_FAILED, &error, rows),
         };
+        if self.task == Task::Upkeep && seen.is_gone {
+            return;
+        }
         let now = match seen.ledger.entry(entry.key).or(seen.recorded.as_ref()) {
             Some(now) => now.clone(),
             None => match self.as_the_file_says(entry, &seen, context) {
@@ -1465,6 +1504,31 @@ impl Order {
                 self.tell(&entry, path, QUARANTINE_OPEN, &detail, rows)
             }
             Err(error) => self.tell(&entry, path, QUARANTINE_FAILED, &error, rows),
+        }
+    }
+
+    /// The file of `entry` is at another path by now. One that took its place
+    /// with its lock (some programs replace a file so that the new one has
+    /// the access list of the old) is released with it.
+    fn release_copy(&self, entry: &Entry, context: &Context, rows: &mut Rows) {
+        let Some(copy) = copy_at_the_path_of(entry) else {
+            return;
+        };
+        let path = &copy.path;
+        let (_step, seen) = match self.begin(&copy, context) {
+            Ok(begun) => begun,
+            Err(error) => return self.tell(entry, path, QUARANTINE_FAILED, &error, rows),
+        };
+        let now = seen.ledger.entry(entry.key);
+        let is_held = now.is_some_and(|now| !now.who_stays(&entry.holders).is_empty());
+        // Without a ledger what became of the file itself is not known.
+        let is_known = !seen.is_gone || self.task == Task::ReleaseAll;
+        if seen.recorded.is_some() || is_held || !is_known || !is_a_copy(entry, &copy) {
+            return;
+        }
+        match copy.release(entry.change) {
+            Ok(()) => self.tell(entry, path, QUARANTINE_OPEN, QUARANTINE_RELEASED, rows),
+            Err(error) => self.tell(entry, path, QUARANTINE_FAILED, &error, rows),
         }
     }
 
@@ -1556,12 +1620,27 @@ impl Order {
         }
     }
 
-    /// Whether those who hold what a lost ledger held may still ask for it
-    /// again.
-    fn waits_for_holders(&self, context: &Context) -> bool {
+    /// Works out since when the upkeep waits, if it does. Each loss begins the
+    /// wait again, for those who had asked again by then: since the first of
+    /// them is kept beside the ledger.
+    fn wait(&mut self, place: &LedgerPlace, context: &Context) {
         let found_at = self.loss.as_ref().and_then(|loss| loss.found_at);
-        found_at.is_some_and(|at| {
-            context.now.saturating_sub(at) < seconds(AGENT_QUARANTINE_UNCONFIRMED_MAX)
+        let found_at = found_at.filter(|at| {
+            context.now.saturating_sub(*at) < seconds(AGENT_QUARANTINE_UNCONFIRMED_MAX)
+        });
+        self.waits_since =
+            found_at.map(|at| place.waits_since().map_or(at, |earlier| earlier.min(at)));
+        if let Err(error) = place.wait_since(self.waits_since) {
+            self.rows.note(place.not_kept(&error));
+        }
+    }
+
+    /// Whether those who hold what a lost ledger held may still ask for it
+    /// again. However often a ledger is lost, not longer than twice the time
+    /// a lock holds without its owner.
+    fn waits_for_holders(&self, context: &Context) -> bool {
+        self.waits_since.is_some_and(|since| {
+            context.now.saturating_sub(since) < 2 * seconds(AGENT_QUARANTINE_UNCONFIRMED_MAX)
         })
     }
 
@@ -1591,7 +1670,14 @@ impl Order {
             let detail = format!("{MARKED}{MARKED_BY_ANYBODY}");
             return rows.add(agent, path, QUARANTINE_FAILED, detail);
         };
-        if trace.names_nobody() && self.task == Task::Release {
+        if let (Task::Release, true, Some(entry)) = (self.task, trace.names_nobody(), &seen.copy_of)
+        {
+            let mut others = entry.who_stays(&[]);
+            others.retain(|other| !self.agents.contains(other));
+            if !others.is_empty() {
+                return rows.note(stays_locked(agent, &others));
+            }
+        } else if trace.names_nobody() && self.task == Task::Release {
             let others = self.who_may_hold(program, seen, home, context);
             if !others.is_empty() {
                 let others = others.join(", ");
@@ -1818,16 +1904,23 @@ fn is_found_for(entry: &Entry, program: &Program) -> bool {
 /// [`Program::has_its_own_mark`] want it. A home that was put back holds
 /// copies, and a file system in layers makes one when a file is changed. On
 /// some systems a user changes the time a file was made: that is one too.
+/// Where a mark does not say of which entry it is, the path tells: what this
+/// entry added is on the file, and it took the place of the one it was added
+/// to.
 fn is_a_copy(entry: &Entry, program: &Program) -> bool {
     let trace = program.trace();
     entry.path == program.path
-        && trace.is_some_and(|trace| {
-            !trace.names_nobody() && entry.is_told_by(&trace) && trace.change == entry.change
-        })
+        && trace.is_some_and(|trace| entry.is_told_by(&trace) && trace.change == entry.change)
         && program.links() == Ok(1)
         && program.is_locked() == Ok(true)
         && program.has_its_own_mark()
         && is_the_users(entry, program)
+}
+
+/// The copy of the file of `entry` that took its place.
+fn copy_at_the_path_of(entry: &Entry) -> Option<Program> {
+    let program = open(Path::new(&entry.path)).ok()?;
+    (!entry.is_the_file(&program) && is_a_copy(entry, &program)).then_some(program)
 }
 
 /// Whether the file belongs to the user of the home of `entry`, or to the
@@ -1921,8 +2014,19 @@ impl Seen {
     /// entry of the access list on Windows is one anybody can add: without a
     /// word in a ledger that is whole, somebody did.
     fn may_be_ours(&self) -> bool {
+        let is_told = self.ledger.lost_one || self.copy_of.is_some();
         let trace = self.state.trace.as_ref();
-        trace.is_some_and(|trace| !trace.names_nobody() || self.ledger.lost_one)
+        trace.is_some_and(|trace| !trace.names_nobody() || is_told)
+    }
+
+    /// For whom a file without an entry is locked: so says its mark, or the
+    /// entry of the file whose place it took.
+    fn agents(&self) -> Vec<String> {
+        match (&self.trace, &self.copy_of) {
+            (Some(trace), Some(entry)) if trace.names_nobody() => entry.who_stays(&[]),
+            (Some(trace), _) => trace.agents.clone(),
+            (None, _) => Vec::new(),
+        }
     }
 
     /// What was changed on the file before, by the ledger and by its mark.
@@ -2050,6 +2154,12 @@ impl Turn<'_, '_> {
         for entry in entries {
             match whereabouts(entry) {
                 Whereabouts::Here(program) => {
+                    if program.path != entry.path {
+                        // Before the entry is of the other path alone.
+                        if let Some(copy) = copy_at_the_path_of(entry) {
+                            self.tell(&copy, Origin::Ledger, None);
+                        }
+                    }
                     if self.tell(&program, Origin::Ledger, Some(entry)).is_some() {
                         self.follow(entry, &program);
                     } else {
@@ -2247,10 +2357,10 @@ impl Turn<'_, '_> {
         };
         if is_locked && seen.may_be_ours() {
             // The ledger lost it: the file says itself that it is ours.
-            let Some(trace) = &seen.trace else {
+            if seen.trace.is_none() {
                 return with(QUARANTINE_FAILED, &format!("{MARKED}{MARKED_BY_ANYBODY}"));
-            };
-            return match self.hold(program, &seen, &trace.agents, true, Some(names)) {
+            }
+            return match self.hold(program, &seen, &seen.agents(), true, Some(names)) {
                 Ok(detail) => with(QUARANTINE_LOCKED, &detail),
                 Err(error) => with(QUARANTINE_FAILED, &error),
             };
@@ -2330,6 +2440,8 @@ impl Turn<'_, '_> {
             Some(Err(error)) if [RELEASED_MEANWHILE, GIVEN_UP].contains(&error.as_str()) => {
                 Err(error)
             }
+            // What is to be done about it is the user's.
+            Some(Err(error)) if !is_held && error == QUARANTINE_MACOS_REFUSES => Err(error),
             Some(Err(error)) if is_held => Ok(format!("in force, but {error}")),
             Some(Err(error)) => Ok(format!("{as_it_is}, not for {agent}: {error}")),
         }
@@ -2453,9 +2565,16 @@ impl Turn<'_, '_> {
         };
         // Whom the ledger lost, says the mark: those that can still be
         // released, and that nobody asked to release since.
-        let marked = match (&seen.recorded, &seen.trace) {
-            (None, Some(trace)) if was_locked => trace.agents.as_slice(),
-            _ => &[],
+        let marked = match &seen.recorded {
+            None if was_locked => seen.agents(),
+            _ => Vec::new(),
+        };
+        let still_holds = |ledger: &Ledger, other: &str| match &seen.copy_of {
+            Some(first) => {
+                let holder = ledger.entry(first.key).and_then(|e| e.holder(other));
+                holder.is_some_and(|holder| holder.confirmed_at != 0)
+            }
+            None => !ledger.releases.has(other),
         };
         let known = program.known();
         let entry = Entry {
@@ -2492,7 +2611,7 @@ impl Turn<'_, '_> {
                     marked
                         .iter()
                         .filter(|other| *other != agent && context.plans.contains_key(*other))
-                        .filter(|other| !ledger.releases.has(other))
+                        .filter(|other| still_holds(ledger, other))
                         .map(|other| holder(other)),
                 );
                 ledger
@@ -2717,7 +2836,9 @@ pub(super) fn homes_of_this_machine() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     let folder = crate::model_copies::windows_user_profiles();
     if let Some(entries) = folder.and_then(|folder| std::fs::read_dir(folder).ok()) {
-        homes.extend(entries.flatten().map(|entry| entry.path()));
+        let is_a_file = |entry: &std::fs::DirEntry| entry.file_type().is_ok_and(|it| it.is_file());
+        let entries = entries.flatten().filter(|entry| !is_a_file(entry));
+        homes.extend(entries.map(|entry| entry.path()));
     }
     #[cfg(target_os = "linux")]
     if let Ok(accounts) = std::fs::read_to_string("/etc/passwd") {

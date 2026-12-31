@@ -5,7 +5,7 @@
 //! other account can write in (`model_copies::prepared_shared_private_dir`),
 //! shared by every process of this product that runs as that account.
 
-use super::program::{Change, Known, Program, Trace, Volume};
+use super::program::{Change, Known, Program, Trace, Volume, A_NUMBER_IS_ONE_FILES};
 use super::steps::{Patience, Step};
 use crate::owner_only_fs::{open_own_file_for_read, open_private_file};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ const NEW_LEDGER_FILE: &str = "ledger.json.new";
 /// after it.
 const UNREADABLE_LEDGER_FILE: &str = "ledger.json.unreadable";
 const LOCK_FILE: &str = "ledger.lock";
+/// Since when the upkeep waits after a loss, in seconds since the Unix epoch.
+/// It is beside the ledger, which may be lost again meanwhile.
+const LOSS_FILE: &str = "ledger.lost";
 /// Where the orders that change one file wait for each other.
 const STEPS_FILE: &str = "steps.lock";
 const LEDGER_VERSION: u32 = 1;
@@ -241,6 +244,7 @@ impl Entry {
         self.file_id == program.file_id
             && match (self.born, program.born()) {
                 (Some(then), Some(now)) => then == now,
+                _ if A_NUMBER_IS_ONE_FILES => self.device == program.known().device,
                 _ => self.is_named(&program.path) || is_marked(),
             }
     }
@@ -273,7 +277,10 @@ impl Entry {
     /// Whether the two entries are of one file, by what they say alone.
     fn is_of_the_same(&self, other: &Entry) -> bool {
         let made_at_two_moments = matches!((self.born, other.born), (Some(a), Some(b)) if a != b);
-        self.file_id == other.file_id && self.is_named(&other.path) && !made_at_two_moments
+        let is_its_number = A_NUMBER_IS_ONE_FILES && self.device == other.device;
+        self.file_id == other.file_id
+            && (is_its_number || self.is_named(&other.path))
+            && !made_at_two_moments
     }
 
     /// Takes over what an earlier entry of the same file says: never less
@@ -854,6 +861,26 @@ impl LedgerPlace {
         Ok(())
     }
 
+    /// Since when the upkeep waits after a loss, whatever was lost since.
+    pub(super) fn waits_since(&self) -> Option<u64> {
+        let file = open_own_file_for_read(&self.directory.join(LOSS_FILE)).ok()?;
+        let text = crate::regular_file::read_open(file, 64).ok()?;
+        std::str::from_utf8(&text).ok()?.trim().parse().ok()
+    }
+
+    /// Keeps that time, or, with none, removes it: the wait is over.
+    pub(super) fn wait_since(&self, since: Option<u64>) -> io::Result<()> {
+        if since.is_some() && self.waits_since() == since {
+            return Ok(());
+        }
+        removed(&self.directory.join(LOSS_FILE))?;
+        if let Some(since) = since {
+            let mut file = self.open(LOSS_FILE, true)?;
+            file.write_all(since.to_string().as_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Removes the ledger when nothing is locked any more, and the copies all
     /// of whose entries it held. The lock files and the directory stay: a
     /// process that waits for a lock holds that very file. On Windows an
@@ -871,6 +898,7 @@ impl LedgerPlace {
             return Ok(());
         }
         removed(&self.directory.join(NEW_LEDGER_FILE))?;
+        self.wait_since(None)?;
         let kept = self.copies_with_more();
         for copy in self.copies()? {
             if !kept.contains(&copy) {

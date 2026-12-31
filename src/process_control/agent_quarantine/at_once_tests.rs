@@ -7,7 +7,8 @@
 //! any lock, or it is as it was, and no entry is left.
 
 use super::engine::{
-    release_unconfirmed, run, Context, BUSY, FOR_WHOM_IS_NOT_KNOWN, RELEASED_MEANWHILE,
+    prepare_upkeep, release_unconfirmed, run, Context, BUSY, FOR_WHOM_IS_NOT_KNOWN,
+    RELEASED_MEANWHILE,
 };
 use super::ledger::{Entry, Fault, LedgerPlace, Told, NOT_KEPT};
 use super::program::{self, Change, State};
@@ -525,6 +526,8 @@ fn a_lock_that_was_asked_for_again_is_not_taken_back() {
 }
 
 /// An order that gives up on a file its agent held before: the hold stays.
+/// Only a mark that names the agents (not on Windows) can differ from it.
+#[cfg(unix)]
 #[test]
 fn an_order_that_gives_up_leaves_a_lock_that_was_there() {
     let bench = Bench::new();
@@ -741,6 +744,58 @@ fn start_another(place: &Place, task: &str, seed: u64) -> Child {
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("another process")
+}
+
+/// The upkeep picked a file, and another order releases it before its turn,
+/// and with it the last lock: the ledger is no more. Nothing went wrong.
+#[test]
+fn the_upkeep_finds_a_file_that_was_released_with_the_last_lock() {
+    let bench = Bench::new();
+    let place = &bench.place;
+    place.apply("ann", &["qtool"]);
+    let later = Place {
+        now: START + 100 * HOUR,
+        ..place.clone()
+    };
+    let report = later.plainly(|context| {
+        let order = prepare_upkeep(context, &|| Ok(Vec::new())).expect("it can be read");
+        place.revert_all();
+        order.expect("a file was locked").run_all(context)
+    });
+    went_well(&report);
+    assert_eq!(place.settled(&bench.was, "after it"), list(&[]));
+    // Where the ledger went, none that tells of a loss takes its place.
+    assert_eq!(place.ledger().file().exists(), cfg!(windows));
+    bench.ends_as_it_was();
+}
+
+/// A file that was elsewhere for a time, where the ledger followed it, and
+/// came back with its lock taken off: it has one entry all the same, and a
+/// release for one agent does not open it to the other.
+#[test]
+fn a_file_that_comes_back_has_one_entry() {
+    let bench = Bench::new();
+    let place = &bench.place;
+    place.apply("ann", &["qtool"]);
+    let folder = place.program(0).parent().expect("a folder").to_path_buf();
+    let elsewhere = folder.with_file_name("moved");
+    std::fs::rename(&folder, &elsewhere).expect("moved");
+    place.apply("ann", &["qtool"]);
+    std::fs::rename(&elsewhere, &folder).expect("back");
+    let program = program::open(&place.program(0)).expect("the program");
+    let change = place.entries()[0].change;
+    program
+        .release(change)
+        .expect("its user takes the lock off");
+    drop(program);
+    place.apply("bob", &["qother"]);
+    assert_eq!(
+        place.settled(&bench.was, "locked again"),
+        ["qtool", "qother"]
+    );
+    place.revert("bob", &["qother"]);
+    assert_eq!(place.settled(&bench.was, "for one"), ["qtool"]);
+    bench.ends_as_it_was();
 }
 
 /// Orders of every kind on one file from three processes.
@@ -1206,7 +1261,7 @@ impl Loss {
             #[cfg(unix)]
             Loss::NotAllowed => {
                 use std::os::unix::fs::PermissionsExt;
-                let nobody = std::fs::Permissions::from_mode(0);
+                let nobody = std::fs::Permissions::from_mode(0o000);
                 std::fs::set_permissions(&ledger, nobody).expect("closed");
             }
             _ => std::fs::remove_file(&ledger).expect("removed"),
