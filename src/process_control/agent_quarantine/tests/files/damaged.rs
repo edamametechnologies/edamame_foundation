@@ -263,7 +263,7 @@ fn losses_without_end_keep_no_lock_for_good() {
     machine.apply();
     let upkeep_at = |hours: u64| {
         machine.now.set(START + hours * HOUR);
-        if hours % 60 == 0 {
+        if hours.is_multiple_of(60) {
             std::fs::remove_file(machine.ledger().file()).unwrap();
         }
         upkeep_of(&machine, Ok(homes.clone()))

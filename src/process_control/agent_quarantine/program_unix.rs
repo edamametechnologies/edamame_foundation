@@ -257,27 +257,45 @@ pub(in super::super) fn by_number(path: &Path, known: &Known) -> ByNumber {
 /// built with musl, so the kernel is asked there without it.
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 fn born(file: &File) -> Option<u64> {
-    // SAFETY: a plain structure of numbers, for which zero is a value.
-    let mut told: libc::statx = unsafe { std::mem::zeroed() };
+    /// The kernel's `struct statx`, which `libc` does not have with musl: the
+    /// time a file was made is at byte 80 of 256, on every processor.
+    #[repr(C)]
+    struct Told {
+        mask: u32,
+        _before: [u32; 19],
+        seconds: i64,
+        nanoseconds: u32,
+        _after: [u32; 41],
+    }
+    const _: () = assert!(std::mem::size_of::<Told>() == 256);
+    const _: () = assert!(std::mem::offset_of!(Told, seconds) == 80);
+    const BORN: u32 = 0x800;
+    let mut told = Told {
+        mask: 0,
+        _before: [0; 19],
+        seconds: 0,
+        nanoseconds: 0,
+        _after: [0; 41],
+    };
     // SAFETY: the file is open, the name is empty and ends with a zero byte,
-    // and the kernel writes the one structure it is given.
+    // and the kernel writes at most the 256 bytes of the one structure.
     let done = unsafe {
         libc::syscall(
             libc::SYS_statx,
             file.as_raw_fd(),
             c"".as_ptr(),
             libc::AT_EMPTY_PATH,
-            libc::STATX_BTIME,
-            &mut told as *mut libc::statx,
+            BORN,
+            &mut told as *mut Told,
         )
     };
-    if done != 0 || told.stx_mask & libc::STATX_BTIME == 0 {
+    if done != 0 || told.mask & BORN == 0 {
         return None;
     }
-    let seconds = u64::try_from(told.stx_btime.tv_sec).ok()?;
+    let seconds = u64::try_from(told.seconds).ok()?;
     seconds
         .checked_mul(1_000_000_000)?
-        .checked_add(told.stx_btime.tv_nsec.into())
+        .checked_add(told.nanoseconds.into())
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "musl")))]

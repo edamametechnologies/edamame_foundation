@@ -1556,6 +1556,25 @@ mod files {
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     }
 
+    /// The text of the mark, whatever it says.
+    #[cfg(target_os = "linux")]
+    fn attribute_read(path: &Path) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut text = vec![0u8; 4096];
+        // SAFETY: two NUL-terminated strings and a buffer of the length given.
+        let read = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                c"user.edamame.agent-quarantine".as_ptr(),
+                text.as_mut_ptr().cast(),
+                text.len(),
+            )
+        };
+        text.truncate(usize::try_from(read).ok()?);
+        String::from_utf8(text).ok()
+    }
+
     /// A lock in force gets its mark and its entry back when one is lost.
     #[test]
     fn a_lost_mark_and_a_lost_entry_are_put_back() {

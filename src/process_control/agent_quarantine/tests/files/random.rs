@@ -643,6 +643,11 @@ pub(super) fn copied(from: &Path, to: &Path) {
         .status()
         .unwrap();
     assert!(done.success());
+    // The `cp` of BusyBox copies the mode and leaves the mark out.
+    #[cfg(target_os = "linux")]
+    if let (Some(text), None) = (attribute_read(from), attribute_read(to)) {
+        attribute_written(to, &text);
+    }
 }
 
 /// What an order works with here: the homes of both users are listed.
