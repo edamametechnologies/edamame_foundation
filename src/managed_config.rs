@@ -885,12 +885,27 @@ impl ManagedSecrets {
     }
 }
 
+/// What an error on the secrets file says: the field for an unknown or a
+/// duplicate one, the line and the column for a value of the wrong type.
+fn secrets_error_text(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    let names_a_field = ["unknown field", "duplicate field"]
+        .iter()
+        .any(|start| message.starts_with(start));
+    if !error.is_data() || names_a_field {
+        return message;
+    }
+    format!(
+        "a value of the wrong type (each one is a text, in quotes) at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}
+
 /// Parse and validate the secrets file content. Blank values are "not set".
 pub fn parse_managed_secrets(content: &str) -> Result<ManagedSecrets> {
-    let mut secrets: ManagedSecrets = serde_json::from_str(content).map_err(|e| {
-        // serde's message names the field and position, never the value.
-        anyhow!("not a valid secrets file: {}", e)
-    })?;
+    let mut secrets: ManagedSecrets = serde_json::from_str(content)
+        .map_err(|e| anyhow!("not a valid secrets file: {}", secrets_error_text(&e)))?;
     for (name, slot) in [
         ("hub_pin", &mut secrets.hub_pin),
         ("hub_enrollment_token", &mut secrets.hub_enrollment_token),
@@ -1498,6 +1513,26 @@ mod tests {
     fn invalid_secrets_error_never_echoes_the_value() {
         let err = parse_managed_secrets(r#"{"llm_api_key": "sk live secret"}"#).unwrap_err();
         assert!(!err.to_string().contains("secret"), "{}", err);
+    }
+
+    /// The error says where the file is wrong.
+    #[test]
+    fn a_secrets_file_error_gives_the_line_and_the_column() {
+        for text in [
+            r#"{"hub_pin": 271828}"#,
+            r#"{"hub_pin": ["271828"]}"#,
+            r#"{"hub_pin": "1", "llm_api_key": {"key": "271828"}}"#,
+            r#""271828""#,
+            "271828",
+            r#"{"hub_pin": "271828"#,
+            r#"{"hub_pin": "271828", "hub_pin": "271828"}"#,
+        ] {
+            let error = parse_managed_secrets(text).expect_err(text).to_string();
+            assert!(!error.contains("271828"), "{error}");
+            assert!(error.contains("line 1"), "{error}");
+        }
+        let typo = parse_managed_secrets(r#"{"hub_pim": "271828"}"#).expect_err("a typo");
+        assert!(typo.to_string().contains("hub_pim"), "{typo}");
     }
 
     #[test]
