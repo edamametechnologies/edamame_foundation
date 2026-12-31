@@ -48,6 +48,8 @@ pub mod agent_workspaces;
 #[cfg(feature = "monitoring")]
 pub mod ai_governance_detail;
 pub mod backend;
+/// The caller check's mode, as the params publish it and a policy pins it.
+pub mod caller_check_mode;
 pub mod cloud_model_fallback;
 #[cfg(feature = "monitoring")]
 pub mod consent_documents;
@@ -107,7 +109,6 @@ pub mod logger;
 /// (read from one handle that follows no link); refuses elsewhere.
 pub mod machine_scope;
 /// Managed (MDM) configuration: policy readers and the secrets file (2.0.2).
-#[cfg(feature = "monitoring")]
 pub mod managed_config;
 #[cfg(feature = "monitoring")]
 pub mod mcp_tool_integrity;

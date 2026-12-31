@@ -279,7 +279,7 @@ pub struct ManagedPolicy {
     pub lock_monitoring: bool,
     pub hide_ai_settings: bool,
     /// The local RPC caller check's mode, pinned.
-    pub caller_check_pin: Option<crate::vuln_detector_params::CallerCheckMode>,
+    pub caller_check_pin: Option<crate::caller_check_mode::CallerCheckMode>,
     /// The update channel, enforced while set. Unlike the other keys, an
     /// invalid value is kept (as `Unrecognized`) rather than dropped: it
     /// still manages the channel, on stable.
@@ -521,8 +521,8 @@ impl ManagedPolicy {
             .as_deref()
         {
             None => None,
-            Some("record") => Some(crate::vuln_detector_params::CallerCheckMode::Record),
-            Some("enforce") => Some(crate::vuln_detector_params::CallerCheckMode::Enforce),
+            Some("record") => Some(crate::caller_check_mode::CallerCheckMode::Record),
+            Some("enforce") => Some(crate::caller_check_mode::CallerCheckMode::Enforce),
             Some(other) => {
                 errors.push(format!(
                     "{}: '{}' is not one of record, enforce",
@@ -1126,7 +1126,7 @@ mod tests {
     /// else is an error and pins nothing.
     #[test]
     fn the_caller_check_pin_takes_record_or_enforce() {
-        use crate::vuln_detector_params::CallerCheckMode;
+        use crate::caller_check_mode::CallerCheckMode;
         for (text, expected) in [
             ("record", CallerCheckMode::Record),
             ("Enforce", CallerCheckMode::Enforce),
