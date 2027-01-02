@@ -317,6 +317,57 @@ fn read_settled(files: [&Path; 2], read: impl Fn() -> BuiltSession) -> BuiltSess
     }
 }
 
+// ---- Every document, for the reader of the folders an agent used ---------
+
+/// The folders under `home` that hold the conversations.
+pub(crate) fn conversation_folders(home: &Path) -> Vec<PathBuf> {
+    let Stores {
+        sessions,
+        mut task_roots,
+        ..
+    } = Stores::resolve(home);
+    task_roots.push(sessions);
+    task_roots
+}
+
+/// The documents under `home` that hold a conversation, sub-agents' included.
+pub(crate) fn conversation_documents(home: &Path) -> Vec<PathBuf> {
+    let stores = Stores::resolve(home);
+    let mut documents: Vec<PathBuf> = stores
+        .task_roots
+        .iter()
+        .flat_map(|root| task_documents(root))
+        .collect();
+    documents.extend(
+        super::walk_files_with_suffix(&stores.sessions, &[".messages.json"], 1)
+            .into_iter()
+            .filter(|path| path.parent() != Some(&stores.sessions)),
+    );
+    documents
+}
+
+/// The lines of one of them ([`CanonicalLines`]), and whether it was read
+/// whole. `None` when it cannot be opened. `histories` is one for a pass.
+pub(crate) fn conversation_lines(
+    document: &Path,
+    histories: &TaskHistories,
+) -> Option<(String, bool)> {
+    let created_at = datetime_from_secs(super::birthtime_secs(document));
+    let modified_at = datetime_from_secs(super::mtime_secs(document));
+    let is_task = document
+        .file_name()
+        .is_some_and(|name| name == TASK_DOCUMENT);
+    let (lines, end) = if is_task {
+        let (lines, _, _, end) = read_task_document(document, created_at, modified_at, histories)?;
+        (lines, end)
+    } else {
+        let read = read_session_document(document, modified_at)?;
+        (read.lines, read.end)
+    };
+    let whole = end.complete && !end.cut && !lines.is_truncated();
+    Some((lines.into_text(), whole))
+}
+
 // ---- Reading a document message by message ------------------------------
 
 /// What reading a document found besides its messages.
@@ -529,12 +580,19 @@ impl<'de> Visitor<'de> for Bounded<'_> {
 
 // ---- Sessions ------------------------------------------------------------
 
-fn read_session(
-    path: &Path,
-    home: &Path,
-    created_at: DateTime<Utc>,
-    modified_at: DateTime<Utc>,
-) -> BuiltSession {
+/// The conversation of a session's document, and what its manifest says.
+struct SessionDocument {
+    manifest: Value,
+    cwd: String,
+    started_at: Option<DateTime<Utc>>,
+    lines: CanonicalLines,
+    /// Messages that are not copies.
+    own_messages: usize,
+    end: DocumentEnd,
+}
+
+/// `None` when the document cannot be opened.
+fn read_session_document(path: &Path, modified_at: DateTime<Utc>) -> Option<SessionDocument> {
     let manifest =
         read_small_json(&manifest_path(path), MAX_MANIFEST_BYTES, false).unwrap_or_default();
     let text = |key: &str| manifest.get(key).and_then(Value::as_str).unwrap_or("");
@@ -558,10 +616,37 @@ fn read_session(
         wrapped_input_seen: false,
         own_messages: 0,
     };
-    let Ok(end) = read_document(path, &mut |message| reader.feed(message)) else {
+    let end = read_document(path, &mut |message| reader.feed(message)).ok()?;
+    let (lines, own_messages) = reader.finish(modified_at);
+    let cwd = cwd.to_string();
+    Some(SessionDocument {
+        manifest,
+        cwd,
+        started_at,
+        lines,
+        own_messages,
+        end,
+    })
+}
+
+fn read_session(
+    path: &Path,
+    home: &Path,
+    created_at: DateTime<Utc>,
+    modified_at: DateTime<Utc>,
+) -> BuiltSession {
+    let Some(document) = read_session_document(path, modified_at) else {
         return BuiltSession::unreadable();
     };
-    let (mut lines, own_messages) = reader.finish(modified_at);
+    let SessionDocument {
+        manifest,
+        cwd,
+        started_at,
+        mut lines,
+        own_messages,
+        end,
+    } = document;
+    let metadata = manifest.get("metadata");
     // A sub-agent's document, or a conversation taken over and not continued.
     if !matches!(end.agent.as_str(), "" | "lead") || lines.is_empty() || own_messages == 0 {
         return BuiltSession {
@@ -586,7 +671,7 @@ fn read_session(
             source_path: path,
             started_at: started_at.unwrap_or(created_at).min(modified_at),
             modified_at,
-            workspace_hint: cwd.to_string(),
+            workspace_hint: cwd,
             headless: manifest.get("interactive").and_then(Value::as_bool) == Some(false),
             lines,
         },
@@ -1008,6 +1093,23 @@ fn renamed(input: Value, names: &[(&str, &str)]) -> Value {
     Value::Object(object)
 }
 
+/// The extension writes a refused or failed call as a result like any other:
+/// its first words say so.
+fn says_it_did_not_run(content: Option<&Value>) -> bool {
+    const SAID: [&str; 4] = [
+        "The user denied this operation",
+        "The tool execution failed with the following error",
+        "is blocked by the .clineignore file settings",
+        "was not executed because",
+    ];
+    let text = match content {
+        Some(Value::String(text)) => text.clone(),
+        _ => text_blocks(content).into_iter().next().unwrap_or_default(),
+    };
+    let start: String = text.chars().take(400).collect();
+    SAID.iter().any(|said| start.contains(said))
+}
+
 /// The results of one `tool_result` block. A tool that ran several operations
 /// returns one entry for each (`{"query", "result", "error", "success"}`).
 fn absorb_results(block: &Value, at: Option<DateTime<Utc>>, lines: &mut CanonicalLines) {
@@ -1015,8 +1117,11 @@ fn absorb_results(block: &Value, at: Option<DateTime<Utc>>, lines: &mut Canonica
         .get("tool_use_id")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
     let content = block.get("content");
+    let failed = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| says_it_did_not_run(content));
     let operations: Vec<&Map<String, Value>> = blocks(content)
         .filter_map(Value::as_object)
         .filter(|entry| entry.contains_key("success") && entry.contains_key("query"))
@@ -1075,13 +1180,14 @@ enum UiEventKind {
     Other,
 }
 
-fn read_task(
+/// The conversation of a task's document, the directory it ran in and when it
+/// started. `None` when the document cannot be opened.
+fn read_task_document(
     path: &Path,
-    home: &Path,
     created_at: DateTime<Utc>,
     modified_at: DateTime<Utc>,
     histories: &TaskHistories,
-) -> BuiltSession {
+) -> Option<(CanonicalLines, String, DateTime<Utc>, DocumentEnd)> {
     let id = directory_name(path);
     let mut events: Vec<UiEvent> = Vec::new();
     let mut events_cut = false;
@@ -1117,14 +1223,27 @@ fn read_task(
         model,
         pending_text_calls: Vec::new(),
     };
-    let Ok(mut end) = read_document(path, &mut |message| reader.feed(&message)) else {
-        return BuiltSession::unreadable();
-    };
+    let mut end = read_document(path, &mut |message| reader.feed(&message)).ok()?;
     if let Ok(ui) = ui {
         end.complete &= ui.complete;
         end.cut |= ui.cut | events_cut;
     }
-    let (mut lines, cwd) = reader.finish();
+    let (lines, cwd) = reader.finish();
+    Some((lines, cwd, started_at, end))
+}
+
+fn read_task(
+    path: &Path,
+    home: &Path,
+    created_at: DateTime<Utc>,
+    modified_at: DateTime<Utc>,
+    histories: &TaskHistories,
+) -> BuiltSession {
+    let Some((mut lines, cwd, started_at, end)) =
+        read_task_document(path, created_at, modified_at, histories)
+    else {
+        return BuiltSession::unreadable();
+    };
     if lines.is_empty() {
         return BuiltSession {
             session: None,
@@ -1138,7 +1257,7 @@ fn read_task(
         home,
         CanonicalSession {
             agent_type: "cline",
-            session_key: id,
+            session_key: directory_name(path),
             title: String::new(),
             display_name: "Cline",
             source_path: path,
@@ -1166,7 +1285,7 @@ struct TaskEntry {
 /// The histories of the stores, each read once in a collection: a history
 /// lists every task the person ever ran.
 #[derive(Default)]
-struct TaskHistories(RefCell<HashMap<PathBuf, HashMap<String, TaskEntry>>>);
+pub(crate) struct TaskHistories(RefCell<HashMap<PathBuf, HashMap<String, TaskEntry>>>);
 
 impl TaskHistories {
     fn entry(&self, document: &Path, id: &str) -> TaskEntry {
@@ -1793,6 +1912,26 @@ mod tests {
         let task = store.join("tasks").join(id);
         write(&task.join(TASK_DOCUMENT), &task_conversation());
         write(&task.join(TASK_UI_DOCUMENT), &task_records());
+    }
+
+    /// A refused or failed call of the extension is a result without
+    /// `is_error`: its first words count. Where the field is there, it does.
+    #[test]
+    fn a_result_that_says_it_did_not_run_is_an_error() {
+        let is_error = |result: Value| {
+            let mut lines = CanonicalLines::new("", None);
+            absorb_results(&result, None, &mut lines);
+            lines.into_text().contains("\"is_error\":true")
+        };
+        let said = |text: &str| json!({"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": text}]});
+        assert!(is_error(said("The user denied this operation.")));
+        assert!(is_error(said(
+            "The tool execution failed with the following error:\n<error>\nx\n</error>"
+        )));
+        assert!(!is_error(said("export const a = 1;")));
+        let mut marked = said("The user denied this operation.");
+        marked["is_error"] = json!(false);
+        assert!(!is_error(marked));
     }
 
     #[test]

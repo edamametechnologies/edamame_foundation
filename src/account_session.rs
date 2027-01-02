@@ -376,7 +376,7 @@ pub(crate) fn decide_unix_account_home(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn account_record(uid: u32) -> Option<AccountRecord> {
+pub(crate) fn account_record(uid: u32) -> Option<AccountRecord> {
     use uzers::os::unix::UserExt;
     uzers::get_user_by_uid(uid).map(|user| AccountRecord {
         uid: user.uid(),

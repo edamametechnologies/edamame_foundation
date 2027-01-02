@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// order, which core bounds at 45 s (`AGENT_HELPER_UTILITY_TIMEOUT` in
 /// edamame_core's `helper_tx_utility.rs`, which asserts the headroom). A batch
 /// that outran that bound was lost whole, and the 2.0.2 macOS app then read
-/// the candidate files itself (fmba-3, 2026-09-29: Chrome `Cookies`, blocked
+/// the candidate files itself (lab-mac, 2026-09-29: Chrome `Cookies`, blocked
 /// by TCC App Data protection). Stopping at the budget returns what was
 /// measured in time and says that the rest was not
 /// ([`SecretContentScan::truncated`]).
@@ -25,6 +25,35 @@ use std::time::{Duration, Instant};
 /// Checked between files: the read of one file, capped at
 /// `secret_content_scan_max_bytes`, is not interrupted.
 pub const SECRET_CONTENT_SCAN_BUDGET: Duration = Duration::from_secs(25);
+
+/// The most bytes of the path list one scan request carries: about 40,000
+/// paths, more than [`SECRET_CONTENT_SCAN_BUDGET`] reads.
+const SCAN_REQUEST_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The path list of a scan request: the first of `paths`, as many as a request
+/// carries, as JSON, and whether that is all of them. What is left out was not
+/// scanned: the caller marks the answer [`SecretContentScan::truncated`].
+pub fn scan_request(paths: &[String]) -> serde_json::Result<(String, bool)> {
+    scan_request_within(paths, SCAN_REQUEST_MAX_BYTES)
+}
+
+fn scan_request_within(paths: &[String], max_bytes: usize) -> serde_json::Result<(String, bool)> {
+    let mut list = String::from("[");
+    for path in paths {
+        let path = serde_json::to_string(path)?;
+        // The comma before it and the bracket at the end.
+        if list.len() + path.len() + 2 > max_bytes {
+            list.push(']');
+            return Ok((list, false));
+        }
+        if list.len() > 1 {
+            list.push(',');
+        }
+        list.push_str(&path);
+    }
+    list.push(']');
+    Ok((list, true))
+}
 
 /// Result of one batched scan ([`scan_secret_like_files`]).
 ///
@@ -915,25 +944,17 @@ fn open_candidate_using(
     })
 }
 
-/// See the Unix variant.
+/// See the Unix variant. [`crate::regular_file::open`] shares everything (a
+/// build tool renames or removes the file meanwhile), refuses a pipe or a
+/// device by its kind once open, and tells it nothing of this process.
 #[cfg(target_os = "windows")]
 fn open_candidate_with(
     path: &str,
     _max_bytes: u64,
     between: impl FnOnce(),
 ) -> Result<OpenedCandidate, CandidateRefusal> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // FILE_SHARE_READ (0x1) | FILE_SHARE_WRITE (0x2) | FILE_SHARE_DELETE (0x4) = 0x7.
-    // We hard-code the literal here because the Win32 constants live in
-    // `windows::Win32::Storage::FileSystem` which would force pulling
-    // an extra cargo feature into the foundation Windows build for a
-    // value that has been stable since Windows NT 3.1.
-    const SHARE_RWD: u32 = 0x0000_0007;
     between();
-    fs::OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE_RWD)
-        .open(path)
+    crate::regular_file::open(std::path::Path::new(path), true)
         .map(|file| OpenedCandidate { file })
         .map_err(refusal)
 }
@@ -2201,7 +2222,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// FP-MAC-27 reproducer (kralizec, 2026-10-06): RocksDB's info `LOG` (here
+    /// FP-MAC-27 reproducer (lab-mac-2, 2026-10-06): RocksDB's info `LOG` (here
     /// Lightroom Classic's `<catalog>.lrcat-data/LOG`) prints the column
     /// family name, `[default]`, on its option lines. The `aws` signature
     /// used to count a bare `[default]` section as AWS credentials, and the
@@ -2223,6 +2244,24 @@ mod tests {
             .unwrap_or_default();
         assert!(!labels.iter().any(|l| l == "aws"), "{scan:?}");
         cleanup(&path);
+    }
+
+    /// A scan request carries the head of a list too long for it, whole paths
+    /// in their order, and says that it is not all of them.
+    #[test]
+    fn a_scan_request_is_bounded_and_says_what_it_left_out() {
+        let paths = ["/a \"b\"", "/c", "/d"].map(str::to_string);
+        let whole = serde_json::to_string(&paths).unwrap();
+        for max in 0..whole.len() + 2 {
+            let (list, all) = scan_request_within(&paths, max).unwrap();
+            let sent: Vec<String> = serde_json::from_str(&list).unwrap();
+            assert_eq!(sent, paths[..sent.len()], "{max}");
+            assert_eq!(all, sent.len() == paths.len(), "{max}");
+            assert!(list.len() <= max.max(2), "{max}: {list}");
+        }
+        assert_eq!(scan_request(&paths).unwrap(), (whole, true));
+        assert_eq!(scan_request(&[]).unwrap(), ("[]".to_string(), true));
+        const { assert!(SCAN_REQUEST_MAX_BYTES < crate::helper_tx::HELPER_REQUEST_MAX_BYTES) };
     }
 
     /// The other half: an AWS credentials file still labels `aws`, by its
@@ -3177,7 +3216,7 @@ mod tests {
     /// `network_command_like` heuristic. Before the CloudModel-tunable
     /// default, bare `https://` substring matched here and promoted the
     /// downstream `file_system_tampering` finding to HIGH on
-    /// `kralizec-3.local` 1.3.3.
+    /// `lab-mac-2.local` 1.3.3.
     #[test]
     fn url_in_git_error_log_does_not_trip_network_command_like() {
         let path = unique_path("git_error", ".log");
@@ -3384,6 +3423,13 @@ mod tests {
         cleanup(&remediation);
     }
 
+    /// A device answers an open as a file does: refused by its kind.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_device_is_not_a_candidate_on_windows() {
+        assert!(open_candidate(r"\\.\NUL", 1 << 20).is_err());
+    }
+
     /// FP-CI-1 Layer-2 regression guard (Windows only): while the secret
     /// content scanner has the file open via `open_candidate`,
     /// the file MUST remain renameable / unlinkable from the same process.
@@ -3400,7 +3446,6 @@ mod tests {
     #[test]
     fn open_for_read_does_not_block_rename_on_windows() {
         use std::io::Read;
-        use std::os::windows::fs::OpenOptionsExt;
 
         let path = unique_path("share_delete_probe", ".d");
         // A short, plausibly-build-artifact-shaped payload; 64-byte body
@@ -3413,11 +3458,9 @@ mod tests {
         // Open the file the way the scanner does -- this is the handle
         // that, with the WRONG share mode, would block the rename below
         // with `os error 32`.
-        let mut scanner_handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0x0000_0007) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-            .open(&path)
-            .expect("scanner open with SHARE_RWD must succeed");
+        let mut scanner_handle = open_candidate(&path, 1 << 20)
+            .unwrap_or_else(|refusal| panic!("the scanner's open: {refusal:?}"))
+            .file;
 
         // While the scanner handle is open, attempt the producer-side
         // atomic rename. Without FILE_SHARE_DELETE on the scanner handle

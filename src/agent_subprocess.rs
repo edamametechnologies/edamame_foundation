@@ -238,12 +238,14 @@ fn process_marks(
         return Vec::new();
     }
     let mut marks = vec![format!("{IMAGE_MARK}{image}")];
-    if title_runtimes.contains(&image) {
+    let runtime = vuln_detector_params::versioned_runtime(&image).unwrap_or(&image);
+    if title_runtimes.iter().any(|name| name == runtime) {
         let mut title = argv.join(" ").trim().to_ascii_lowercase();
         if title.is_empty() {
             title = name.trim().to_ascii_lowercase();
         }
-        if normalize_process_basename(&title) != image {
+        let titled = normalize_process_basename(&title);
+        if titled != image && titled != runtime {
             marks.push(format!("{TITLE_MARK}{title}"));
         }
         // The link npm makes for a package's program (`<prefix>/bin/<name>`,
@@ -615,36 +617,42 @@ pub fn build_subprocess_observations_on_host(
             continue;
         }
 
+        let sighting = || AgentSubprocessObservation {
+            agent_type: agent_type.clone(),
+            process_name: proc_base.clone(),
+            category: class.category.to_string(),
+            criticality,
+            process_path: input.process_path.clone(),
+            parent_process_name: input.parent_process_name.clone(),
+            parent_process_path: input.parent_process_path.clone(),
+            command: join_command(&input.command),
+            destination: input.destination.clone(),
+            pid: input.pid,
+            parent_pid: input.parent_pid,
+            source: input.source.clone(),
+            session_uid: input.session_uid.clone(),
+            count: 1,
+            first_seen: input.observed_at,
+            last_seen: input.observed_at,
+            owasp_refs: class.owasp_refs.to_string(),
+            finding_key: finding_key.clone(),
+        };
         acc.entry(key)
             .and_modify(|o| {
-                o.count += 1;
-                if input.observed_at < o.first_seen {
-                    o.first_seen = input.observed_at;
-                }
+                // The details are the newest run's: a process number and a
+                // command of an older run beside the newer one's time name a
+                // process that is gone.
                 if input.observed_at > o.last_seen {
-                    o.last_seen = input.observed_at;
+                    *o = AgentSubprocessObservation {
+                        count: o.count,
+                        first_seen: o.first_seen,
+                        ..sighting()
+                    };
                 }
+                o.count += 1;
+                o.first_seen = o.first_seen.min(input.observed_at);
             })
-            .or_insert_with(|| AgentSubprocessObservation {
-                agent_type: agent_type.clone(),
-                process_name: proc_base.clone(),
-                category: class.category.to_string(),
-                criticality,
-                process_path: input.process_path.clone(),
-                parent_process_name: input.parent_process_name.clone(),
-                parent_process_path: input.parent_process_path.clone(),
-                command: join_command(&input.command),
-                destination: input.destination.clone(),
-                pid: input.pid,
-                parent_pid: input.parent_pid,
-                source: input.source.clone(),
-                session_uid: input.session_uid.clone(),
-                count: 1,
-                first_seen: input.observed_at,
-                last_seen: input.observed_at,
-                owasp_refs: class.owasp_refs.to_string(),
-                finding_key,
-            });
+            .or_insert_with(sighting);
     }
 
     acc.into_values().collect()
@@ -970,6 +978,58 @@ mod tests {
         assert_eq!(agent_of("fim"), None);
     }
 
+    /// A runtime whose file carries its version (Fedora's `/usr/bin/node-22`)
+    /// is that runtime for the title and the script of its program.
+    #[test]
+    fn a_versioned_runtime_says_what_it_runs() {
+        let runtimes = ["node".to_string()];
+        for image in ["/usr/bin/node", "/usr/bin/node-22", "/usr/bin/node22"] {
+            let marks = |argv: &[&str]| {
+                let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+                process_marks("node", image, &argv, &runtimes)
+            };
+            assert!(marks(&["pi"]).contains(&"title:pi".to_string()), "{image}");
+            let script = marks(&["node", "/home/me/.npm-global/bin/pi"]);
+            assert!(script.contains(&"script:bin/pi".to_string()), "{image}");
+            assert!(!marks(&["node"])
+                .iter()
+                .any(|mark| mark.starts_with(TITLE_MARK)));
+        }
+        let other = process_marks("pi", "/usr/bin/nodemon-2", &["pi".to_string()], &runtimes);
+        assert_eq!(other, ["image:nodemon-2"]);
+    }
+
+    /// Two runs of a program are one row: it shows the newer run's process and
+    /// command, whichever of the two is read first.
+    #[test]
+    fn a_row_shows_its_newest_run() {
+        let now = chrono::Utc::now();
+        let run = |pid: u32, option: &str, minutes_ago: i64| SubprocessInput {
+            pid,
+            parent_pid: pid - 1,
+            command: vec!["ssh".to_string(), option.to_string()],
+            session_uid: Some(format!("uid-{pid}")),
+            observed_at: now - chrono::Duration::minutes(minutes_ago),
+            ..input("ssh", "/home/me/.cursor/x", Some("example.com:22"))
+        };
+        let older = run(200, "-v", 5);
+        let newer = run(300, "-q", 1);
+        for inputs in [
+            vec![older.clone(), newer.clone()],
+            vec![newer.clone(), older.clone()],
+        ] {
+            let rows = build_subprocess_observations(&inputs);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!((row.pid, row.parent_pid), (300, 299));
+            assert_eq!(row.command, "ssh -q");
+            assert_eq!(row.session_uid.as_deref(), Some("uid-300"));
+            assert_eq!(row.count, 2);
+            assert_eq!(row.first_seen, older.observed_at);
+            assert_eq!(row.last_seen, newer.observed_at);
+        }
+    }
+
     #[test]
     fn classify_known_and_unknown() {
         assert_eq!(
@@ -999,6 +1059,7 @@ mod tests {
             ("python2.7", "python"),
             ("perl5.34", "perl"),
             ("node22", "node"),
+            ("node-22", "node"),
         ] {
             let class = classify_subprocess(name).expect(name);
             assert_eq!(class.category, "interpreter", "{name}");

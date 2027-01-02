@@ -202,7 +202,7 @@ pub fn directories_from(base: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
 /// started from a user's session inherits an environment that user can set.
 /// `None` when the shell does not answer.
 #[cfg(target_os = "windows")]
-fn windows_program_data() -> Option<PathBuf> {
+pub fn windows_program_data() -> Option<PathBuf> {
     use windows::Win32::UI::Shell::FOLDERID_ProgramData;
     windows_known_folder(&FOLDERID_ProgramData, "The machine's ProgramData")
 }
@@ -274,7 +274,7 @@ fn prepare_copies_dir(dir: &Path) -> std::io::Result<()> {
 /// The machine directory of an elevated Windows process's copies.
 #[cfg(target_os = "windows")]
 mod windows_machine_dir {
-    use crate::machine_scope::{inspect, wide, Sid};
+    use crate::machine_scope::{hand_to_the_administrators, inspect, wide, Sid};
     use std::ffi::c_void;
     use std::io;
     use std::path::Path;
@@ -429,7 +429,10 @@ mod windows_machine_dir {
     /// An `EDAMAME` of SYSTEM or the Administrators that lets another account
     /// write (see [`SHARED_DIRECTORY`]) is not refused: that right is taken
     /// away, reading is left. What another account made in it at the place of
-    /// the first directory of ours is then set aside.
+    /// the first directory of ours is then set aside. One that the account of
+    /// one administrator owns is first made the Administrators' own; one of
+    /// any other account is refused: a handle opened by that account before
+    /// would still let it change the directory.
     pub(super) fn ensure(program_data: &Path, dir: &Path) -> io::Result<()> {
         let directories = super::directories_from(program_data, dir).ok_or_else(|| {
             io::Error::other(format!(
@@ -469,6 +472,12 @@ mod windows_machine_dir {
                 }
                 Err(e) => return Err(e),
             };
+            if index == SHARED_DIRECTORY
+                && !inspected.owner_trusted
+                && hand_to_the_administrators(path).is_ok()
+            {
+                inspected = inspect(path)?;
+            }
             inspected.require_owned(path, true)?;
             if index == SHARED_DIRECTORY && !inspected.dacl_admin_only {
                 ProtectedDescriptor::new(true)?.set_on(path)?;
@@ -587,6 +596,33 @@ mod windows_machine_dir {
         }
 
         #[test]
+        fn a_shared_folder_of_one_administrator_becomes_the_administrators() {
+            let Some((_folder, program_data)) = machine() else {
+                return;
+            };
+            let me = |name: &str| std::env::var(name).unwrap_or_default();
+            if me("USERNAME").is_empty() || me("USERNAME").ends_with('$') {
+                println!("SKIPPED: run by the system, not by an administrator's account");
+                return;
+            }
+            let shared = program_data.join("EDAMAME");
+            std::fs::create_dir(&shared).expect("the folder");
+            std::fs::write(shared.join("conf"), "kept").expect("a file in it");
+            let account = format!("{}\\{}", me("USERDOMAIN"), me("USERNAME"));
+            icacls(&shared, &["/setowner", &account]);
+            assert!(!inspect(&shared).expect("read").owner_trusted);
+
+            let own = shared.join("agent-quarantine");
+            ensure(&program_data, &own).expect("the folder is made its own");
+
+            let read = inspect(&shared).expect("read again");
+            assert!(read.dacl_admin_only && read.owner_trusted);
+            assert!(inspect(&own).expect("its own folder").owner_trusted);
+            let kept = std::fs::read_to_string(shared.join("conf"));
+            assert_eq!(kept.expect("still there"), "kept");
+        }
+
+        #[test]
         fn a_shared_folder_of_another_account_is_refused() {
             let Some((_folder, program_data)) = machine() else {
                 return;
@@ -645,6 +681,9 @@ async fn initialize_known_models() {
         lazy_static::initialize(&crate::agent_visibility_params::AGENT_VISIBILITY_PARAMS);
         lazy_static::initialize(&crate::threat_factory::THREATS);
         lazy_static::initialize(&flodbadd::sensitive_paths::SENSITIVE_PATHS);
+        // The capture's first session would start this one otherwise, on an
+        // executor thread. Its start puts the kept copy in force itself.
+        let _ = flodbadd::whitelists::shared_infrastructure_owners();
     })
     .await;
     if let Err(e) = started {
@@ -802,6 +841,7 @@ mod tests {
         embedded_on["session_binding_tool_call_platforms"] =
             serde_json::json!(["macos", "linux", "windows"]);
         embedded_on["destination_history"]["established_enabled"] = serde_json::Value::Bool(true);
+        embedded_on["credential_destinations"]["mode"] = serde_json::json!("on");
         let embedded_on = embedded_on.to_string();
         let mut published_off = shipped;
         published_off["date"] = serde_json::Value::String("December 31st 2099".into());
@@ -844,6 +884,7 @@ mod tests {
         assert!(params.transcript_write_trust_platforms.is_empty());
         assert!(params.session_binding_tool_call_platforms.is_empty());
         assert!(!params.destination_history.established_enabled);
+        assert_eq!(params.credential_destinations.mode.as_str(), "shadow");
 
         // The copy made the value known: a hold armed afterwards holds
         // nothing once the other params model is known too.
@@ -934,6 +975,35 @@ mod tests {
                 .find(later)
                 .unwrap_or_else(|| panic!("`{later}` in start_in"));
             assert!(at < found, "the hold is armed before `{later}`");
+        }
+    }
+
+    /// The models read from synchronous code start here, on a blocking
+    /// thread, not at their first reader: the shared-infrastructure owners'
+    /// first reader is the capture. Read from `initialize_known_models` in
+    /// this file's source (a model starts once per process, and another test
+    /// may have started it).
+    #[test]
+    fn the_models_start_on_a_blocking_thread() {
+        let source = include_str!("model_copies.rs").replace("\r\n", "\n");
+        let start = source
+            .find("async fn initialize_known_models(")
+            .expect("initialize_known_models");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let blocking = body
+            .split_once("spawn_blocking(|| {")
+            .and_then(|(_, rest)| rest.split_once("})"))
+            .map(|(inside, _)| inside)
+            .expect("a blocking thread");
+        for model in [
+            "vuln_detector_params::CVE_PARAMS",
+            "agent_visibility_params::AGENT_VISIBILITY_PARAMS",
+            "threat_factory::THREATS",
+            "sensitive_paths::SENSITIVE_PATHS",
+            "whitelists::shared_infrastructure_owners()",
+        ] {
+            assert!(blocking.contains(model), "`{model}`");
         }
     }
 

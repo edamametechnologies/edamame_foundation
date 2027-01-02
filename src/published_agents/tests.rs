@@ -377,3 +377,296 @@ fn a_quarantine_entry_counts_with_evidence_that_names_a_product() {
         assert!(!quarantine_entry_is_evidenced(&entry), "{entry:?}");
     }
 }
+
+fn places(common: &[&str]) -> PlatformFoldersJSON {
+    PlatformFoldersJSON {
+        common: list(common),
+        ..PlatformFoldersJSON::default()
+    }
+}
+
+/// A description of one settings file per given place, all in JSON.
+fn described(files: PlatformFoldersJSON) -> AgentConfigurationJSON {
+    AgentConfigurationJSON {
+        mcp_servers: vec![params::AgentMcpServersJSON {
+            files,
+            format: AgentSettingsFormat::Json,
+            key: list(&["mcpServers"]),
+        }],
+        instruction_roots: PlatformFoldersJSON::default(),
+        instruction_files: Vec::new(),
+    }
+}
+
+const MARKERS: [&str; 5] = [
+    ".example/bin/example",
+    ".config/example/state.json",
+    "Library/Application Support/Example/Local State",
+    "AppData/Roaming/Example/config.json",
+    ".example.json",
+];
+
+/// A place is read in the product's own folder, which one of its markers
+/// says, and nowhere else.
+#[test]
+fn a_place_is_in_the_folder_of_the_product() {
+    let markers = list(&MARKERS);
+    for place in [
+        ".example",
+        ".example/mcp.json",
+        ".example/bin/settings.toml",
+        ".example/profiles/*/mcp.json",
+        ".example/*/*/mcp.json",
+        ".config/example/mcp.json",
+        "Library/Application Support/Example/User/mcp.json",
+        "AppData/Roaming/Example/mcp.json",
+        ".example.json",
+    ] {
+        assert!(is_a_place_of("example", place, &markers), "{place}");
+    }
+    let long = format!(".example/{}", "a".repeat(200));
+    for place in [
+        // Not below the home, or not where it says.
+        "",
+        "/etc/example/mcp.json",
+        "~/.example/mcp.json",
+        "../other/.example/mcp.json",
+        ".example/../.other/mcp.json",
+        ".example/./mcp.json",
+        ".example//mcp.json",
+        ".example/",
+        "C:/Users/x/.example/mcp.json",
+        ".example\\mcp.json",
+        "$HOME/.example/mcp.json",
+        ".example/mcp.json:stream",
+        ".example/mcp.json.",
+        ".example/folder /mcp.json",
+        ".example/a\nb",
+        // Another folder than the product's.
+        "mcp.json",
+        ".example2/mcp.json",
+        ".config/mcp.json",
+        ".config/other/mcp.json",
+        ".local/share/example/mcp.json",
+        "Documents/example/mcp.json",
+        ".other/mcp.json",
+        ".aws/credentials",
+        // `*` is one whole folder, below the product's own.
+        "*/mcp.json",
+        ".config/*/mcp.json",
+        ".example/*",
+        ".example/**/mcp.json",
+        ".example/*.json",
+        ".example/mcp.jso?",
+        ".example/*/*/*/mcp.json",
+        // Longer than a place is.
+        ".example/a/b/c/d/e/f/g/h/i/j",
+        &long,
+    ] {
+        assert!(!is_a_place_of("example", place, &markers), "{place}");
+    }
+    assert!(!is_a_place_of("example", ".example/mcp.json", &[]));
+    // A folder another agent's instructions are in, whatever the markers say.
+    let claimed = list(&[".claude/local/example", ".cursor/example"]);
+    for place in [".claude/settings.json", ".cursor/mcp.json"] {
+        assert!(!is_a_place_of("example", place, &claimed), "{place}");
+    }
+}
+
+#[test]
+fn a_key_is_a_few_plain_names() {
+    use AgentSettingsFormat::{Json, Toml, Yaml};
+    for (format, key) in [
+        (Json, list(&["mcpServers"])),
+        (Json, list(&["tools", "mcp.servers", "my list"])),
+        (Toml, list(&["tools", "mcp_servers"])),
+        (Yaml, list(&["mcp-servers"])),
+    ] {
+        assert!(is_a_key(format, &key), "{format:?} {key:?}");
+    }
+    for (format, key) in [
+        (Json, list(&[])),
+        (Json, list(&["a", "b", "c", "d"])),
+        (Json, list(&[""])),
+        (Json, list(&["a\u{0}"])),
+        (Json, vec!["a".repeat(65)]),
+        (Toml, list(&["mcp.servers"])),
+        (Toml, list(&["a]"])),
+        (Yaml, list(&["a", "b"])),
+        (Yaml, list(&["a b"])),
+    ] {
+        assert!(!is_a_key(format, &key), "{format:?} {key:?}");
+    }
+}
+
+/// The forms a place has on the three systems: each is read where its list
+/// says, beside what is the same everywhere.
+#[test]
+fn a_description_is_judged_for_each_platform() {
+    let markers = list(&MARKERS);
+    let files = PlatformFoldersJSON {
+        common: list(&[".example/mcp.json"]),
+        macos: list(&["Library/Application Support/Example/mcp.json"]),
+        linux: list(&[".config/example/mcp.json"]),
+        windows: list(&["AppData/Roaming/Example/mcp.json", ".ssh/config"]),
+    };
+    let published = AgentConfigurationJSON {
+        instruction_roots: places(&[".example", "/etc"]),
+        instruction_files: vec![params::AgentInstructionFilesJSON {
+            places: places(&[".example/steering"]),
+            kind: AgentInstructionKind::Rule,
+        }],
+        ..described(files)
+    };
+    let none: &[&str] = &[];
+    for (platform, own, refused) in [
+        (
+            DesktopPlatform::Macos,
+            "Library/Application Support/Example/mcp.json",
+            none,
+        ),
+        (DesktopPlatform::Linux, ".config/example/mcp.json", none),
+        (
+            DesktopPlatform::Windows,
+            "AppData/Roaming/Example/mcp.json",
+            &[".ssh/config"],
+        ),
+    ] {
+        let judged = judged("example", &published, &markers, platform);
+        let read: Vec<&str> = judged
+            .mcp_servers
+            .iter()
+            .map(|list| list.place.as_str())
+            .collect();
+        assert_eq!(read, [".example/mcp.json", own]);
+        assert_eq!(judged.instruction_roots, [".example"]);
+        assert_eq!(
+            judged.instruction_files,
+            [(".example/steering".to_string(), AgentInstructionKind::Rule)]
+        );
+        assert_eq!(judged.refused_settings, refused);
+        assert_eq!(judged.refused_instructions, ["/etc"]);
+    }
+}
+
+/// A description past a bound is not read at all, and that is said once.
+#[test]
+fn a_description_of_a_thousand_entries_gives_nothing() {
+    let markers = list(&MARKERS);
+    let whole = Configuration {
+        refused_settings: vec![String::new()],
+        refused_instructions: vec![String::new()],
+        ..Configuration::default()
+    };
+    let thousand: Vec<String> = (0..1000).map(|n| format!(".example/{n}.json")).collect();
+    let thousand = PlatformFoldersJSON {
+        linux: thousand,
+        ..PlatformFoldersJSON::default()
+    };
+    let one = described(places(&[".example/mcp.json"]));
+    let many_lists = AgentConfigurationJSON {
+        mcp_servers: vec![one.mcp_servers[0].clone(); 1000],
+        ..one.clone()
+    };
+    let many_roots = AgentConfigurationJSON {
+        instruction_roots: thousand.clone(),
+        ..one.clone()
+    };
+    let many_documents = AgentConfigurationJSON {
+        instruction_files: vec![params::AgentInstructionFilesJSON {
+            places: thousand.clone(),
+            kind: AgentInstructionKind::Rule,
+        }],
+        ..one.clone()
+    };
+    for published in [described(thousand), many_lists, many_roots, many_documents] {
+        for platform in DesktopPlatform::ALL {
+            assert_eq!(judged("example", &published, &markers, platform), whole);
+        }
+    }
+    // A key that leads nowhere: its file is not read.
+    let mut without_a_key = one;
+    without_a_key.mcp_servers[0].key.clear();
+    let judged = judged("example", &without_a_key, &markers, DesktopPlatform::Linux);
+    assert!(judged.mcp_servers.is_empty());
+    assert_eq!(judged.refused_settings, [".example/mcp.json"]);
+}
+
+fn read_places(agents: serde_json::Value) -> AgentVisibilityParams {
+    let mut published: serde_json::Value =
+        serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("the embedded params");
+    published["agent_configuration_places"] = serde_json::json!({"agents": agents});
+    params_from_published_json(&published.to_string()).expect("the file is taken")
+}
+
+/// A file from before the key is taken. A format or a kind a later client
+/// knows takes the agent that has it out, and the file is still taken.
+#[test]
+fn what_cannot_be_read_of_the_places_leaves_the_rest() {
+    let mut before: serde_json::Value =
+        serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("the embedded params");
+    before
+        .as_object_mut()
+        .expect("an object")
+        .remove("agent_configuration_places");
+    let taken = params_from_published_json(&before.to_string()).expect("the file is taken");
+    assert!(taken.agent_configuration_places.is_empty());
+
+    let entry = |format: &str, kind: &str| {
+        let places = serde_json::json!({
+            "common": [".example/x"], "macos": [], "linux": [], "windows": []
+        });
+        serde_json::json!({
+            "mcp_servers": [{"files": places, "format": format, "key": ["mcpServers"]}],
+            "instruction_roots": places,
+            "instruction_files": [{"places": places, "kind": kind}],
+        })
+    };
+    let taken = read_places(serde_json::json!({
+        "example": entry("json", "rule"),
+        "another_format": entry("ini", "rule"),
+        "another_kind": entry("yaml", "melody"),
+    }));
+    let read: Vec<&String> = taken.agent_configuration_places.keys().collect();
+    assert_eq!(read, ["example"]);
+    let skipped: Vec<(&str, &str)> = taken
+        .skipped_entries
+        .iter()
+        .map(|entry| (entry.list.as_str(), entry.entry.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("agent_configuration_places.agents", "another_format"),
+            ("agent_configuration_places.agents", "another_kind"),
+        ]
+    );
+}
+
+/// What the embedded copy describes is read whole: nothing of it is refused,
+/// and only agents it names markers for are described.
+#[test]
+fn the_embedded_places_are_read_as_they_are() {
+    let embedded: serde_json::Value =
+        serde_json::from_str(&AGENT_VISIBILITY_PARAMS_DB).expect("the embedded params");
+    let described = embedded["agent_configuration_places"]["agents"]
+        .as_object()
+        .expect("the key is embedded");
+    let taken = params_from_published_json(&embedded.to_string()).expect("the file is taken");
+    for (agent_type, published) in &taken.agent_configuration_places {
+        let markers = &taken.agent_install_markers[agent_type];
+        for platform in DesktopPlatform::ALL {
+            let judged = judged(
+                agent_type,
+                published,
+                &markers.for_platform(platform),
+                platform,
+            );
+            assert!(
+                judged.refused_settings.is_empty() && judged.refused_instructions.is_empty(),
+                "{agent_type}: {judged:?}"
+            );
+        }
+    }
+    assert_eq!(described.len(), taken.agent_configuration_places.len());
+}

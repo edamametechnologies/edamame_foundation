@@ -1,6 +1,7 @@
 //! A ledger that was damaged: what can be read of it goes on, and what it
 //! named is told until somebody knows that it is free.
 
+use super::random::copied;
 use super::*;
 use crate::process_control::agent_quarantine::engine::{prepare_upkeep, DAMAGED_LEDGER};
 
@@ -38,7 +39,7 @@ fn others(report: &AgentQuarantineReport, path: &Path) -> Vec<(String, String)> 
 fn a_release_of_everything_says_what_a_damaged_ledger_may_still_name() {
     for damage in ["{ not json", "{\"version\": 9}", ""] {
         let (machine, program, image) = locked();
-        std::fs::write(machine.ledger().file(), damage).unwrap();
+        machine.ledger().lose(Some(damage));
         let copy = copy_of(&machine, "ledger.json.unreadable");
         for round in 0..3 {
             let report = machine.revert_all();
@@ -84,8 +85,9 @@ fn what_can_be_read_of_a_damaged_ledger_is_used() {
         };
         let another = |text: &str| text.replacen("\"version\": 1", "\"version\": 9", 1);
         type Damage<'a> = &'a dyn Fn(&str) -> String;
-        let damages: [(&str, Damage); 3] = [
+        let damages: [(&str, Damage); 4] = [
             ("cut", &cut),
+            ("cut, and the first file gone", &cut),
             ("a wrong entry", &wrong),
             ("another version", &another),
         ];
@@ -100,7 +102,10 @@ fn what_can_be_read_of_a_damaged_ledger_is_used() {
                 .unwrap();
             let text = machine.ledger_text();
             assert!(text.find("qtool-native").unwrap() < text.rfind("\"file_id\"").unwrap());
-            std::fs::write(machine.ledger().file(), damage(&text)).unwrap();
+            machine.ledger().lose(Some(&damage(&text)));
+            if what.ends_with("gone") {
+                std::fs::remove_file(machine.ledger().file()).unwrap();
+            }
             let report = order(&machine);
             assert_eq!(mode(&image), 0o711, "{what}: {report:?}");
             let released = report
@@ -121,30 +126,41 @@ fn what_can_be_read_of_a_damaged_ledger_is_used() {
     }
 }
 
-/// Where every entry could be read, nothing of the damaged one is missing: no
-/// row is left once they are released, and the copy goes.
+/// Where every entry of a ledger of an earlier version could be read, nothing
+/// of the damaged one is missing: no row is left once they are released, and
+/// the copy goes. One with a sum may have an entry that is not what was
+/// written: its copy is told until somebody removes it.
 #[test]
 fn a_damaged_ledger_all_of_which_was_read_leaves_nothing() {
-    let (machine, program, image) = locked();
-    let text = machine.ledger_text();
-    let at = text.find("\"homes\": [").unwrap() + "\"homes\": [".len();
-    std::fs::write(
-        machine.ledger().file(),
-        format!("{}7, {}", &text[..at], &text[at..]),
-    )
-    .unwrap();
-    // A lock first: it goes on with what was read.
-    let report = machine.ask_with(AgentQuarantineAction::Apply, &[&image]);
-    assert_eq!(report.count(QUARANTINE_LOCKED), 2, "{report:?}");
-    assert!(report.detail.contains("was put aside"), "{report:?}");
-    let copy = copy_of(&machine, "ledger.json.unreadable");
-    assert!(copy.exists());
-    let report = machine.revert_all();
-    assert_eq!(report.count(QUARANTINE_FAILED), 0, "{report:?}");
-    assert_eq!(report.count(QUARANTINE_OPEN), 2, "{report:?}");
-    assert_eq!((mode(&program), mode(&image)), (0o755, 0o711));
-    assert!(!copy.exists());
-    assert!(!machine.ledger().file().exists());
+    for has_a_sum in [false, true] {
+        let (machine, program, image) = locked();
+        let mut text = machine.ledger_text();
+        if !has_a_sum {
+            text = without_its_sum(&text);
+        }
+        machine
+            .ledger()
+            .lose(Some(&text.replacen("\"homes\": [", "\"homes\": [7, ", 1)));
+        // A lock first: it goes on with what was read.
+        let report = machine.ask_with(AgentQuarantineAction::Apply, &[&image]);
+        assert_eq!(report.count(QUARANTINE_LOCKED), 2, "{report:?}");
+        assert!(report.detail.contains("was put aside"), "{report:?}");
+        let copy = copy_of(&machine, "ledger.json.unreadable");
+        assert!(copy.exists());
+        let report = machine.revert_all();
+        let left = usize::from(has_a_sum);
+        assert_eq!(report.count(QUARANTINE_FAILED), left, "{report:?}");
+        assert_eq!(report.count(QUARANTINE_OPEN), 2, "{report:?}");
+        assert_eq!((mode(&program), mode(&image)), (0o755, 0o711));
+        assert_eq!(copy.exists(), has_a_sum);
+        assert!(!machine.ledger().files().iter().any(|file| file.exists()));
+    }
+}
+
+/// The text an earlier version writes.
+fn without_its_sum(text: &str) -> String {
+    let (text, _) = text.split_once(",\n  \"sum\": ").expect("its sum");
+    format!("{text}\n}}")
 }
 
 /// A second ledger that is damaged takes the place of no copy, and the same
@@ -155,7 +171,7 @@ fn each_damaged_ledger_has_a_copy_of_its_own() {
     machine.apply();
     let damages = ["{ one", "{ two", "{ one"];
     for damage in damages {
-        std::fs::write(machine.ledger().file(), damage).unwrap();
+        machine.ledger().lose(Some(damage));
         machine.apply();
     }
     let read = |name: &str| std::fs::read_to_string(copy_of(&machine, name));
@@ -204,11 +220,8 @@ fn after_a_loss_the_upkeep_looks_in_every_home() {
         machine.apply();
         assert_eq!((mode(&anns), mode(&bobs)), (0o644, 0o644));
         let text = machine.ledger_text();
-        std::fs::write(
-            machine.ledger().file(),
-            &text[..text.rfind("\"key\"").unwrap()],
-        )
-        .unwrap();
+        let left = &text[..text.rfind("\"key\"").unwrap()];
+        machine.ledger().lose(Some(left));
         let loss = || machine.ledger().read().0.loss;
         let at = |hours: u64| machine.now.set(START + hours * HOUR);
         let homes = vec![machine.home(), bobs_home.clone()];
@@ -252,6 +265,35 @@ fn after_a_loss_the_upkeep_looks_in_every_home() {
     }
 }
 
+/// A ledger that is lost while the upkeep is at work, and written again by an
+/// order of another agent: the upkeep began with a whole one, and what it
+/// finds in no entry now was not given its time. The next one gives it, and
+/// releases what nobody asked for since.
+#[test]
+fn a_ledger_lost_and_written_again_during_an_upkeep_opens_nothing() {
+    for damage in [None, Some("{ not json")] {
+        let machine = Machine::new();
+        let program = machine.version("1.0.0");
+        machine.apply();
+        let upkeep = machine.with(|context| {
+            let order = prepare_upkeep(context, &|| Ok((context.homes)()));
+            order.ok().flatten().expect("an order")
+        });
+        machine.ledger().lose(damage);
+        let mut another = machine.request(AgentQuarantineAction::Revert);
+        another.agents = list(&["other"]);
+        machine.with(|context| run(&another, context));
+        assert!(machine.ledger().read().0.loss.is_some(), "{damage:?}");
+        let report = machine.with(|context| upkeep.run_all(context));
+        assert_eq!(mode(&program), 0o644, "{damage:?}: {report:?}");
+        for (hours, expected) in [(1, 0o644), (72, 0o644), (73, 0o755)] {
+            machine.now.set(START + hours * HOUR);
+            let report = machine.upkeep();
+            assert_eq!(mode(&program), expected, "{damage:?}, {hours}: {report:?}");
+        }
+    }
+}
+
 /// A ledger that is lost again while the upkeep waits: those who asked again
 /// since the first loss have their time, and all of it ends. A loss after
 /// that has a time of its own.
@@ -264,7 +306,7 @@ fn losses_without_end_keep_no_lock_for_good() {
     let upkeep_at = |hours: u64| {
         machine.now.set(START + hours * HOUR);
         if hours.is_multiple_of(60) {
-            std::fs::remove_file(machine.ledger().file()).unwrap();
+            machine.ledger().lose(None);
         }
         upkeep_of(&machine, Ok(homes.clone()))
     };
@@ -282,4 +324,42 @@ fn losses_without_end_keep_no_lock_for_good() {
     }
     assert!(upkeep_at(253));
     assert_eq!(mode(&program), 0o755);
+}
+
+/// Two records say what a locked file had: the ledger, and the mark on the
+/// file. Each of them alone gives it back, to the file and to a copy a user
+/// made of it. With both gone the file is told as not runnable, and nothing
+/// is made up.
+#[test]
+fn a_file_is_given_back_what_it_had_while_one_of_two_records_is_left() {
+    for (loses_the_ledger, loses_the_mark) in [(true, false), (false, true), (true, true)] {
+        let about = format!("the ledger lost: {loses_the_ledger}, the mark: {loses_the_mark}");
+        let machine = Machine::new();
+        let program = machine.version("1.0.0");
+        let places = entry(
+            &["~/.local/share/qtool/versions/*"],
+            &["qtool"],
+            &["/share/qtool/versions/"],
+        );
+        machine.add_plan("qtool", vec![places]);
+        machine.apply();
+        if loses_the_ledger {
+            machine.ledger().lose(None);
+        }
+        if loses_the_mark {
+            attribute_removed(&program);
+        }
+        machine.apply();
+        let copy = program.with_file_name("copy");
+        copied(&program, &copy);
+        let report = machine.revert_all();
+        let had = if loses_the_ledger && loses_the_mark {
+            0o644
+        } else {
+            0o755
+        };
+        let modes = (mode(&program), mode(&copy));
+        assert_eq!(modes, (had, had), "{about}: {report:?}");
+        assert_eq!((mark(&program), mark(&copy)), (None, None), "{about}");
+    }
 }

@@ -123,6 +123,9 @@ const MAX_ABSENT: usize = 1024;
 
 struct LruCache {
     map: HashMap<String, Entry>,
+    /// The key each file's entry is under. The key of a file changes with it,
+    /// and what was kept under the one before can never be served again.
+    by_file: HashMap<String, String>,
     /// Files read and found to hold no session (a sub-agent's document, a
     /// conversation taken over and never continued), by cache key, and when:
     /// each is read again when it changes, as a session is.
@@ -139,6 +142,7 @@ impl LruCache {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            by_file: HashMap::new(),
             absent: HashMap::new(),
             order: BTreeMap::new(),
             total_bytes: 0,
@@ -189,15 +193,19 @@ impl LruCache {
         bytes: usize,
         mtime_nanos: u128,
     ) {
+        // The file as it was before: a session that is being written would
+        // otherwise fill the budget with its own earlier states, and push out
+        // the files that did not change.
+        let file = file_of(&key).to_string();
+        if let Some(before) = self.by_file.get(&file).cloned() {
+            self.remove(&before);
+        }
         // A single entry larger than the whole budget is not cached: caching it
         // would evict the entire working set to make room for one outlier.
         if bytes > self.capacity_bytes {
             return;
         }
-        if let Some(old) = self.map.remove(&key) {
-            self.order.remove(&old.order_key);
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
+        self.by_file.insert(file, key.clone());
         let order_key = (mtime_nanos, self.next_tick());
         self.order.insert(order_key, key.clone());
         self.total_bytes = self.total_bytes.saturating_add(bytes);
@@ -215,13 +223,25 @@ impl LruCache {
                 Some(order_key) => order_key,
                 None => break,
             };
-            if let Some(victim) = self.order.remove(&oldest) {
-                if let Some(entry) = self.map.remove(&victim) {
-                    self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-                }
+            match self.order.get(&oldest).cloned() {
+                Some(victim) => self.remove(&victim),
+                None => break,
             }
         }
     }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.map.remove(key) {
+            self.order.remove(&entry.order_key);
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            self.by_file.remove(file_of(key));
+        }
+    }
+}
+
+/// The file a cache key is of: the keys start with it.
+fn file_of(key: &str) -> &str {
+    key.split('\u{1f}').next().unwrap_or(key)
 }
 
 static CACHE: Lazy<CustomMutex<LruCache>> = Lazy::new(|| CustomMutex::new(LruCache::new()));
@@ -730,6 +750,32 @@ mod tests {
         assert_eq!(cache.map.len(), 1);
         assert_eq!(cache.order.len(), 1);
         assert_eq!(cache.total_bytes, 10 + ENTRY_OVERHEAD_BYTES);
+    }
+
+    /// A session that is being written is read again at each change: only its
+    /// last state is kept, and the other files stay.
+    #[test]
+    fn the_earlier_states_of_a_file_are_not_kept() {
+        let mut cache = LruCache::new();
+        let bytes = 10 + ENTRY_OVERHEAD_BYTES;
+        cache.capacity_bytes = 3 * bytes;
+        let session = Arc::new(session_with_user(&"y".repeat(10)));
+        let key = |file: &str, mtime: u128| cache_key(Path::new(file), mtime, 1, true, "");
+        cache.insert(key("/s/old.jsonl", 1), session.clone(), bytes, 1);
+        for mtime in 10..30 {
+            cache.insert(key("/s/live.jsonl", mtime), session.clone(), bytes, mtime);
+        }
+        assert_eq!(cache.total_bytes, 2 * bytes);
+        assert!(cache.get(&key("/s/live.jsonl", 28)).is_none());
+        assert!(cache.get(&key("/s/live.jsonl", 29)).is_some());
+        assert!(cache.get(&key("/s/old.jsonl", 1)).is_some());
+        assert_eq!((cache.order.len(), cache.by_file.len()), (2, 2));
+
+        // It outgrew the budget: its last state is not kept either.
+        let whole = 4 * bytes;
+        cache.insert(key("/s/live.jsonl", 40), session, whole, 40);
+        assert_eq!(cache.total_bytes, bytes);
+        assert_eq!(cache.by_file.len(), 1);
     }
 
     /// The usage-bearing text the economics are parsed from (a `.jsonl`

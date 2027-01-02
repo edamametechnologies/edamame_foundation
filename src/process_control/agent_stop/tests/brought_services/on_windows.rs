@@ -190,8 +190,8 @@ fn a_service_is_started_named_and_stopped_by_the_service_manager() {
     let rules = installed.rules(PLACE);
     let service = installed.read();
     assert_eq!(
-        (service.state, service.pid, service.alone, service.automatic),
-        (ServiceState::Stopped, None, true, true)
+        (service.state, service.pid, service.alone, service.starts),
+        (ServiceState::Stopped, None, true, Starts::WithTheMachine)
     );
     assert!(installed.is_its_program(service.program.as_deref().expect("its program")));
     // Stopped: there is nothing to name, nor to stop.
@@ -222,7 +222,7 @@ fn a_service_is_started_named_and_stopped_by_the_service_manager() {
         assert!(!System.running(started.pid, started.start_ms));
         assert_eq!(installed.read().state, ServiceState::Stopped);
         // It comes back with the machine: its start type is as it was.
-        assert!(installed.read().automatic);
+        assert_eq!(installed.read().starts, Starts::WithTheMachine);
     }
 }
 

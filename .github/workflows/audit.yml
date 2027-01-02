@@ -8,7 +8,7 @@ on:
     branches: ["*"]
     paths:
       - 'Cargo.toml'
-      - 'Cargo.lock'
+      - '**/Cargo.lock'
       - 'deny.toml'
       - '**/pubspec.lock'
       - '**/Package.resolved'
@@ -23,7 +23,7 @@ on:
       - 'main'
     paths:
       - 'Cargo.toml'
-      - 'Cargo.lock'
+      - '**/Cargo.lock'
       - 'deny.toml'
       - '**/pubspec.lock'
       - '**/Package.resolved'
@@ -191,24 +191,24 @@ jobs:
           fi
           echo "OK: deny.toml is in sync with canonical source."
 
-      # The lockfiles that are not Rust (pub, SwiftPM, pip, npm, Gradle):
-      # cargo-deny reads Cargo.lock only. The gate and the list of accepted
+      # The lockfiles cargo-deny does not read: pub, SwiftPM, pip, npm, Gradle,
+      # and a Cargo.lock below the root. The gate and the lists of accepted
       # advisories are the canonical ones checked out above.
       - name: Install osv-scanner
         env:
-          OSV_SCANNER_VERSION: "2.8.1"
+          OSV_SCANNER_VERSION: "v2.8.1"
           OSV_SCANNER_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
         run: |
           set -euo pipefail
           bin="$RUNNER_TEMP/osv-bin"
           mkdir -p "$bin"
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$bin/osv-scanner" \
-            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
           echo "${OSV_SCANNER_SHA256}  $bin/osv-scanner" | sha256sum -c -
           chmod +x "$bin/osv-scanner"
           echo "$bin" >> "$GITHUB_PATH"
 
-      - name: No Critical or High advisory in the lockfiles that are not Rust
+      - name: No Critical or High advisory in the lockfiles cargo-deny does not read
         run: python3 edamame_supply_chain/ci/lockfile_audit.py repo
 
       - name: EDAMAME Posture vulnerability gate

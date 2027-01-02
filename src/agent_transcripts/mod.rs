@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-mod canonical;
+pub(crate) mod canonical;
 /// The shell calls read when a transcript grows.
 pub mod capture;
 pub mod capture_wire;
@@ -32,7 +32,7 @@ pub mod codex;
 pub mod craft;
 pub mod cursor;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-mod database;
+pub(crate) mod database;
 pub mod hermes;
 pub mod launch;
 pub mod openclaw;
@@ -1018,8 +1018,12 @@ const SESSION_HEAD_BYTES: u64 = 1024 * 1024;
 /// the human's request, as scope the agent granted itself. Same memory bound
 /// as [`read_transcript_capped`].
 pub(crate) fn read_transcript_for_session(path: &Path) -> std::io::Result<String> {
+    read_open_transcript_for_session(crate::regular_file::open(path, true)?)
+}
+
+/// [`read_transcript_for_session`], of a file that is open.
+pub(crate) fn read_open_transcript_for_session(mut file: std::fs::File) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = crate::regular_file::open(path, true)?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len <= MAX_TRANSCRIPT_BYTES {
         let mut buf = Vec::new();

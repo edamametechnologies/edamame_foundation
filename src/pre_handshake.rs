@@ -1162,6 +1162,9 @@ mod tests {
         }
         let warnings = Arc::new(AtomicU64::new(0));
         let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
+        // A second one alive: tracing then asks each subscriber about a line
+        // that another thread reaches first, not that thread alone.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let refills = tracing::subscriber::with_default(subscriber, || {
             let count = PreHandshakeCount::new("test server", 2);
             let mut held: Vec<PreHandshakePlace> =

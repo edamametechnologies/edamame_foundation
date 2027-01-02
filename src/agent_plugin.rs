@@ -206,15 +206,17 @@ pub fn embedded_icon_payload(agent_type: &str) -> Option<(String, String)> {
         "cline" => return Some(svg_icon(CLINE_ICON_SVG)),
         "paseo" => return Some(svg_icon(PASEO_ICON_SVG)),
         "pi" => return Some(svg_icon(PI_ICON_SVG)),
+        "grok" => return Some(svg_icon(GROK_ICON_SVG)),
         _ => return None,
     };
     Some((base64.to_string(), mime.to_string()))
 }
 
-// Drawn for EDAMAME: none of the three copies the product's own logo.
+// Drawn for EDAMAME: none of the four copies the product's own logo.
 const CLINE_ICON_SVG: &str = include_str!("../supported_agents/cline/icon.svg");
 const PASEO_ICON_SVG: &str = include_str!("../supported_agents/paseo/icon.svg");
 const PI_ICON_SVG: &str = include_str!("../supported_agents/pi/icon.svg");
+const GROK_ICON_SVG: &str = include_str!("../supported_agents/grok/icon.svg");
 
 fn svg_icon(source: &str) -> (String, String) {
     (
@@ -369,7 +371,7 @@ mod tests {
                 "{agent} payload must be a JPEG"
             );
         }
-        for agent in ["codex", "hermes", "cline", "paseo", "pi"] {
+        for agent in ["codex", "hermes", "cline", "paseo", "pi", "grok"] {
             let (b64, mime) =
                 embedded_icon_payload(agent).unwrap_or_else(|| panic!("{agent} icon missing"));
             assert_eq!(mime, "image/svg+xml", "{agent} must be svg");
@@ -383,6 +385,15 @@ mod tests {
             embedded_icon_payload("not_an_agent").is_none(),
             "unknown agent must have no embedded payload"
         );
+        // An agent this build knows only from its published files is listed
+        // like the others, so it needs one too.
+        for entry in list_agent_registry() {
+            assert!(
+                embedded_icon_payload(&entry.agent_type).is_some(),
+                "{} is listed without an embedded icon",
+                entry.agent_type
+            );
+        }
     }
 
     #[test]

@@ -36,11 +36,40 @@ pub async fn run_cli(
     personate: bool,
     timeout_opt: Option<u64>,
 ) -> Result<String> {
+    run_command(cmd, username, personate, timeout_opt, CommandOf::Edamame).await
+}
+
+/// [`run_cli`] for a command the customer wrote (a business rule): on Windows
+/// it finds every PowerShell module installed on the machine.
+pub async fn run_customer_cli(
+    cmd: &str,
+    username: &str,
+    personate: bool,
+    timeout_opt: Option<u64>,
+) -> Result<String> {
+    run_command(cmd, username, personate, timeout_opt, CommandOf::Customer).await
+}
+
+/// Who wrote a command. Ours use only the PowerShell modules that come with
+/// Windows; a customer's may use any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandOf {
+    Edamame,
+    Customer,
+}
+
+async fn run_command(
+    cmd: &str,
+    username: &str,
+    personate: bool,
+    timeout_opt: Option<u64>,
+    of: CommandOf,
+) -> Result<String> {
     // Verify platform support
     check_platform_support()?;
 
     let (code, stdout, stderr) = if cfg!(target_os = "windows") {
-        run_windows_ps(cmd, username, personate, timeout_opt).await?
+        run_windows_ps(cmd, username, personate, timeout_opt, of).await?
     } else {
         run_unix_command(cmd, username, personate, timeout_opt).await?
     };
@@ -183,6 +212,7 @@ async fn run_windows_ps(
     username: &str,
     personate: bool,
     timeout_opt: Option<u64>,
+    of: CommandOf,
 ) -> Result<(i32, String, String)> {
     #[cfg(target_os = "windows")]
     {
@@ -204,6 +234,8 @@ async fn run_windows_ps(
 
             script.push_str(&build_windows_env_block(username, &context));
             script.push('\n');
+        } else {
+            script.push_str(modules_line(of));
         }
         script.push_str(cmd);
 
@@ -287,7 +319,7 @@ async fn run_windows_ps(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (cmd, username, personate, timeout_opt);
+        let _ = (cmd, username, personate, timeout_opt, of);
         Err(anyhow!(
             "run_windows_ps invoked on non-Windows platform: {}",
             std::env::consts::OS
@@ -841,6 +873,23 @@ pub const PERSONATED_WINDOWS_SCRIPT_VARIABLES: [&str; 4] = [
     "EdamameUserLocalAppData",
 ];
 
+/// Limits module autoload to the modules that ship with this PowerShell.
+///
+/// Without it the first cmdlet of a process looks through every module folder
+/// of the machine. On GitHub's Windows on ARM machines (some 250 of them, and
+/// no index kept) that took 50 to 65 seconds for each check, over the
+/// deadline of 30: no check answered. With it, 1 to 4 seconds.
+const SYSTEM_MODULES_ONLY: &str = "$env:PSModulePath = \"$PSHOME\\Modules\"\n";
+
+/// What comes before a command that runs in the service's own account.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn modules_line(of: CommandOf) -> &'static str {
+    match of {
+        CommandOf::Edamame => SYSTEM_MODULES_ONLY,
+        CommandOf::Customer => "",
+    }
+}
+
 /// The preamble of a personated Windows check. The check runs in the
 /// service's own environment; the account's name and folders reach it only
 /// as the script variables of `PERSONATED_WINDOWS_SCRIPT_VARIABLES`, as
@@ -860,8 +909,9 @@ fn build_windows_env_block(username: &str, context: &WindowsUserContext) -> Stri
             "$EdamameUserProfile = '{home_dir}'\n",
             "$EdamameUserAppData = '{app_data}'\n",
             "$EdamameUserLocalAppData = '{local_app_data}'\n",
-            "$env:PSModulePath = \"$PSHOME\\Modules\"\n",
+            "{modules}",
         ),
+        modules = SYSTEM_MODULES_ONLY,
         username = escape_pwsh_single_quoted(username),
         home_dir = escape_pwsh_single_quoted(&home_dir),
         app_data = escape_pwsh_single_quoted(&app_data),
@@ -900,7 +950,7 @@ pub(crate) fn is_valid_unix_username(username: &str) -> bool {
 /// Homes the user database gave for an account, kept for the process's
 /// life (2.0.8). Every personated order used to spawn `/bin/sh` with two
 /// pipes just to read it again, a burst of descriptors at each threat-check
-/// round that the helper could not afford at a wake (EMFILE on fmba-3, where
+/// round that the helper could not afford at a wake (EMFILE on lab-mac, where
 /// the lookup itself then failed). A lookup that fails is not kept and is
 /// tried again by the next order, nor is the default `/Users/<name>` /
 /// `/home/<name>` used for an account the database did not answer for: a
@@ -2139,6 +2189,31 @@ Add-Type -Namespace EdamameWin -Name Kernel -MemberDefinition '[System.Runtime.I
         assert_eq!(
             fields[names.len() + 2],
             context.local_app_data.to_string_lossy()
+        );
+    }
+
+    /// A check of ours loads the modules of this PowerShell only; a
+    /// customer's command finds every module of the machine.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn only_a_customer_command_finds_every_module() {
+        let script = "Write-Output ($env:PSModulePath -eq (Join-Path $PSHOME 'Modules'))";
+        let ours = run_cli(script, "", false, Some(120)).await.unwrap();
+        assert_eq!(ours, "True");
+        let customers = run_customer_cli(script, "", false, Some(120)).await;
+        assert_eq!(customers.unwrap(), "False");
+        // The modules of the published checks are among them.
+        let registry = "(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion').CurrentBuild";
+        assert_ne!(run_cli(registry, "", false, Some(120)).await.unwrap(), "");
+    }
+
+    #[test]
+    fn the_modules_line_is_for_our_own_commands() {
+        assert_eq!(modules_line(CommandOf::Edamame), SYSTEM_MODULES_ONLY);
+        assert_eq!(modules_line(CommandOf::Customer), "");
+        assert_eq!(
+            SYSTEM_MODULES_ONLY,
+            "$env:PSModulePath = \"$PSHOME\\Modules\"\n"
         );
     }
 

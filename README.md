@@ -15,6 +15,7 @@ This library follows a modular design, organized into several functional categor
 - **version.rs** - Version management and comparison utilities
 - **runtime.rs** - Async runtime management and task handling
 - **logger.rs** - Structured logging facilities with memory buffering
+- **native_crash.rs** - Windows: crashes of our programs in native code, reported at the next start from the Application log
 
 Thread-safe read-write locks with deadlock detection are provided by the separate `undeadlock` crate, not a foundation module.
 

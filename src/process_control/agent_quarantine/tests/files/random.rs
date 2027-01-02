@@ -23,6 +23,9 @@ struct Followed {
     /// A copy of a locked file without the mark: nothing says that it is
     /// locked.
     is_lost: bool,
+    /// Its owner took the mark off while it was locked: only the ledger says
+    /// that it is.
+    has_no_mark: bool,
 }
 
 /// Whose program a file is.
@@ -64,6 +67,51 @@ struct World {
     at_once: bool,
     /// The order after this many changes ends with its process.
     ends_after: Cell<Option<usize>>,
+    /// The ledger is lost inside the next order.
+    loss: Cell<Option<Loss>>,
+    /// It was lost once: a file is found by its mark then, or by nothing.
+    has_lost: Cell<bool>,
+    /// Without it, a file that left its folder is not found.
+    finds_by_number: bool,
+}
+
+/// How the ledger is lost, and when.
+#[derive(Clone, Copy, Debug)]
+struct Loss {
+    /// It is removed, cut, or made unreadable.
+    how: usize,
+    /// How much is left of it, in hundredths.
+    left: usize,
+    /// Before this change of a file, or before this file is opened.
+    after: usize,
+    on_a_change: bool,
+    /// Which of its two files; both when there is no such one.
+    file: usize,
+}
+
+impl Loss {
+    /// Whether there was one to lose, and no file of it is whole now.
+    fn comes(&self, place: &LedgerPlace) -> bool {
+        let mut had_one = false;
+        for (number, file) in place.files().iter().enumerate() {
+            let Ok(mut text) = std::fs::read(file) else {
+                continue;
+            };
+            had_one = true;
+            if self.file < 2 && self.file != number {
+                continue;
+            }
+            match self.how {
+                0 => drop(std::fs::remove_file(file)),
+                1 => {
+                    text.truncate(text.len() * self.left / 100);
+                    std::fs::write(file, text).unwrap();
+                }
+                _ => std::fs::write(file, [0; 40]).unwrap(),
+            }
+        }
+        had_one && place.is_lost()
+    }
 }
 
 impl World {
@@ -105,9 +153,12 @@ impl World {
             random: Random::new(seed),
             says,
             made: 0,
-            acts: std::env::var("QUARANTINE_TEST_ACTS").unwrap_or("omwkcb".to_string()),
+            acts: std::env::var("QUARANTINE_TEST_ACTS").unwrap_or("omwkcbl".to_string()),
             at_once: std::env::var("QUARANTINE_TEST_ALONE").is_err(),
             ends_after: Cell::new(None),
+            loss: Cell::new(None),
+            has_lost: Cell::new(false),
+            finds_by_number: false,
         };
         for home in world.homes.clone() {
             std::fs::create_dir_all(home.join(".local/bin")).unwrap();
@@ -134,6 +185,7 @@ impl World {
         world.make(&shared.join("qtool-helper"), 0o711, Of::Both);
         let third = world.machine.root.join("opt/third/bin/third");
         world.make(&third, 0o755, Of::Nobody);
+        world.finds_by_number = super::away::finds_by_number(&third);
         world
     }
 
@@ -150,6 +202,7 @@ impl World {
             of,
             is_copy: false,
             is_lost: false,
+            has_no_mark: false,
         });
     }
 
@@ -174,7 +227,8 @@ impl World {
     /// takes the mark off, `d` the ledger has other device numbers, as after a
     /// start of the machine, `w` the ledger cannot be written for a time, `k`
     /// a process ends between its ledger and the file, `c` a copy with its
-    /// mark, `b` the clock goes back.
+    /// mark, `b` the clock goes back, `l` the ledger is lost inside the next
+    /// order.
     fn act_more(&mut self) {
         let which = self.random.below(self.acts.len());
         match self.acts.as_bytes()[which] {
@@ -194,6 +248,7 @@ impl World {
                 if let Some((at, path)) = self.some_program() {
                     self.say(|| format!("no mark {}", path.display()));
                     self.files[at].is_lost = self.files[at].is_copy;
+                    self.files[at].has_no_mark = self.files[at].bits() == 0;
                     if mark(&path).is_some() {
                         attribute_removed(&path);
                     }
@@ -204,8 +259,12 @@ impl World {
                 let Ok(text) = std::fs::read_to_string(&file) else {
                     return;
                 };
+                let Ok(mut ledger) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    return;
+                };
                 self.say(|| "other device numbers".to_string());
-                let mut ledger: serde_json::Value = serde_json::from_str(&text).unwrap();
+                // As an earlier version wrote it.
+                ledger.as_object_mut().unwrap().remove("sum");
                 for entry in ledger["entries"].as_array_mut().unwrap() {
                     entry["device"] = (entry["device"].as_u64().unwrap() + 1_000).into();
                 }
@@ -234,9 +293,15 @@ impl World {
                     let to = path.with_file_name(format!("copy-{}", self.made));
                     self.say(|| format!("copy {} to {}", path.display(), to.display()));
                     copied(&path, &to);
+                    self.say(|| format!("the copy has {:?}", mark(&to)));
                     let (bits, of) = (self.files[at].bits, self.files[at].of);
-                    let is_lost =
-                        mode(&to) & 0o111 == 0 && (mark(&to).is_none() || self.files[at].is_lost);
+                    // What the file had is in no record once the ledger was
+                    // lost and its owner took the mark off: a mark that is
+                    // written after that says that it had nothing.
+                    let source = &self.files[at];
+                    let has_no_record =
+                        source.is_lost || (self.has_lost.get() && source.has_no_mark);
+                    let is_lost = mode(&to) & 0o111 == 0 && (mark(&to).is_none() || has_no_record);
                     self.files.push(Followed {
                         file: File::open(&to).unwrap(),
                         made_at: to,
@@ -244,8 +309,20 @@ impl World {
                         of,
                         is_copy: true,
                         is_lost,
+                        has_no_mark: false,
                     });
                 }
+            }
+            b'l' => {
+                let loss = Loss {
+                    how: self.random.below(3),
+                    left: self.random.below(100),
+                    after: self.random.below(4),
+                    on_a_change: self.random.below(2) == 0,
+                    file: self.random.below(4),
+                };
+                self.say(|| format!("the ledger will be lost: {loss:?}"));
+                self.loss.set(Some(loss));
             }
             _ => {
                 self.say(|| "the clock goes back 60 hours".to_string());
@@ -292,11 +369,15 @@ impl World {
             })
             .collect();
         let leaves = (self.random.below(2) == 0).then(|| self.random.below(3_000) as u64);
+        let loss = self.loss.take();
+        let loss = loss.map(|loss| (loss, self.random.below(6_000) as u64));
+        let has_lost = AtomicBool::new(self.has_lost.get());
         self.say(|| {
             let orders = orders
                 .iter()
                 .map(|(which, request)| (*which, request.action, request.agents.join("+")));
-            format!("at once: {:?}, {leaves:?}", orders.collect::<Vec<_>>())
+            let orders: Vec<_> = orders.collect();
+            format!("at once: {orders:?}, {leaves:?}, {loss:?}")
         });
         let given_up = AtomicBool::new(false);
         let gate = std::sync::Barrier::new(count);
@@ -309,12 +390,19 @@ impl World {
                     given_up.store(true, Ordering::SeqCst);
                 });
             }
+            if let Some((loss, after)) = loss {
+                let (ledger, has_lost) = (self.machine.ledger(), &has_lost);
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_micros(after));
+                    has_lost.fetch_or(loss.comes(&ledger), Ordering::SeqCst);
+                });
+            }
             for (which, request) in &orders {
                 let (setting, given_up, gate) = (setting.clone(), &given_up, &gate);
                 scope.spawn(move || {
                     gate.wait();
                     let homes = || homes.clone();
-                    let context = context_of(&setting, &homes, given_up, &|_| {});
+                    let context = context_of(&setting, &homes, given_up, &|_| {}, &|_| {});
                     if *which == 8 {
                         release_unconfirmed(&context)
                     } else {
@@ -323,6 +411,7 @@ impl World {
                 });
             }
         });
+        self.has_lost.set(has_lost.into_inner());
     }
 
     fn act(&mut self) {
@@ -460,7 +549,7 @@ impl World {
                 report.detail
             )
         });
-        self.is_what_was_told(what, agent, &report)
+        self.is_what_was_told(what, agent, &home, &report)
     }
 
     /// What a row says of a file is so, and where a release says that nothing
@@ -469,6 +558,7 @@ impl World {
         &self,
         what: &str,
         agent: &str,
+        home: &Path,
         report: &AgentQuarantineReport,
     ) -> Result<(), String> {
         for file in &report.files {
@@ -501,7 +591,13 @@ impl World {
         for file in &self.files {
             let is_asked = file.of != Of::Nobody
                 && !file.is_copy
-                && (what == "revert_all" || file.of == asked);
+                && self.is_followed(file)
+                && (what == "revert_all" || file.of == asked)
+                // Without a word in the ledger, another home is not looked at.
+                && (!self.has_lost.get()
+                    || (self.is_found_by_its_mark(file)
+                        && file.is_at_its_path()
+                        && (what == "revert_all" || file.made_at.starts_with(home))));
             if is_asked && file.is_there() && file.bits() == 0 {
                 return Err(format!(
                     "{what}: nothing is left, says the report ({:?}), and {} is locked",
@@ -513,16 +609,52 @@ impl World {
         Ok(())
     }
 
+    fn is_followed(&self, file: &Followed) -> bool {
+        self.finds_by_number || !file.made_at.to_string_lossy().contains("/old/")
+    }
+
+    /// Whether a mark is on the file, where the plans of the agents lead to.
+    fn is_found_by_its_mark(&self, file: &Followed) -> bool {
+        let at = file.made_at.to_string_lossy();
+        let is_nowhere = ["/vendor/", "/old/"]
+            .iter()
+            .any(|folder| at.contains(folder))
+            || (at.contains("/.qtool/") && !(at.ends_with("/qtool") && file.is_at_its_path()));
+        !is_nowhere && !file.has_no_mark
+    }
+
     fn with<T>(&self, call: impl FnOnce(&Context) -> T) -> T {
-        let ends = |_: &Path| match self.ends_after.get() {
-            Some(0) => std::panic::resume_unwind(Box::new(())),
-            Some(left) => self.ends_after.set(Some(left - 1)),
+        let ledger = self.machine.ledger();
+        let loses = |on_a_change: bool| match self.loss.get() {
+            Some(loss) if loss.on_a_change != on_a_change => {}
+            Some(Loss { after: 0, .. }) => {
+                let came = self.loss.take().unwrap().comes(&ledger);
+                self.has_lost.set(self.has_lost.get() || came);
+            }
+            Some(loss) => self.loss.set(Some(Loss {
+                after: loss.after - 1,
+                ..loss
+            })),
             None => {}
+        };
+        let ends = |_: &Path| {
+            loses(true);
+            match self.ends_after.get() {
+                Some(0) => std::panic::resume_unwind(Box::new(())),
+                Some(left) => self.ends_after.set(Some(left - 1)),
+                None => {}
+            }
         };
         let given_up = AtomicBool::new(false);
         let setting = self.machine.setting();
         let homes = || self.homes.clone();
-        call(&context_of(&setting, &homes, &given_up, &ends))
+        call(&context_of(
+            &setting,
+            &homes,
+            &given_up,
+            &|_| loses(false),
+            &ends,
+        ))
     }
 
     fn ask(&self, request: &AgentQuarantineRequest) -> AgentQuarantineReport {
@@ -572,12 +704,16 @@ impl World {
             }
             self.others_are_as_they_were()?;
             self.say(|| self.what_is_locked());
+            for file in &mut self.files {
+                file.has_no_mark &= file.bits() == 0;
+            }
         }
         // Everything is back, and nobody locks any more.
         while !self.away.is_empty() {
             self.back(0);
         }
         self.ends_after.set(None);
+        self.loss.set(None);
         let new = self
             .machine
             .root
@@ -587,7 +723,8 @@ impl World {
         }
         if self.random.below(2) == 0 {
             self.say(|| "the upkeep, 200 hours later".to_string());
-            // One written under a clock that ran ahead counts from now.
+            // One written under a clock that ran ahead counts from now, and
+            // so does the wait after a loss.
             for _ in 0..2 {
                 self.machine.now.set(self.machine.now.get() + 200 * HOUR);
                 self.with(release_unconfirmed);
@@ -609,19 +746,35 @@ impl World {
             self.say(|| "a release of everything after it".to_string());
             self.ask(&everything());
         }
+        for file in self.files.iter().filter(|file| file.bits() == 0) {
+            let (at, ledger) = (&file.made_at, self.machine.ledger().file());
+            self.say(|| {
+                let has_ledger = ledger.exists();
+                format!(
+                    "at the end locked: {} {:?}, a ledger: {has_ledger}",
+                    at.display(),
+                    mark(at)
+                )
+            });
+        }
         for file in &self.files {
             // A copy with its mark is found at the places of the plans only.
             let at = file.made_at.to_string_lossy();
             let is_nowhere = ["/vendor/", "/.qtool/", "/old/"]
                 .iter()
                 .any(|folder| at.contains(folder));
-            let is_judged = file.of != Of::Nobody && file.is_there() && !file.is_lost;
+            let is_judged = file.of != Of::Nobody
+                && file.is_there()
+                && !file.is_lost
+                && self.is_followed(file)
+                && (!self.has_lost.get() || self.is_found_by_its_mark(file));
             if is_judged && !(file.is_copy && is_nowhere) && file.bits() != file.bits {
                 return Err(format!(
-                    "at the end {} has {:03o} and had {:03o}; the ledger: {}",
+                    "at the end {} has {:03o} and had {:03o}, its mark is {:?}; the ledger: {}",
                     file.made_at.display(),
                     file.bits(),
                     file.bits,
+                    mark(&file.made_at),
                     self.machine.ledger_text()
                 ));
             }
@@ -655,6 +808,7 @@ fn context_of<'a>(
     setting: &Setting,
     homes: &'a dyn Fn() -> Vec<PathBuf>,
     given_up: &'a AtomicBool,
+    before_open: &'a dyn Fn(&Path),
     before_change: &'a dyn Fn(&Path),
 ) -> Context<'a> {
     Context {
@@ -669,7 +823,7 @@ fn context_of<'a>(
         homes,
         only_validated: false,
         given_up,
-        before_open: &|_| {},
+        before_open,
         before_change,
     }
 }
@@ -688,9 +842,12 @@ fn random_orders_and_acts_leave_every_program_as_it_was() {
         None => first..first + number("QUARANTINE_TEST_SEEDS").unwrap_or(15),
     };
     let count = seeds.end - seeds.start;
-    let mut wrong = Vec::new();
+    let (mut wrong, mut lost) = (Vec::new(), 0);
     for seed in seeds {
-        if let Err(error) = World::new(seed, one.is_some()).run(steps) {
+        let mut world = World::new(seed, one.is_some());
+        let result = world.run(steps);
+        lost += usize::from(world.has_lost.get());
+        if let Err(error) = result {
             println!("seed {seed}: {error:.900}");
             wrong.push(seed);
             if wrong.len() >= 12 {
@@ -698,6 +855,9 @@ fn random_orders_and_acts_leave_every_program_as_it_was() {
             }
         }
     }
-    println!("{count} sequences, {} wrong: {wrong:?}", wrong.len());
+    println!(
+        "{count} sequences, {lost} with a lost ledger, {} wrong: {wrong:?}",
+        wrong.len()
+    );
     assert!(wrong.is_empty());
 }

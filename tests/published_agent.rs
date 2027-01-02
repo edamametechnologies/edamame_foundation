@@ -156,10 +156,14 @@ fn an_agent_the_code_knows_is_what_it_was() {
     let as_built = listed();
     let home = tempfile::tempdir().expect("a home");
     let home = home.path();
+    // The embedded copy names agents nobody coded for too: those are what it
+    // says of them.
     let known: Vec<String> = ordered_supported_agents()
         .into_iter()
         .map(|agent| agent.agent_type)
+        .filter(|agent| !known_only_from_published_files(agent))
         .collect();
+    assert!(known.len() >= 9, "{known:?}");
     let markers = |home: &Path| -> Vec<_> {
         ordered_supported_agents()
             .iter()

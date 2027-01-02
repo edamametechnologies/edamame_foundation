@@ -2,7 +2,7 @@
 //! after it. Each test works on files it creates in a temporary directory of
 //! its own.
 
-use super::engine::{release_unconfirmed, run, Context};
+use super::engine::{release_unconfirmed, run, Context, NOT_IN_FORCE};
 use super::ledger::LedgerPlace;
 use super::*;
 use crate::agent_visibility_params::{
@@ -19,7 +19,6 @@ const START: u64 = 1_800_000_000;
 const HOUR: u64 = 3_600;
 /// Everyone, whatever the language of the system.
 const EVERYONE: &str = "*S-1-1-0";
-const UNLOCKED_OUTSIDE: &str = "the lock was removed outside EDAMAME";
 
 fn list(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
@@ -206,6 +205,16 @@ fn is(state: &str, detail: &str) -> (String, String) {
     (state.to_string(), detail.to_string())
 }
 
+/// Removes a file a program was just started from: a virus scanner may still
+/// hold it, which Windows refuses a removal for.
+fn remove(path: &Path) {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while let Err(e) = std::fs::remove_file(path) {
+        assert!(std::time::Instant::now() < end, "{path:?}: {e}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// The whole life of a lock: the program runs, is locked, is unlocked by the
 /// user, locked again, released, and runs again with the list it had.
 #[test]
@@ -240,7 +249,7 @@ fn a_program_is_locked_checked_locked_again_and_released_exactly() {
     assert_eq!(start(&program), RUNS);
     assert_eq!(
         only(&machine.verify(), &program),
-        is(QUARANTINE_OPEN, UNLOCKED_OUTSIDE)
+        is(QUARANTINE_OPEN, NOT_IN_FORCE)
     );
     assert_eq!(
         only(&machine.apply(), &program),
@@ -361,7 +370,10 @@ fn an_updated_agent_is_locked_again() {
     machine.apply();
     machine.install(&program);
     assert_eq!(start(&program), RUNS);
-    assert_eq!(only(&machine.verify(), &program), is(QUARANTINE_OPEN, ""));
+    assert_eq!(
+        only(&machine.verify(), &program),
+        is(QUARANTINE_OPEN, QUARANTINE_REPLACED)
+    );
     assert_eq!(
         only(&machine.apply(), &program),
         is(QUARANTINE_LOCKED, QUARANTINE_LOCKED_AGAIN)
@@ -421,7 +433,7 @@ fn a_file_that_is_not_the_agents_alone_is_refused() {
     // A folder where the program should be.
     let machine = Machine::new();
     let program = machine.program();
-    std::fs::remove_file(&program).expect("removed");
+    remove(&program);
     std::fs::create_dir(&program).expect("a folder");
     let report = machine.apply();
     assert_eq!(report.count(QUARANTINE_REFUSED), 1, "{report:?}");
@@ -460,10 +472,19 @@ fn a_file_with_two_names_of_the_agent_is_one_lock() {
         assert_eq!(report.count(QUARANTINE_REFUSED), 1, "{report:?}");
         assert_eq!(report.count(QUARANTINE_LOCKED), 0, "{report:?}");
         assert_eq!(start(&third), RUNS);
-        std::fs::remove_file(&third).expect("removed");
+        remove(&third);
 
         let before = access_list_of(&one);
-        let report = machine.apply();
+        // The system counts a removed name until the last program that reads
+        // the file (a virus scanner) has closed it: refused until then.
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let report = loop {
+            let report = machine.apply();
+            if report.count(QUARANTINE_REFUSED) == 0 || std::time::Instant::now() > end {
+                break report;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
         assert_eq!(report.files.len(), 1, "{report:?}");
         assert!(report.files[0].says(QUARANTINE_LOCKED_NOW), "{report:?}");
         assert_eq!((start(&one), start(&two)), (DENIED, DENIED));
@@ -474,8 +495,8 @@ fn a_file_with_two_names_of_the_agent_is_one_lock() {
             _ => &one,
         };
         match removed {
-            0 => std::fs::remove_file(&one).expect("removed"),
-            1 => std::fs::remove_file(&two).expect("removed"),
+            0 => remove(&one),
+            1 => remove(&two),
             _ => {}
         }
         let report = machine.revert();
@@ -501,7 +522,7 @@ fn revert_all_releases_with_and_without_the_ledger() {
         machine.apply();
         assert_eq!(start(&program), DENIED);
         if lose_the_ledger {
-            std::fs::remove_file(machine.ledger().file()).expect("the ledger");
+            machine.ledger().lose(None);
         }
         let report = machine.revert_all();
         assert_eq!(report.count(QUARANTINE_FAILED), 0, "{report:?}");
@@ -623,7 +644,7 @@ fn a_locked_file_is_released_where_it_is_now() {
     assert_eq!((start(&there), start(&program)), (RUNS, RUNS));
     // One that was deleted is no more.
     machine.apply();
-    std::fs::remove_file(&program).expect("removed");
+    remove(&program);
     assert_eq!(
         only(&machine.revert(), &program),
         is(QUARANTINE_MISSING, QUARANTINE_GONE)

@@ -128,6 +128,9 @@ fn remote_url(branch: &str, filename: &str) -> String {
 }
 
 async fn try_fetch_remote(filename: &str, branch: &str) -> Option<String> {
+    if crate::disconnected::is_disconnected() {
+        return None;
+    }
     let url = remote_url(branch, filename);
     let client = match threatmodels_rs::tls::client_builder()
         .user_agent(USER_AGENT)

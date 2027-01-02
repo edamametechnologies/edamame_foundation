@@ -10,7 +10,7 @@
 //! finding outside its scope says nothing about the harness at all.
 //!
 //! Everything here is pure and deterministic: the declared confinement scope
-//! is a static per-product table (what the product documents itself as
+//! is a published per-product table (what the product documents itself as
 //! enforcing, not a runtime assessment of its configuration), the
 //! check -> action-class map is fixed, and the efficacy roll-up only counts
 //! findings the caller hands it. The output is an attestation signal per
@@ -74,29 +74,20 @@ impl std::fmt::Display for HarnessActionClass {
 /// Declared scope, not measured scope: a harness may be installed and not
 /// configured, which is exactly what an in-scope finding then exposes.
 ///
-/// | slug | confines | rationale |
-/// |---|---|---|
-/// | `agentfield` | shell_exec | tool allow-lists / budgets / turn caps govern which tools and commands the governed agent may invoke; no OS-level filesystem or network boundary |
-/// | `rippletide` | shell_exec, filesystem_write, network_egress | validates every proposed agent action against policy before it executes; runs above the OS, so privilege and raw credential reads are out of scope |
-/// | `nono` | filesystem_write, credential_access, network_egress, privilege_escalation | least-privilege OS sandbox: filesystem and network restrictions plus no privilege gain |
-/// | `srt` | filesystem_write, credential_access, network_egress | OS-level filesystem and network restrictions (sandbox-exec / Bubblewrap / Windows primitives) |
+/// The scopes are published (`agent_harness_confinement_scopes`), for these
+/// reasons:
+///
+/// | slug | rationale |
+/// |---|---|
+/// | `agentfield` | tool allow-lists / budgets / turn caps govern which tools and commands the governed agent may invoke; no OS-level filesystem or network boundary |
+/// | `rippletide` | validates every proposed agent action against policy before it executes; runs above the OS, so privilege and raw credential reads are out of scope |
+/// | `nono` | least-privilege OS sandbox: filesystem and network restrictions plus no privilege gain |
+/// | `srt` | OS-level filesystem and network restrictions (sandbox-exec / Bubblewrap / Windows primitives) |
 ///
 /// Unknown slugs declare nothing, so every finding on such a host is
 /// out-of-scope and the harness stays `Unobserved`.
-pub fn declared_confinement_scope(slug: &str) -> &'static [HarnessActionClass] {
-    use HarnessActionClass::*;
-    match slug {
-        "agentfield" => &[ShellExec],
-        "rippletide" => &[ShellExec, FilesystemWrite, NetworkEgress],
-        "nono" => &[
-            FilesystemWrite,
-            CredentialAccess,
-            NetworkEgress,
-            PrivilegeEscalation,
-        ],
-        "srt" => &[FilesystemWrite, CredentialAccess, NetworkEgress],
-        _ => &[],
-    }
+pub fn declared_confinement_scope(slug: &str) -> Vec<HarnessActionClass> {
+    crate::agent_visibility_params::agent_harness_confinement_scope(slug)
 }
 
 /// Map an attack pattern check name to the action class a harness would have

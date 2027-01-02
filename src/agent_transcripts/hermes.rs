@@ -91,7 +91,10 @@ pub fn collect(home: &Path, options: &CollectOptions) -> anyhow::Result<CollectR
     candidates.retain(|candidate| seen_paths.insert(candidate.path.clone()));
 
     let mut sessions: Vec<CollectedRawSession> = Vec::new();
-    for candidate in candidates.into_iter().take(limit) {
+    for (looked_at, candidate) in candidates.into_iter().enumerate() {
+        if super::canonical::is_enough(limit, sessions.len(), looked_at) {
+            break;
+        }
         // Cached by (path, mtime, size): `build_session` is a pure function of
         // the transcript bytes plus the per-host-constant `workspace_root`/
         // `home_str`, so unchanged transcripts skip the parse+extract build and

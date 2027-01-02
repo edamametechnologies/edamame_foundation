@@ -694,7 +694,7 @@ pub(super) fn are_in_one_profile(names: &[String], home: &Path) -> bool {
 /// wildcard, and, when it has commands, what each folder of programs outside
 /// the homes belongs to (`/usr/local/` for `/usr/local/bin`): a package puts
 /// its command there and its files beside it.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(super) fn folders_for_everybody(
     entry: &AgentQuarantineEntryJSON,
     folders_of_commands: &[String],
@@ -721,7 +721,7 @@ pub(super) fn folders_for_everybody(
 }
 
 /// Whether the real path `path` is in one of these folders.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(super) fn is_for_everybody(path: &str, folders: &[String]) -> bool {
     let path = comparable(path);
     folders

@@ -398,8 +398,7 @@ fn read_launches(queries: &[PrintModeQuery]) -> Vec<(Option<bool>, Option<bool>)
     // refreshed), which would leave every query of the pid unmeasured.
     pids.sort_unstable();
     pids.dedup();
-    if !pids.is_empty() {
-        let mut system = System::new();
+    if let (false, Ok(mut system)) = (pids.is_empty(), System::new()) {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&pids),
             true,

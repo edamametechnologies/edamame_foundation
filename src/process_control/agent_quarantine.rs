@@ -84,6 +84,8 @@ pub(super) use places::matches;
 mod at_once_tests;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod program;
+#[cfg(target_os = "windows")]
+pub(super) use program::stays_here;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod steps;
 #[cfg(all(
@@ -118,6 +120,9 @@ pub const QUARANTINE_LOCKED_NOW: &str = "locked now";
 pub const QUARANTINE_LOCKED_AGAIN: &str = "locked again";
 /// The detail of a file a call released.
 pub const QUARANTINE_RELEASED: &str = "released";
+/// The detail of a file ([`QUARANTINE_OPEN`]) at the path of one that was
+/// locked: the agent was updated or installed again. Nobody removed a lock.
+pub const QUARANTINE_REPLACED: &str = "another file took its place, without a lock";
 /// The detail of a file ([`QUARANTINE_MISSING`]) a release found to be no
 /// more: nothing is left to release.
 pub const QUARANTINE_GONE: &str = "the file is no longer there";
@@ -200,8 +205,8 @@ pub struct AgentQuarantineFile {
 
 impl AgentQuarantineFile {
     /// Whether the detail starts with `words` ([`QUARANTINE_LOCKED_NOW`],
-    /// [`QUARANTINE_LOCKED_AGAIN`], [`QUARANTINE_RELEASED`]): the other names
-    /// of the file may follow.
+    /// [`QUARANTINE_LOCKED_AGAIN`], [`QUARANTINE_RELEASED`],
+    /// [`QUARANTINE_REPLACED`]): the other names of the file may follow.
     pub fn says(&self, words: &str) -> bool {
         self.detail
             .strip_prefix(words)
@@ -381,6 +386,7 @@ fn with_published_plans<T>(
         own_image: std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().into_owned()),
+        #[cfg(any(unix, test))]
         homes: &engine::homes_of_this_machine,
         only_validated,
         given_up,

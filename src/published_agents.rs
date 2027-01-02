@@ -6,7 +6,10 @@
 //! (`agent_install_markers`: files the product writes below a home). Such an
 //! agent is listed like the others, reported as present when one of its
 //! markers is there, and stopped by its published stop plan. Its sessions are
-//! not read: nothing here parses a transcript.
+//! not read: nothing here parses a transcript. Its MCP servers and its
+//! instruction files are read where the files say they are
+//! (`agent_configuration_places`), below its own folder only
+//! (`configuration`).
 //!
 //! Nobody measured such an agent in this build, so what a plan may do in its
 //! name is narrower than for an agent the code knows, and decided here, in
@@ -21,7 +24,8 @@
 //! is not read from here at all, whatever the files say of it.
 
 use crate::agent_visibility_params::{
-    self as params, AgentQuarantineEntryJSON, AgentStopEntryJSON,
+    self as params, AgentConfigurationJSON, AgentInstructionKind, AgentQuarantineEntryJSON,
+    AgentSettingsFormat, AgentStopEntryJSON, DesktopPlatform, PlatformFoldersJSON,
 };
 use crate::supported_agents::SupportedAgentDefinition;
 use std::path::{Path, PathBuf};
@@ -33,6 +37,28 @@ const MAX_PUBLISHED_AGENTS: usize = 16;
 /// Where the published agents come in a list of agents: after those the code
 /// knows (the registry orders them from 10 up).
 const SORT_ORDER: u32 = 900;
+
+/// The most of each thing that is published of one agent's settings and
+/// instruction files: lists of settings files, kinds of instruction places,
+/// and the places of one list. Each place is looked up on every pass. An
+/// agent that is over one of them is not read at all.
+const MAX_MCP_LISTS: usize = 4;
+const MAX_INSTRUCTION_LISTS: usize = 8;
+const MAX_PLACES_PER_LIST: usize = 8;
+
+/// The name of a place that stands for any one folder, and how often a place
+/// may hold it.
+pub(crate) const ANY_FOLDER: &str = "*";
+const MAX_ANY_FOLDERS: usize = 2;
+
+/// The longest place, in names and in characters.
+const MAX_PLACE_NAMES: usize = 10;
+const MAX_PLACE_CHARS: usize = 200;
+
+/// The most names that lead to the list of MCP servers in a settings file,
+/// and the longest.
+const MAX_KEY_NAMES: usize = 3;
+const MAX_KEY_CHARS: usize = 64;
 
 /// Programs of everyday use that no published agent can be, by tool name
 /// (lower case, no `.exe`): what a person works in, what guards the device,
@@ -586,6 +612,76 @@ pub(crate) fn is_a_marker(marker: &str) -> bool {
         && names_a_product(&format!("/{marker}/"))
 }
 
+/// The folder of the product a marker belongs to: its first names, up to the
+/// one that names a product (`.example` for `.example/bin/example`).
+fn product_folder(marker: &str) -> Option<&str> {
+    marker
+        .match_indices('/')
+        .map(|(end, _)| &marker[..end])
+        .chain([marker])
+        .find(|folder| names_a_product(&format!("/{folder}/")))
+}
+
+/// Whether `place` is one `agent_type` keeps files of its own at: a place
+/// below the home, held to what a marker is held to, in the folder of the
+/// product one of its `markers` belongs to, and not in a folder that is
+/// another agent's. `*` stands for one folder, below that.
+fn is_a_place_of(agent_type: &str, place: &str, markers: &[String]) -> bool {
+    let names: Vec<&str> = place.split('/').collect();
+    let fixed = names.iter().take_while(|name| **name != ANY_FOLDER).count();
+    let fixed = names[..fixed].join("/");
+    let is_below = |folder: &str| {
+        fixed
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    place.chars().count() <= MAX_PLACE_CHARS
+        && names.len() <= MAX_PLACE_NAMES
+        && names.last() != Some(&ANY_FOLDER)
+        && names.iter().filter(|name| **name == ANY_FOLDER).count() <= MAX_ANY_FOLDERS
+        && names
+            .iter()
+            .filter(|name| **name != ANY_FOLDER)
+            .all(|name| is_a_name(name))
+        && is_a_marker(&fixed)
+        && markers
+            .iter()
+            .filter_map(|marker| product_folder(marker))
+            .any(is_below)
+        && !fixed.split('/').any(|name| {
+            params::observed_instruction_config_directory_agent(name)
+                .is_some_and(|owner| owner != agent_type)
+        })
+}
+
+/// Whether `name` is the name of a file or a folder on every platform, as it
+/// is written: Windows drops a dot or a space at the end, and reads the rest
+/// of these as something else than a name.
+fn is_a_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.contains(char::is_control)
+}
+
+/// Whether `key` can lead to a list in a file of `format`: one or a few
+/// names, which TOML and YAML write without quotes.
+fn is_a_key(format: AgentSettingsFormat, key: &[String]) -> bool {
+    let most = match format {
+        AgentSettingsFormat::Json | AgentSettingsFormat::Toml => MAX_KEY_NAMES,
+        AgentSettingsFormat::Yaml => 1,
+    };
+    (1..=most).contains(&key.len())
+        && key.iter().all(|name| {
+            (1..=MAX_KEY_CHARS).contains(&name.chars().count())
+                && !name.contains(char::is_control)
+                && (format == AgentSettingsFormat::Json
+                    || name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        })
+}
+
 /// The files of the published markers of `agent_type` below `home`, on this
 /// platform. Empty for an agent the code knows, for one the files do not
 /// list, and off the desktop.
@@ -608,6 +704,181 @@ pub(crate) fn is_installed(agent_type: &str, home: &Path) -> bool {
     install_markers(agent_type, home)
         .iter()
         .any(|marker| crate::supported_agents::marker_has_content(marker))
+}
+
+/// What the published files say of the settings and the instruction files of
+/// an agent, judged: the places that may be read, below the home.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Configuration {
+    pub(crate) mcp_servers: Vec<McpServersPlace>,
+    /// Folders laid out as the known agents lay out theirs.
+    pub(crate) instruction_roots: Vec<String>,
+    /// Documents, or folders of documents, of one kind.
+    pub(crate) instruction_files: Vec<(String, AgentInstructionKind)>,
+    /// The published places that are not read, of the settings files and of
+    /// the instruction files. One empty place: nothing of what is published
+    /// of this agent is.
+    pub(crate) refused_settings: Vec<String>,
+    pub(crate) refused_instructions: Vec<String>,
+}
+
+/// A settings file that lists MCP servers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct McpServersPlace {
+    pub(crate) place: String,
+    pub(crate) format: AgentSettingsFormat,
+    pub(crate) key: Vec<String>,
+}
+
+/// Where `agent_type` keeps its MCP servers and its instruction files on
+/// `platform`. `None` for an agent the code knows, which has a reader of its
+/// own, and for one the published files do not describe.
+pub(crate) fn configuration(agent_type: &str, platform: DesktopPlatform) -> Option<Configuration> {
+    if !known_only_from_published_files(agent_type) {
+        return None;
+    }
+    let published = params::agent_configuration(agent_type)?;
+    let markers = params::agent_install_markers()
+        .get(agent_type)
+        .map(|markers| markers.for_platform(platform))
+        .unwrap_or_default();
+    Some(judged(agent_type, &published, &markers, platform))
+}
+
+/// [`configuration`] of `published`, for an agent with these `markers`.
+pub(crate) fn judged(
+    agent_type: &str,
+    published: &AgentConfigurationJSON,
+    markers: &[String],
+    platform: DesktopPlatform,
+) -> Configuration {
+    let is_long = |places: &PlatformFoldersJSON| {
+        [
+            &places.common,
+            &places.macos,
+            &places.linux,
+            &places.windows,
+        ]
+        .iter()
+        .any(|list| list.len() > MAX_PLACES_PER_LIST)
+    };
+    if published.mcp_servers.len() > MAX_MCP_LISTS
+        || published.instruction_files.len() > MAX_INSTRUCTION_LISTS
+        || published
+            .mcp_servers
+            .iter()
+            .any(|list| is_long(&list.files))
+        || published
+            .instruction_files
+            .iter()
+            .any(|list| is_long(&list.places))
+        || is_long(&published.instruction_roots)
+    {
+        return Configuration {
+            refused_settings: vec![String::new()],
+            refused_instructions: vec![String::new()],
+            ..Configuration::default()
+        };
+    }
+
+    let mut judged = Configuration::default();
+    let is_taken = |place: &str| is_a_place_of(agent_type, place, markers);
+    for list in &published.mcp_servers {
+        let has_a_key = is_a_key(list.format, &list.key);
+        for place in list.files.on(platform).map(str::to_string) {
+            if has_a_key && is_taken(&place) {
+                judged.mcp_servers.push(McpServersPlace {
+                    place,
+                    format: list.format,
+                    key: list.key.clone(),
+                });
+            } else {
+                judged.refused_settings.push(place);
+            }
+        }
+    }
+    for place in published.instruction_roots.on(platform) {
+        if is_taken(place) {
+            judged.instruction_roots.push(place.to_string());
+        } else {
+            judged.refused_instructions.push(place.to_string());
+        }
+    }
+    for list in &published.instruction_files {
+        for place in list.places.on(platform) {
+            if is_taken(place) {
+                judged
+                    .instruction_files
+                    .push((place.to_string(), list.kind));
+            } else {
+                judged.refused_instructions.push(place.to_string());
+            }
+        }
+    }
+    judged
+}
+
+/// The agent the published files describe whose instruction files `path` is
+/// one of, and the path below the home. The home is known by its form
+/// (`/Users/<name>`, `/home/<name>`, `/root`, `C:\Users\<name>`): the path
+/// comes from an agent's records, and is not looked at.
+pub fn owner_of_instruction_path(path: &str) -> Option<(String, String)> {
+    let path = path.replace('\\', "/");
+    let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+    let names = match names.as_slice() {
+        [drive, rest @ ..] if drive.len() == 2 && drive.ends_with(':') => rest,
+        all => all,
+    };
+    let below_home = match names {
+        [parent, _, rest @ ..]
+            if parent.eq_ignore_ascii_case("users") || parent.eq_ignore_ascii_case("home") =>
+        {
+            rest
+        }
+        ["root", rest @ ..] => rest,
+        _ => return None,
+    };
+    described_agents()
+        .into_iter()
+        .find(|agent_type| {
+            DesktopPlatform::ALL.iter().any(|platform| {
+                configuration(agent_type, *platform)
+                    .is_some_and(|described| described.holds_an_instruction(below_home))
+            })
+        })
+        .map(|agent_type| (agent_type, below_home.join("/")))
+}
+
+/// The agents listed from the published files only whose settings or
+/// instruction files they describe.
+pub fn described_agents() -> Vec<String> {
+    let described = params::configured_agents();
+    if described.is_empty() {
+        return Vec::new();
+    }
+    definitions()
+        .into_iter()
+        .map(|agent| agent.agent_type)
+        .filter(|agent_type| described.contains(agent_type))
+        .collect()
+}
+
+impl Configuration {
+    /// Whether `names`, a path below a home, lies at or below one of the
+    /// instruction places.
+    pub(crate) fn holds_an_instruction(&self, names: &[&str]) -> bool {
+        self.instruction_roots
+            .iter()
+            .chain(self.instruction_files.iter().map(|(place, _)| place))
+            .any(|place| {
+                let place: Vec<&str> = place.split('/').collect();
+                place.len() <= names.len()
+                    && place
+                        .iter()
+                        .zip(names)
+                        .all(|(wanted, name)| *wanted == ANY_FOLDER || wanted == name)
+            })
+    }
 }
 
 /// Whether the published files name `agent_type` no more: an agent this build

@@ -12,11 +12,11 @@
 //!
 //! It is asked to stop through the service manager, after the application's
 //! own processes ended, and its process is ended when it did not follow in
-//! time. Its start type is never changed: the service comes back with the
-//! machine.
+//! time. Its start type is never changed: one that starts with the machine
+//! comes back with it.
 
 use super::engine::{
-    is_a_place, normalize_path, Guard, Host, Owner, Sent, Signal, SHORTEST_PATH_NEEDLE,
+    is_a_place, normalize_path, Guard, Host, OfSystem, Owner, Sent, Signal, SHORTEST_PATH_NEEDLE,
 };
 use super::{
     AgentProcessOutcome, FORCE_CONFIRM, OUTCOME_FAILED, OUTCOME_FORCED, OUTCOME_GONE,
@@ -52,6 +52,16 @@ pub(super) enum ServiceState {
     Stopping,
 }
 
+/// When the system starts a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Starts {
+    WithTheMachine,
+    /// When something asks for it.
+    OnDemand,
+    /// An administrator turned it off.
+    Never,
+}
+
 /// What the system says of an installed service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Service {
@@ -61,8 +71,7 @@ pub(super) struct Service {
     /// Whether that process is its own, not one it shares with other
     /// services.
     pub alone: bool,
-    /// Whether the system starts it with the machine.
-    pub automatic: bool,
+    pub starts: Starts,
     /// The real path of the program it is set to run; `None` when that
     /// cannot be told, or the program is not there.
     pub program: Option<String>,
@@ -332,7 +341,7 @@ impl Round<'_> {
             // A service runs as a system account: that alone keeps nothing.
             .or_else(|| {
                 self.guard
-                    .refusal(pid, Some(image), Owner::Privileged, true)
+                    .refusal(pid, Some(image), Owner::Privileged, OfSystem::Stopped)
             });
         found(reason.map_or(Progress::Running, Progress::Refused))
     }
@@ -464,18 +473,19 @@ impl Round<'_> {
         }
     }
 
-    /// Starts each service again that is installed, stopped, set to start
-    /// with the machine, and the agent's. One that runs already is left as
-    /// it is.
-    pub(super) fn start(&self, services: &Services) -> Vec<Found> {
+    /// Starts each service again that is installed, stopped, and the agent's,
+    /// when the system would start it with the machine or, for a caller that
+    /// `ended` it while it ran, also when it starts on demand. One that runs
+    /// already is left as it is.
+    pub(super) fn start(&self, services: &Services, ended: bool) -> Vec<Found> {
         services
             .wanted
             .iter()
-            .map(|wanted| self.start_one(wanted))
+            .map(|wanted| self.start_one(wanted, ended))
             .collect()
     }
 
-    fn start_one(&self, wanted: &Wanted) -> Found {
+    fn start_one(&self, wanted: &Wanted, ended: bool) -> Found {
         let as_found = |progress: Progress| Found::new(wanted, progress);
         let failed = |error: &str| as_found(Progress::Failed(error.to_string()));
         let mut asked = false;
@@ -519,7 +529,7 @@ impl Round<'_> {
                 }
                 ServiceState::Stopped if asked => {}
                 ServiceState::Stopped => {
-                    if let Some(left) = self.not_started(wanted, &service) {
+                    if let Some(left) = self.not_started(wanted, &service, ended) {
                         return as_found(left);
                     }
                     match self.manager.start(&wanted.name) {
@@ -537,10 +547,14 @@ impl Round<'_> {
     /// What becomes of a stopped service that is not started; `None` when it
     /// is. A program that cannot be read says nothing of whose it is (the
     /// application may be updated right now): a failure, to try again.
-    fn not_started(&self, wanted: &Wanted, service: &Service) -> Option<Progress> {
+    fn not_started(&self, wanted: &Wanted, service: &Service, ended: bool) -> Option<Progress> {
         let refused = |reason: &str| Some(Progress::Refused(reason.to_string()));
-        if !service.automatic {
-            return refused("it is not set to start with the machine");
+        match service.starts {
+            Starts::Never => return refused("it is turned off"),
+            Starts::OnDemand if !ended => {
+                return refused("it is not set to start with the machine");
+            }
+            Starts::OnDemand | Starts::WithTheMachine => {}
         }
         if !service.alone {
             return refused("it shares its process with other services");

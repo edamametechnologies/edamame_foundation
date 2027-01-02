@@ -778,6 +778,18 @@ class LicenceWords(unittest.TestCase):
         for one in sorted(ids):
             self.assertTrue(notices.holds(known.standard_text(one), one), one)
 
+    def test_licences_that_share_their_first_words_are_told_apart(self):
+        known = notices.Known()
+        for ids in (
+            ("HPND-sell-variant", "MIT-open-group"),
+            ("MIT", "MIT-Modern-Variant"),
+            ("X11", "X11-distribute-modifications-variant"),
+        ):
+            for one in ids:
+                self.assertEqual([i for i in ids if notices.holds(known.standard_text(one), i)], [one])
+        # The licence of Python 2.0 has the agreement of Python 1.6b1 in it, not that of 1.6.1.
+        self.assertFalse(notices.holds(known.standard_text("Python-2.0"), "Python-2.0.1"))
+
     def test_a_mention_of_a_licence_is_not_its_text(self):
         for text in ("Licensed under the Apache License, Version 2.0", "MIT License", "See the Mozilla Public License"):
             self.assertFalse([one for one in notices.LICENCE_WORDS if notices.holds(text, one)], text)

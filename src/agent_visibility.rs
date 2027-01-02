@@ -32,6 +32,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod described_agents;
+
+pub use described_agents::{
+    UnreadAgentPlace, UNREAD_NOT_ACCEPTED, UNREAD_NOT_A_FILE, UNREAD_NOT_READABLE,
+    UNREAD_NOT_THEIRS, UNREAD_NOT_UNDERSTOOD, UNREAD_TOO_LARGE, UNREAD_TOO_MANY,
+};
+
 // ---------------------------------------------------------------------------
 // Shared severity + finding model (reuses the dismissal model via finding_key)
 // ---------------------------------------------------------------------------
@@ -408,6 +415,14 @@ pub struct McpInventory {
     pub generated_at: chrono::DateTime<chrono::Utc>,
     pub endpoints: Vec<McpEndpoint>,
     pub findings: Vec<VisibilityFinding>,
+    /// The places the published files give for the MCP servers of an agent
+    /// this build has no code for, and that could not be read: the agent may
+    /// have servers that are not in `endpoints`. `None` from a collector that
+    /// does not read those places at all: a helper from before 2.4.3, or a
+    /// snapshot it left. `#[serde(default)]`: added in 2.4.3; persisted, see
+    /// [`VisibilityBundle`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_places: Option<Vec<UnreadAgentPlace>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +456,12 @@ pub struct AgentComponentInventory {
     pub agent_instance_id: String,
     pub generated_at: chrono::DateTime<chrono::Utc>,
     pub components: Vec<AgentComponent>,
+    /// The places the published files give for this agent's instruction files,
+    /// and that could not be read. Empty for an agent this build has code
+    /// for. `#[serde(default)]`: added in 2.4.3; persisted, see
+    /// [`VisibilityBundle`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_places: Vec<UnreadAgentPlace>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2569,6 +2590,14 @@ pub(crate) mod windows_account {
         )
     }
 
+    /// [`is_local_administrator`] for the account of a binary SID; `None` also
+    /// for one that is no account (a group).
+    pub(crate) fn is_an_administrator(sid: &[u8]) -> Option<bool> {
+        let (domain, name) = lookup_account(sid)?;
+        let sid = String::new();
+        is_local_administrator(&WindowsAccount { sid, domain, name })
+    }
+
     fn read_dword(subkey: &str, value: &str) -> Option<u32> {
         let subkey = wide(subkey);
         let value = wide(value);
@@ -2805,12 +2834,13 @@ fn hash_bytes(bytes: &[u8]) -> String {
 /// rules. This is the public entry point both the standalone and helper
 /// paths converge on.
 pub fn build_mcp_inventory(home: &Path) -> McpInventory {
-    let endpoints = discover_mcp_endpoints(home);
+    let (endpoints, unread_places) = discover_mcp(home);
     let findings = assess_mcp_risk(&endpoints);
     McpInventory {
         generated_at: chrono::Utc::now(),
         endpoints,
         findings,
+        unread_places: Some(unread_places),
     }
 }
 
@@ -2870,7 +2900,7 @@ pub struct VisibilityBundle {
 pub fn build_visibility_bundle(home: &Path) -> VisibilityBundle {
     let now = chrono::Utc::now();
     let mcp_tool_digests = crate::mcp_tool_integrity::collect_mcp_tool_digests(home);
-    let endpoints = discover_mcp_endpoints(home);
+    let (endpoints, unread_places) = discover_mcp(home);
     let findings = assess_mcp_risk(&endpoints);
     let component_inventories =
         build_agent_component_inventories_from_endpoints_with_home(&endpoints, Some(home));
@@ -2887,6 +2917,7 @@ pub fn build_visibility_bundle(home: &Path) -> VisibilityBundle {
         generated_at: now,
         endpoints,
         findings,
+        unread_places: Some(unread_places),
     };
     VisibilityBundle {
         generated_at: now,
@@ -2976,7 +3007,16 @@ fn read_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
 /// scope reads as having no MCP surface at all: the global config it declares in
 /// the registry is present but empty, which is indistinguishable from "no
 /// servers".
+///
+/// The servers of an agent this build has no code for are read last, where
+/// the published files say they are (`described_agents`).
 pub fn discover_mcp_endpoints(home: &Path) -> Vec<McpEndpoint> {
+    discover_mcp(home).0
+}
+
+/// [`discover_mcp_endpoints`], and the published places that could not be
+/// read.
+fn discover_mcp(home: &Path) -> (Vec<McpEndpoint>, Vec<UnreadAgentPlace>) {
     let mut endpoints = Vec::new();
     'agents: for def in supported_agents::ordered_supported_agents() {
         let server_key = def.mcp_server_key().map(|s| s.to_string());
@@ -3030,7 +3070,10 @@ pub fn discover_mcp_endpoints(home: &Path) -> Vec<McpEndpoint> {
             }
         }
     }
-    endpoints
+    let room = MAX_MCP_ENDPOINTS.saturating_sub(endpoints.len());
+    let (described, unread) = described_agents::mcp_endpoints(home, room);
+    endpoints.extend(described);
+    (endpoints, unread)
 }
 
 /// Whether a plugin-tree file is an MCP server declaration: its lowercased
@@ -4022,7 +4065,7 @@ fn classify_transport(server: &RawMcpServer) -> String {
 fn extract_host(url: &str) -> Option<String> {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
     let authority = after_scheme
-        .split('/')
+        .split(['/', '?', '#', '\\'])
         .next()
         .unwrap_or(after_scheme)
         .split('@')
@@ -4099,25 +4142,46 @@ fn classify_exposure(transport: &str, host: Option<&str>) -> ExposureScope {
         Some(h) => h.to_ascii_lowercase(),
         None => return ExposureScope::Unknown,
     };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    // The zone of a link-local address (`fe80::1%en0`) is no part of it.
+    let bare = bare.split('%').next().unwrap_or(bare);
+    // An address is compared as an address: the first letters of a name say
+    // nothing of where it leads.
+    let address = bare
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|address| address.to_canonical());
     // Bind-all wildcards only make sense as a *listen* address: a locally-run
     // server bound to every interface, reachable inbound from the LAN/internet.
     // This is the only client-URL shape that genuinely means "local server
     // exposed beyond loopback".
-    if host == "0.0.0.0" || host == "::" || host == "[::]" {
+    if address.is_some_and(|address| address.is_unspecified()) {
         return ExposureScope::Public;
     }
-    if host == "localhost" || host.starts_with("127.") || host == "::1" {
+    // A short form of an IPv4 address (`127.1`) is one too.
+    let of_digits = bare.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if host == "localhost"
+        || address.is_some_and(|address| address.is_loopback())
+        || (of_digits && bare.starts_with("127."))
+    {
         return ExposureScope::Loopback;
     }
-    if host.ends_with(".local")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || is_172_private(&host)
-        || host.starts_with("169.254.")
-        || host.starts_with("fe80:")
-        || host.starts_with("fc")
-        || host.starts_with("fd")
-    {
+    let is_local_ipv6 = matches!(address, Some(std::net::IpAddr::V6(v6))
+        if v6.segments()[0] & 0xfe00 == 0xfc00 || v6.segments()[0] & 0xffc0 == 0xfe80);
+    let mapped = address
+        .filter(|address| address.is_ipv4())
+        .map(|v4| v4.to_string());
+    let ipv4 = mapped.as_deref().or(of_digits.then_some(bare));
+    let is_local_ipv4 = ipv4.is_some_and(|ip| {
+        ip.starts_with("10.")
+            || ip.starts_with("192.168.")
+            || ip.starts_with("169.254.")
+            || is_172_private(ip)
+    });
+    if host.ends_with(".local") || is_local_ipv6 || is_local_ipv4 {
         return ExposureScope::Lan;
     }
     // A public host behind an http/sse/ws *client* URL means the agent dials
@@ -4164,16 +4228,33 @@ fn classify_auth(server: &RawMcpServer) -> AuthStrength {
 
 /// Whether an environment variable passed to the server carries a credential:
 /// its uppercased name contains one of the params' `mcp_credential_markers`
-/// environment-variable needles.
+/// environment-variable needles, or, for a needle the params call a word
+/// (`PAT`, which every `PATH` contains), has it as a word.
 fn env_keys_look_like_secret(env_keys: &[String]) -> bool {
     let markers = agent_visibility_params::mcp_credential_markers();
+    let words = markers.env_key_words.as_deref().unwrap_or_default();
     env_keys.iter().any(|k| {
         let kl = k.to_ascii_uppercase();
-        markers
-            .env_key_needles
-            .iter()
-            .any(|needle| kl.contains(needle.as_str()))
+        markers.env_key_needles.iter().chain(words).any(|needle| {
+            if words.contains(needle) {
+                word_ends_env_key_part(&kl, needle)
+            } else {
+                kl.contains(needle.as_str())
+            }
+        })
     })
+}
+
+/// Whether `word` is one of the `_`-separated parts of `key`, or, in a key
+/// without any (`githubPat`), its end. Both uppercased.
+fn word_ends_env_key_part(key: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    if key.contains('_') {
+        return key.split('_').any(|part| part == word);
+    }
+    key.ends_with(word)
 }
 
 fn classify_tool_privileges(server: &RawMcpServer) -> Vec<ToolPrivilegeClass> {
@@ -4652,9 +4733,13 @@ pub fn build_agent_component_inventories_from_endpoints_with_home(
 
         // Instruction / skill / rule / command / subagent files (I5: hashes,
         // never bodies). Only when a real home is available.
-        let instruction_components = home
+        let mut instruction_components = home
             .map(|h| discover_agent_instruction_components(h, &agent_type))
             .unwrap_or_default();
+        let (described, unread_places) = home
+            .map(|h| described_agents::instruction_components(h, &agent_type))
+            .unwrap_or_default();
+        instruction_components.extend(described);
 
         // Assemble components in a stable order: app, services already pushed;
         // append tools, env bindings, instruction files.
@@ -4693,6 +4778,7 @@ pub fn build_agent_component_inventories_from_endpoints_with_home(
             agent_instance_id,
             generated_at: now,
             components,
+            unread_places,
         });
     }
     inventories
@@ -4714,9 +4800,18 @@ pub fn build_agent_component_inventories_from_endpoints_with_home(
 fn is_secret_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     // CloudModel-tunable needles (uppercased by `CveDetectionParams::new_from_json`).
+    let words = agent_visibility_params::mcp_credential_markers()
+        .env_key_words
+        .unwrap_or_default();
     agent_visibility_params::agent_secret_env_key_needles()
         .iter()
-        .any(|n| needle_matches_env_key(&upper, n.as_str()))
+        .any(|n| {
+            if words.contains(n) {
+                word_ends_env_key_part(&upper, n)
+            } else {
+                needle_matches_env_key(&upper, n.as_str())
+            }
+        })
 }
 
 /// True when `needle` occurs in `key` on `_` token boundaries (or anywhere, when
@@ -4979,7 +5074,9 @@ pub fn read_instruction_content(path: &Path, home: &Path, tier: &str) -> Instruc
 
     // Guard 1: instruction-artifact shape (uses the raw path so a symlink whose
     // name is not instruction-shaped is rejected before any canonicalization).
-    if !path_is_instruction_artifact(&inventory, path) {
+    if !path_is_instruction_artifact(&inventory, path)
+        && !described_agents::is_an_instruction_document(&inventory, path, home)
+    {
         return InstructionContentResult::refused(
             &path_str,
             tier,
@@ -5008,7 +5105,9 @@ pub fn read_instruction_content(path: &Path, home: &Path, tier: &str) -> Instruc
     }
     // Re-check the shape post-canonicalization (defends against a symlink under
     // an instruction dir pointing at a non-instruction file).
-    if !path_is_instruction_artifact(&inventory, &canonical) {
+    if !path_is_instruction_artifact(&inventory, &canonical)
+        && !described_agents::is_an_instruction_document(&inventory, &canonical, &home_canonical)
+    {
         return InstructionContentResult::refused(
             &path_str,
             tier,
@@ -5354,7 +5453,21 @@ fn instruction_file_component(
     max_bytes: u64,
 ) -> Option<AgentComponent> {
     let bytes = crate::regular_file::read(path, max_bytes).ok()?;
-    let hash = hash_bytes(&bytes);
+    Some(instruction_component(
+        config_dir, agent_type, path, kind, &bytes,
+    ))
+}
+
+/// The component of the instruction artifact at `path`, whose content is
+/// `bytes`; its relative path is the one below `config_dir`.
+fn instruction_component(
+    config_dir: &Path,
+    agent_type: &str,
+    path: &Path,
+    kind: &str,
+    bytes: &[u8],
+) -> AgentComponent {
+    let hash = hash_bytes(bytes);
     let rel = path.strip_prefix(config_dir).unwrap_or(path);
     // Normalize to forward slashes so `edamame:relpath` is a stable, OS-independent
     // identity/display string. The core-side observed-path derivation
@@ -5396,7 +5509,7 @@ fn instruction_file_component(
     props.insert("edamame:size_bytes".to_string(), bytes.len().to_string());
     props.insert(
         "edamame:load".to_string(),
-        classify_instruction_load(kind, &bytes).to_string(),
+        classify_instruction_load(kind, bytes).to_string(),
     );
     // Structural-quality signal (metadata-only, I5): does the artifact carry a
     // YAML frontmatter block, does that frontmatter declare a title + a
@@ -5404,7 +5517,7 @@ fn instruction_file_component(
     // how many Markdown headings structure the body. Feeds the per-skill
     // "how well is this authored" hint in the self-augmentation report. Derived
     // from the already-in-memory bytes; the body itself is never stored.
-    let structure = analyze_instruction_structure(&bytes);
+    let structure = analyze_instruction_structure(bytes);
     props.insert(
         "edamame:struct_frontmatter".to_string(),
         structure.has_frontmatter.to_string(),
@@ -5425,11 +5538,11 @@ fn instruction_file_component(
     // (markdown link targets, `@file` refs, bare instruction-file paths). The
     // body is not stored -- only the extracted, deduped, bounded path-like
     // tokens. These become the edges of the skill reference graph.
-    let refs = extract_instruction_refs(&bytes);
+    let refs = extract_instruction_refs(bytes);
     if !refs.is_empty() {
         props.insert("edamame:refs".to_string(), refs.join("\n"));
     }
-    Some(AgentComponent {
+    AgentComponent {
         bom_ref: format!(
             "file:{}:{}",
             agent_type,
@@ -5440,7 +5553,7 @@ fn instruction_file_component(
         version: None,
         content_hash: Some(hash),
         properties: props,
-    })
+    }
 }
 
 /// Max instruction references extracted per artifact. Bounds both the stored
@@ -9219,6 +9332,7 @@ malformed
                 ..endpoint_from_json("cursor", "fs", r#"{"command":"npx"}"#)
             }],
             findings: Vec::new(),
+            unread_places: None,
         };
         assert_eq!(redact_inventory_endpoint_launch(&mut stored), 1);
         let ep = &stored.endpoints[0];
@@ -9906,7 +10020,8 @@ command = "uvx"
         //
         // Paseo has none of its own: it starts other agents, each with the MCP
         // servers of that agent's configuration, and its settings
-        // (`config.json`) declare no server list.
+        // (`config.json`) declare no server list. An agent known only from
+        // the published files is listed and nothing of it is read.
         const NO_TOOL_SURFACE_OF_ITS_OWN: &[&str] = &["paseo"];
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path();
@@ -9915,7 +10030,8 @@ command = "uvx"
         let agents: Vec<_> = supported_agents::ordered_supported_agents()
             .into_iter()
             .filter(|def| {
-                let exempt = NO_TOOL_SURFACE_OF_ITS_OWN.contains(&def.agent_type.as_str());
+                let exempt = NO_TOOL_SURFACE_OF_ITS_OWN.contains(&def.agent_type.as_str())
+                    || crate::published_agents::known_only_from_published_files(&def.agent_type);
                 assert!(
                     !exempt || def.resolve_global_mcp_configs(home).is_empty(),
                     "{} declares a config target: it is not exempt",
@@ -10335,6 +10451,79 @@ some normal line
         assert!(!is_secret_env_key("LOG_LEVEL"));
         assert!(!is_secret_env_key("HOME"));
         assert!(!is_secret_env_key("PORT"));
+        assert!(!is_secret_env_key("PATH"));
+        assert!(is_secret_env_key("githubPat"));
+    }
+
+    /// A server is said to hold a credential for a token, not for the paths
+    /// it is given.
+    #[test]
+    fn a_path_given_to_a_server_is_no_credential() {
+        let looks = |key: &str| env_keys_look_like_secret(&[key.to_string()]);
+        for key in [
+            "PATH",
+            "NODE_PATH",
+            "CODEX_CLI_PATH",
+            "PATTERN",
+            "XPC_FLAGS",
+        ] {
+            assert!(!looks(key), "{key}");
+        }
+        for key in [
+            "GITHUB_PAT",
+            "PAT",
+            "githubPat",
+            "OPENAI_APIKEY",
+            "API_TOKENS",
+        ] {
+            assert!(looks(key), "{key}");
+        }
+    }
+
+    /// The scope of a server is read from its address, not from the letters
+    /// its name begins with.
+    #[test]
+    fn a_name_that_looks_like_an_address_is_a_name() {
+        let scope = |url: &str| classify_exposure("http", extract_host(url).as_deref());
+        for remote in [
+            "https://fcbarcelona.example/mcp",
+            "https://fdic.example/mcp",
+            "https://10.example.com/mcp",
+            "https://192.168.example.com/mcp",
+            "https://127.example.com/mcp",
+            "https://172.16.example.com/mcp",
+            "https://tools.example?@localhost/mcp",
+            "https://tools.example#@localhost/mcp",
+            "http://[2001:db8::1]/mcp",
+            "http://8.8.8.8/mcp",
+        ] {
+            assert_eq!(scope(remote), ExposureScope::Remote, "{remote}");
+        }
+        for lan in [
+            "http://[fc00::1]:8080/mcp",
+            "http://[fd12:3456::1]/mcp",
+            "http://[fe80::1%25en0]/mcp",
+            "http://[::ffff:192.168.1.4]/mcp",
+            "http://10.0.0.4/mcp",
+            "http://172.20.0.4:3000/mcp",
+            "http://192.168.1.4/mcp",
+            "http://169.254.1.4/mcp",
+            "http://nas.local/mcp",
+        ] {
+            assert_eq!(scope(lan), ExposureScope::Lan, "{lan}");
+        }
+        for loopback in [
+            "http://localhost:3000/mcp",
+            "http://127.0.0.1/mcp",
+            "http://127.1/mcp",
+            "http://[::1]:3000/mcp",
+            "http://[::ffff:127.0.0.1]/mcp",
+        ] {
+            assert_eq!(scope(loopback), ExposureScope::Loopback, "{loopback}");
+        }
+        for open in ["http://0.0.0.0:3000/mcp", "http://[::]:3000/mcp"] {
+            assert_eq!(scope(open), ExposureScope::Public, "{open}");
+        }
     }
 
     #[test]

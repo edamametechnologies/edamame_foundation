@@ -1306,7 +1306,7 @@ bob ALL=(ALL) NOPASSWD: ALL
 
     #[test]
     fn linux_mint_and_cloud_init_drop_ins() {
-        // test-mint's drop-ins (2026-09-30): cloud-init's rule for the image
+        // lab-linux's drop-ins (2026-09-30): cloud-init's rule for the image
         // user, and Mint's tools granted to every user, tags glued to the
         // command.
         let sources = vec![

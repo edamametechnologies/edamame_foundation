@@ -440,7 +440,7 @@ mod tests {
     }
 
     /// Verbatim `loginctl list-sessions --no-legend` from the Linux dogfood
-    /// host (test-mint) on 2026-09-12. Three sessions for one user, two of
+    /// host (lab-linux) on 2026-09-12. Three sessions for one user, two of
     /// them "closing", the GUI under xrdp so none carries a Display.
     const MINT_LIST: &str = "333 1000 azureuser - - closing no -\n\
                              415 1000 azureuser - - closing no -\n\

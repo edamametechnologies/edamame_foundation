@@ -204,15 +204,20 @@ pub fn process_listing(pids: &[u32]) -> ProcessListing {
             .take(PROCESS_LISTING_MAX_PIDS)
             .collect();
         let wanted: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&wanted),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
+        let system = System::new().ok().map(|mut system| {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&wanted),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            system
+        });
         let mut listing = ProcessListing::default();
         for pid in pids {
-            match system.process(Pid::from_u32(pid)) {
+            match system
+                .as_ref()
+                .and_then(|system| system.process(Pid::from_u32(pid)))
+            {
                 Some(_) => listing.running.push(ListedProcess {
                     pid,
                     start_ms: process_events::process_start_ms(pid),

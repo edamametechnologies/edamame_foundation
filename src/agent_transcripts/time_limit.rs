@@ -1,8 +1,10 @@
-//! A transcript collection whose caller waits for a limited time.
+//! A read of the user's files whose caller waits for a limited time: the
+//! transcripts of an agent, or another collection under their home.
 //!
-//! A collection reads many files of the user's home. The caller of one past
-//! its limit gets an error, for that agent alone. The thread that reads is not
-//! stopped: until it ends, no other collection of the same agent starts.
+//! It reads many files, any of which may be on a disk that does not answer.
+//! The caller of one past its limit gets an error, for that agent alone. The
+//! thread that reads is not stopped: until it ends, no other collection of the
+//! same agent starts.
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -19,28 +21,38 @@ struct Run {
     running: Weak<()>,
 }
 
-/// The collections started and not seen ended, by agent and home. Entered
-/// when they start: a caller may leave before the limit, its thread stays.
+/// The collections started and not seen ended, by agent (or the order they
+/// answer) and home (or the place they read). Entered when they start: a
+/// caller may leave before the limit, its thread stays.
 type Runs = CustomDashMap<(String, String), Vec<Run>>;
 
 static RUNS: once_cell::sync::Lazy<Runs> =
     once_cell::sync::Lazy::new(|| CustomDashMap::new("transcript_collections"));
 
-/// Runs `work`, a collection of `agent_type` under `home`, on the blocking
-/// pool, and waits `limit` for it.
+/// What was ever collected through [`within`].
+#[cfg(test)]
+pub(crate) static LIMITED: once_cell::sync::Lazy<CustomDashMap<String, ()>> =
+    once_cell::sync::Lazy::new(|| CustomDashMap::new("limited_collections"));
+
+/// Runs `work`, a collection of `what` (an agent, or the name of an order)
+/// under `home`, on the blocking pool, and waits `limit` for it.
 pub async fn within<T: Send + 'static>(
-    agent_type: &str,
+    what: &str,
     home: &str,
     limit: Duration,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
+    #[cfg(test)]
+    LIMITED.insert(what.to_string(), ());
     let running = Arc::new(());
+    // An order names a place of its own each time: what ended keeps none.
+    RUNS.retain(|_, runs| runs.iter().any(|run| run.running.strong_count() > 0));
     {
-        let key = (agent_type.to_string(), home.to_string());
+        let key = (what.to_string(), home.to_string());
         let mut runs = RUNS.entry(key).or_default();
         runs.retain(|run| run.running.strong_count() > 0);
         if runs.iter().any(|run| run.since.elapsed() >= limit) {
-            anyhow::bail!("an earlier transcript collection of this agent has not ended");
+            anyhow::bail!("{what}: an earlier collection has not ended");
         }
         runs.push(Run {
             since: Instant::now(),
@@ -54,8 +66,8 @@ pub async fn within<T: Send + 'static>(
     match tokio::time::timeout(limit, task).await {
         Ok(Ok(collected)) => collected,
         // Not the panic's message, which may name a path.
-        Ok(Err(_)) => anyhow::bail!("the transcript collection failed"),
-        Err(_) => anyhow::bail!("the transcript collection did not end within {limit:?}"),
+        Ok(Err(_)) => anyhow::bail!("{what}: the collection failed"),
+        Err(_) => anyhow::bail!("{what}: the collection did not end within {limit:?}"),
     }
 }
 
@@ -131,6 +143,17 @@ mod tests {
         end.send(()).unwrap();
         assert_eq!(second.unwrap(), 2);
         assert_eq!(first.await.unwrap().unwrap(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_place_whose_collection_ended_is_not_kept() {
+        for place in ["/ended/one", "/ended/two"] {
+            within("order", place, Duration::from_secs(20), || Ok(()))
+                .await
+                .unwrap();
+        }
+        let kept = |place: &str| RUNS.contains_key(&("order".to_string(), place.to_string()));
+        assert!(!kept("/ended/one"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

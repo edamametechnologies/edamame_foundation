@@ -6,8 +6,8 @@
 //! reasoning (`edamame_core::agentic::divergence::divergence_evidence_reasoning`).
 //! A human who pastes that card back into a conversation ("what is this?")
 //! writes EDAMAME's words into the human's turn: the agent's own self-grant
-//! (`'test-mint'`) and the human grant as EDAMAME rendered it
-//! (`github.com:*, fmba-3`). Read as the human's words, the alert would
+//! (`'lab-linux'`) and the human grant as EDAMAME rendered it
+//! (`github.com:*, lab-mac`). Read as the human's words, the alert would
 //! authorize exactly what it reports (FP-DIV-14). The transcript parser drops
 //! those lines from the human's text by the markers below
 //! (`agent_transcripts::parsing`), and the core renders its sentences from
@@ -150,9 +150,9 @@ mod tests {
     fn the_cards_lines_are_recognized() {
         assert_eq!(
             classify_alert_line(
-                "Agent granted itself expected_lan_devices 'test-mint' for session 's', \
+                "Agent granted itself expected_lan_devices 'lab-linux' for session 's', \
                  which the human request does not authorize (human grant -- network \
-                 destinations: github.com:*; LAN devices: fmba-3)"
+                 destinations: github.com:*; LAN devices: lab-mac)"
             ),
             Some(AlertLine::Sentence)
         );
@@ -180,9 +180,9 @@ mod tests {
     #[test]
     fn a_humans_sentence_is_not_an_alert_line() {
         for line in [
-            "check test-mint and fmba-3",
+            "check lab-linux and lab-mac",
             "the agent granted itself nothing, github is not a lan device",
-            "Session notes: test-mint widened its disk",
+            "Session notes: lab-linux widened its disk",
             "Adjudication: please look at this",
             "",
         ] {

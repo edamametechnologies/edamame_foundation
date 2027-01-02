@@ -8,6 +8,7 @@
 //! helper for the app (`process_credential_signals` utility order), whose
 //! sandboxed core sees an empty open table and no foreign environment.
 
+use flodbadd::credential_opens::Opener;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -29,6 +30,10 @@ pub struct ProcessQuery {
 pub struct ProcessCredentialSignals {
     pub query: ProcessQuery,
     pub recent_sensitive_reads: Vec<String>,
+    /// The program that made those reads as the sensor named it, the
+    /// programs it acted for, and how each is known. `None` without reads,
+    /// or from a helper of an earlier version.
+    pub reader: Option<Opener>,
     pub wallet_key_env: Vec<String>,
 }
 
@@ -63,14 +68,17 @@ pub fn collect_process_credential_signals(
         .iter()
         .zip(env_names)
         .filter_map(|(query, wallet_key_env)| {
-            let recent_sensitive_reads = flodbadd::credential_opens::recent_for_pid(
+            let (recent_sensitive_reads, reader) = flodbadd::credential_opens::recent_with_opener(
                 query.pid,
                 query.process_path.as_deref(),
-            );
+            )
+            .map(|(reads, opener)| (reads, Some(opener)))
+            .unwrap_or_default();
             (!recent_sensitive_reads.is_empty() || !wallet_key_env.is_empty()).then(|| {
                 ProcessCredentialSignals {
                     query: (*query).clone(),
                     recent_sensitive_reads,
+                    reader,
                     wallet_key_env,
                 }
             })
@@ -107,15 +115,18 @@ fn wallet_key_env_names(queries: &[&ProcessQuery]) -> Vec<Vec<String>> {
 
     if !missing.is_empty() {
         let pids: Vec<Pid> = missing.iter().map(|(pid, _)| Pid::from_u32(*pid)).collect();
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&pids),
-            true,
-            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
-        );
+        let system = System::new().ok().map(|mut system| {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&pids),
+                true,
+                ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+            );
+            system
+        });
         for key in &missing {
             let names = system
-                .process(Pid::from_u32(key.0))
+                .as_ref()
+                .and_then(|system| system.process(Pid::from_u32(key.0)))
                 .map(|process| {
                     let mut names: Vec<String> = process
                         .environ()
@@ -218,6 +229,37 @@ mod tests {
             batch.signals[0].recent_sensitive_reads,
             vec![key.to_string()]
         );
+    }
+
+    /// The program that read the files crosses to the application with the
+    /// reads; an answer of an earlier helper, which names nobody, still reads.
+    #[test]
+    fn the_reads_come_with_the_program_that_made_them() {
+        use flodbadd::credential_opens::{
+            record_opener_for_tests, ActedFor, ActedForReason, ImageSource,
+        };
+        let mut reader = Opener::new("/bin/cat", ImageSource::OpenEvent);
+        reader.acted_for = vec![ActedFor {
+            pid: 400,
+            process_path: "/Applications/Terminal.app/Contents/MacOS/Terminal".to_string(),
+            reason: ActedForReason::Responsible,
+            image_source: ImageSource::ProcessRecord,
+        }];
+        let key = "/Users/dev/.ssh/id_ed25519";
+        record_opener_for_tests(4_310_201, reader.clone(), key);
+        let batch = collect_process_credential_signals(&[query(4_310_201, "/bin/cat")]);
+        let mut answer = serde_json::to_value(&batch).unwrap();
+        let received: ProcessCredentialSignalBatch =
+            serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(received.signals[0].recent_sensitive_reads, [key]);
+        assert_eq!(received.signals[0].reader, Some(reader));
+        answer["signals"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("reader");
+        let earlier: ProcessCredentialSignalBatch = serde_json::from_value(answer).unwrap();
+        assert_eq!(earlier.signals[0].recent_sensitive_reads, [key]);
+        assert_eq!(earlier.signals[0].reader, None);
     }
 
     #[test]

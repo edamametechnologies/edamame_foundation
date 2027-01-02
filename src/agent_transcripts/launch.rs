@@ -939,7 +939,7 @@ fn message_result_id(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn line_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn line_timestamp(value: &Value) -> Option<DateTime<Utc>> {
     [
         value.get("timestamp"),
         value.get("payload").and_then(|p| p.get("timestamp")),
@@ -1043,7 +1043,7 @@ enum BlockKind {
 /// The structured blocks of a line: `message.content[]` (Anthropic blocks for
 /// Claude Code and Cursor, OpenClaw's `toolCall` blocks), a Codex `payload`,
 /// or the line itself (older rollouts).
-fn structured_blocks(value: &Value) -> Vec<&Value> {
+pub(crate) fn structured_blocks(value: &Value) -> Vec<&Value> {
     if let Some(items) = value
         .get("message")
         .and_then(|m| m.get("content"))
@@ -1648,7 +1648,7 @@ fn absorb_code_mode_item(
 /// The path a `file://` URL names, percent-decoded (Codex code mode records
 /// a command's `cwd` as one: `file:///Users/me/p`, `file:///C:/Users/me/p`
 /// for `C:/Users/me/p`). Any other value is returned trimmed.
-fn file_url_path(value: &str) -> String {
+pub(crate) fn file_url_path(value: &str) -> String {
     let value = value.trim();
     let Some(rest) = value.strip_prefix("file://") else {
         return value.to_string();

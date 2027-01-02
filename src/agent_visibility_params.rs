@@ -49,6 +49,9 @@
 //!   under a home, what a transcript file and a pid file look like there,
 //!   and what is published about the store (`fim_support`, the store-writer
 //!   record)
+//! - agent configuration places: for an agent this build has no code for,
+//!   where it keeps its MCP servers and its instruction files
+//!   (`published_agents`, `agent_visibility`)
 //! - transcript capture: the bounds of the reader that takes the shell calls
 //!   of a transcript as it grows (`agent_transcripts::capture`)
 //!
@@ -56,9 +59,9 @@
 //! `#[serde(default)]` fields: this model was born complete, the published
 //! JSON always contains every field, and a missing field is a publishing bug
 //! that must fail the parse (falling back to the embedded snapshot, which has
-//! all fields). One list may be missing, `agent_stop_services`: it is an
-//! `Option`, and says why. Entries of a published list are read one by one where the
-//! list opts in (`threatmodels_rs::tolerant`): an entry this build cannot
+//! all fields). Four may be missing, `agent_stop_services`,
+//! `agent_opened_browsers`, `agent_folders` and `agent_configuration_places`:
+//! each is an `Option`, and says why. Entries of a published list are read one by one where the list opts in (`threatmodels_rs::tolerant`): an entry this build cannot
 //! read is skipped and counted (`skipped_entries`), never a reason to refuse
 //! the file; a list whose entries narrow a relief stays strict.
 
@@ -781,6 +784,10 @@ pub struct McpCredentialMarkersJSON {
     /// of the component inventory.
     #[serde(deserialize_with = "tolerant::detection")]
     pub env_key_needles: Vec<String>,
+    /// Names that make an environment variable a credential as a whole word
+    /// only (`PAT`: in `GITHUB_PAT`, not in `PATH`). One that is also among
+    /// the needles is a word and no needle. A file without the list has none.
+    pub env_key_words: Option<Vec<String>>,
 }
 
 /// The agent vocabulary that marks a sub-agent spawn in a transcript, for the
@@ -812,6 +819,18 @@ pub struct DelegationMarkersJSON {
     /// spawn reason, in order.
     #[serde(deserialize_with = "tolerant::detection")]
     pub text_reason_keys: Vec<String>,
+}
+
+/// How a file an agent read, known by its path alone, is placed in the
+/// instruction inventory (2.4.3).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ObservedInstructionPathsJSON {
+    /// An agent's configuration folder by name (`.cursor`), and the agent
+    /// type it belongs to. Lower-cased.
+    pub config_directories: std::collections::BTreeMap<String, String>,
+    /// Instruction folders at the root of a workspace (`skills`), for a path
+    /// with no configuration folder. Lower-cased.
+    pub instruction_subdirectories: Vec<String>,
 }
 
 /// One agent type's own model traffic.
@@ -960,7 +979,9 @@ pub struct AgentStopPlanJSON {
     /// check of the signature; no process is picked by them.
     pub signers: Vec<crate::vuln_detector_params::CodeSignerJSON>,
     /// Whether a process of the agent that runs as the system account is
-    /// stopped too.
+    /// stopped whatever recognised it. Where this is false, such a process is
+    /// stopped only when the plans know it by more than the name of its
+    /// program (see `process_control::agent_stop`).
     pub include_privileged: bool,
     /// The platforms the plan was measured on with the real product. A
     /// platform that is not listed is still to validate.
@@ -1015,6 +1036,32 @@ pub struct AgentStopServiceJSON {
     pub names: Vec<String>,
     /// Pieces of the path of the service's program, lower case with `/`.
     pub image_needles: Vec<String>,
+}
+
+/// The browsers an agent can open for its user (`agent_opened_browsers`): one
+/// that was given a page and nothing else is no process of the agent, and a
+/// stop leaves it alone (`process_control::agent_stop`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentOpenedBrowsersJSON {
+    pub browsers: Vec<AgentOpenedBrowserJSON>,
+    /// What a browser can be given beside web addresses and still be one that
+    /// was opened on a page, as the system writes it. An argument that makes
+    /// a browser one a program drives is never one.
+    pub arguments: Vec<String>,
+}
+
+/// One browser of [`AgentOpenedBrowsersJSON`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentOpenedBrowserJSON {
+    /// Where the entry applies: `linux`, `windows`. On macOS the system
+    /// starts what a program opens, and it is not below the program.
+    pub platforms: Vec<String>,
+    /// Tool names of its program, lower case without `.exe`.
+    pub names: Vec<String>,
+    /// The folders it is installed in, from the root of its disk: lower case
+    /// with `/`, at both ends too. Only folders it takes an administrator to
+    /// write to.
+    pub folders: Vec<String>,
 }
 
 /// Where launch programs of an agent are on disk: an entry of an
@@ -1143,6 +1190,84 @@ impl AgentInstallMarkersJSON {
             .map(|platform| self.for_platform(platform))
             .unwrap_or_default()
     }
+}
+
+/// How the settings file that lists an agent's MCP servers is written.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentSettingsFormat {
+    Json,
+    Toml,
+    Yaml,
+}
+
+/// What the documents of an instruction place are, by the names the
+/// instruction inventory uses.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentInstructionKind {
+    Rule,
+    Skill,
+    Command,
+    Subagent,
+    Memory,
+    Prompt,
+    Instruction,
+    Hook,
+}
+
+impl AgentInstructionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Skill => "skill",
+            Self::Command => "command",
+            Self::Subagent => "subagent",
+            Self::Memory => "memory",
+            Self::Prompt => "prompt",
+            Self::Instruction => "instruction",
+            Self::Hook => "hook",
+        }
+    }
+}
+
+/// The settings files that list an agent's MCP servers by name, under `key`:
+/// the names that lead to the list from the top of the file (one for YAML).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentMcpServersJSON {
+    pub files: PlatformFoldersJSON,
+    pub format: AgentSettingsFormat,
+    pub key: Vec<String>,
+}
+
+/// Documents of one kind: each place is one document, or a folder of them.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentInstructionFilesJSON {
+    pub places: PlatformFoldersJSON,
+    pub kind: AgentInstructionKind,
+}
+
+/// Where one agent this build has no code for keeps its MCP servers and its
+/// instruction files. Every place is below the home of a user account,
+/// written with `/`, where `*` is any one folder; which places are read is
+/// decided in code (`published_agents`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfigurationJSON {
+    pub mcp_servers: Vec<AgentMcpServersJSON>,
+    /// Folders laid out as the known agents lay out theirs: instruction files
+    /// by their usual names, and the usual folders (`instruction_inventory`).
+    pub instruction_roots: PlatformFoldersJSON,
+    /// What the product keeps under names of its own.
+    pub instruction_files: Vec<AgentInstructionFilesJSON>,
+}
+
+/// See [`AgentConfigurationJSON`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentConfigurationPlacesJSON {
+    /// Per agent type. An entry this build cannot read (a format or a kind it
+    /// does not know) is skipped: nothing of that agent is read.
+    #[serde(deserialize_with = "tolerant::detection")]
+    pub agents: std::collections::BTreeMap<String, AgentConfigurationJSON>,
 }
 
 /// What the transcript parser does not take as the agent's own actions when
@@ -1388,6 +1513,92 @@ pub struct TranscriptCaptureJSON {
     pub creator_retry_ms: u64,
 }
 
+/// What the argument of a file tool names ([`AgentFileCallJSON`]). A new value
+/// is published under a new field name: a client that does not know it would
+/// refuse the file.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFileArgument {
+    /// A file: the folder it is in is the one used.
+    File,
+    /// A folder: the one that is listed or searched. A search also takes one
+    /// file.
+    Folder,
+    /// A pattern of file names (`/work/**/*.rs`): one that starts at a root
+    /// names the folder before its first wildcard.
+    Pattern,
+    /// A patch that names its files in its `*** Update File:` lines.
+    Patch,
+}
+
+/// What a file tool does with what its argument names.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFileAct {
+    Read,
+    Change,
+    /// The file is gone once the tool ran.
+    Remove,
+}
+
+/// Tools of an agent whose arguments name files or folders.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentFileCallJSON {
+    /// Names of the tools, compared without case.
+    pub tools: Vec<String>,
+    /// The arguments that name the file or the folder, as written: each one
+    /// that is there counts.
+    pub arguments: Vec<String>,
+    pub names: AgentFileArgument,
+    pub act: AgentFileAct,
+}
+
+/// Folders per desktop platform, written as a rule of a folder allow list
+/// (`edamame_backend::ai_folder_rule`); or the places of
+/// [`AgentConfigurationJSON`], written as it says.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformFoldersJSON {
+    pub common: Vec<String>,
+    pub macos: Vec<String>,
+    pub linux: Vec<String>,
+    pub windows: Vec<String>,
+}
+
+impl PlatformFoldersJSON {
+    pub fn on(&self, platform: DesktopPlatform) -> impl Iterator<Item = &str> {
+        let own = match platform {
+            DesktopPlatform::Macos => &self.macos,
+            DesktopPlatform::Linux => &self.linux,
+            DesktopPlatform::Windows => &self.windows,
+        };
+        self.common.iter().chain(own).map(String::as_str)
+    }
+}
+
+/// The folders AI agents use (`agent_folders`): how an agent's records name
+/// them, and the ones that are always allowed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AgentFoldersJSON {
+    /// Per agent type, the tools of its records that name a file or a folder.
+    /// An agent that is not here is not measured.
+    pub file_calls: std::collections::BTreeMap<String, Vec<AgentFileCallJSON>>,
+    /// Per agent type, where the folders of the computer are in the virtual
+    /// machine some of its sessions run in: `/sessions/*/mnt` for a folder
+    /// `Work` seen there as `/sessions/<name>/mnt/Work`. Everything else such
+    /// a session names is inside the machine.
+    pub machine_mounts: std::collections::BTreeMap<String, String>,
+    /// Agent types whose processes write files for the agent alone. A program
+    /// a person works in as well (an editor, a desktop application) is not
+    /// here: a file it writes may be the person's.
+    pub file_changes: Vec<String>,
+    /// Per agent type, its settings, its state and its programs.
+    pub agent_folders: std::collections::BTreeMap<String, PlatformFoldersJSON>,
+    /// Folders for temporary files.
+    pub temporary_folders: PlatformFoldersJSON,
+    /// The programs and libraries of the system, for reads only.
+    pub system_folders: PlatformFoldersJSON,
+}
+
 /// Raw JSON shape of `agent-visibility-params-db.json`. No serde defaults:
 /// the published JSON always carries every field; a missing field fails the
 /// parse and the embedded snapshot (which has all fields) stays in effect.
@@ -1457,6 +1668,20 @@ pub struct AgentVisibilityParamsJSON {
     /// Per agent type, the agent's own model traffic (see
     /// [`AgentLlmTrafficJSON`]).
     pub agent_llm_traffic: std::collections::BTreeMap<String, AgentLlmTrafficJSON>,
+    /// Per agent type, the endpoints of its model service when the user is
+    /// signed in with an account instead of an API key (Codex with a ChatGPT
+    /// account: `chatgpt.com:443`), `host:port`, each also in the agent's
+    /// `llm_hosts`. [`AgentVisibilityParams::new_from_json`] adds them to the
+    /// agent's `provider_endpoints` (2.4.3).
+    pub agent_account_model_endpoints: std::collections::BTreeMap<String, Vec<String>>,
+    /// What each harness of `agent_harnesses` documents itself as confining
+    /// (2.4.3): declared, not measured. A harness may be installed and not
+    /// configured, which is what an in-scope finding then exposes. A slug
+    /// without an entry declares nothing.
+    pub agent_harness_confinement_scopes:
+        std::collections::BTreeMap<String, Vec<crate::harness_efficacy::HarnessActionClass>>,
+    /// See [`ObservedInstructionPathsJSON`].
+    pub observed_instruction_paths: ObservedInstructionPathsJSON,
     /// What the transcript parser does not take as the agent's actions (see
     /// [`TranscriptHintsJSON`]).
     pub transcript_hints: TranscriptHintsJSON,
@@ -1485,6 +1710,10 @@ pub struct AgentVisibilityParamsJSON {
     /// that what is missing is read as missing and a list that is there is
     /// read strictly.
     pub agent_stop_services: Option<std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>>>,
+    /// The browsers an agent can open for its user (see
+    /// [`AgentOpenedBrowsersJSON`]). May be missing, as `agent_folders`: a
+    /// file from before it is taken, and the embedded one is in force.
+    pub agent_opened_browsers: Option<AgentOpenedBrowsersJSON>,
     /// Per agent type, which files are its launch programs, made
     /// non-runnable while the agent is quarantined (see
     /// [`AgentQuarantinePlanJSON`]). Not a tolerant list, for the reason
@@ -1497,6 +1726,15 @@ pub struct AgentVisibilityParamsJSON {
     /// is installed (see [`AgentInstallMarkersJSON`]). Not a tolerant list,
     /// like the stop plans: an agent is not looked for by part of its entry.
     pub agent_install_markers: std::collections::BTreeMap<String, AgentInstallMarkersJSON>,
+    /// The folders agents use (see [`AgentFoldersJSON`]). May be missing, as
+    /// `agent_stop_services`: a file from before it is taken, and the embedded
+    /// one is in force. Read strictly when it is there.
+    pub agent_folders: Option<AgentFoldersJSON>,
+    /// Where agents this build may have no code for keep their MCP servers
+    /// and instruction files (see [`AgentConfigurationPlacesJSON`]). May be
+    /// missing, as `agent_stop_services`: a file from before it is taken, and
+    /// describes no agent.
+    pub agent_configuration_places: Option<AgentConfigurationPlacesJSON>,
 }
 
 /// Normalized runtime snapshot of the agent-visibility params.
@@ -1545,6 +1783,9 @@ pub struct AgentVisibilityParams {
     /// Per agent type, its own model traffic: `llm_hosts` as written (the
     /// parser declares them verbatim), `provider_endpoints` lowercased.
     pub agent_llm_traffic: std::collections::BTreeMap<String, AgentLlmTrafficJSON>,
+    pub agent_harness_confinement_scopes:
+        std::collections::BTreeMap<String, Vec<crate::harness_efficacy::HarnessActionClass>>,
+    pub observed_instruction_paths: ObservedInstructionPathsJSON,
     /// Content input keys and remote-shell programs lowercased.
     pub transcript_hints: TranscriptHintsJSON,
     /// Per agent type, its transcript store: the path segment, the endings
@@ -1570,6 +1811,12 @@ pub struct AgentVisibilityParams {
     /// an entry with an empty list or item dropped. Empty for a file without
     /// the list.
     pub agent_stop_services: std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>>,
+    /// The browsers an agent can open for its user: platforms, names and
+    /// folders lowercased, folders with `/`; an entry with an empty list or
+    /// item, or a folder that is no whole one, dropped. `None` when the file
+    /// is from before they were published ([`agent_opened_browsers`] answers
+    /// with the embedded ones).
+    pub agent_opened_browsers: Option<AgentOpenedBrowsersJSON>,
     /// Per agent type (lower case), its quarantine plan: platforms and
     /// needles lowercased, needles with `/`, paths and commands trimmed and
     /// otherwise as written; an entry without a platform or a needle, or
@@ -1582,6 +1829,14 @@ pub struct AgentVisibilityParams {
     /// a product is installed (`published_agents::is_a_marker`) dropped, and
     /// so are an agent type that is no slug and one left without a marker.
     pub agent_install_markers: std::collections::BTreeMap<String, AgentInstallMarkersJSON>,
+    /// The folders agents use, agent types lowercased; `None` when the file
+    /// is from before they were published ([`agent_folders`] answers with the
+    /// embedded ones).
+    pub agent_folders: Option<AgentFoldersJSON>,
+    /// Where agents known from the published files only keep their MCP
+    /// servers and instruction files, as published: `published_agents`
+    /// judges each place.
+    pub agent_configuration_places: std::collections::BTreeMap<String, AgentConfigurationJSON>,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -2000,6 +2255,42 @@ fn normalize_agent_embedded_hosts(
 
 /// The services agents bring. An entry that lost a name or a piece of
 /// evidence could name another product's service: it is dropped whole.
+fn normalize_agent_opened_browsers(published: &AgentOpenedBrowsersJSON) -> AgentOpenedBrowsersJSON {
+    let text = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|item| item.trim().to_ascii_lowercase())
+            .collect()
+    };
+    AgentOpenedBrowsersJSON {
+        browsers: published
+            .browsers
+            .iter()
+            .map(|browser| AgentOpenedBrowserJSON {
+                platforms: text(&browser.platforms),
+                names: text(&browser.names),
+                folders: text(&browser.folders)
+                    .iter()
+                    .map(|folder| folder.replace('\\', "/"))
+                    .collect(),
+            })
+            .filter(|browser| {
+                [&browser.platforms, &browser.names, &browser.folders]
+                    .iter()
+                    .all(|list| !list.is_empty() && list.iter().all(|item| !item.is_empty()))
+                    && browser.folders.iter().all(|folder| {
+                        folder.len() > 2 && folder.starts_with('/') && folder.ends_with('/')
+                    })
+            })
+            .collect(),
+        arguments: published
+            .arguments
+            .iter()
+            .map(|argument| argument.trim().to_string())
+            .filter(|argument| argument.starts_with('-') && !argument.contains('='))
+            .collect(),
+    }
+}
+
 fn normalize_agent_stop_services(
     services: &std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>>,
 ) -> std::collections::BTreeMap<String, Vec<AgentStopServiceJSON>> {
@@ -2084,6 +2375,30 @@ fn normalize_agent_install_markers(
         .collect()
 }
 
+/// What is published on the folders agents use, with agent types lowercased.
+/// The rest is as written: tool names are compared without case, arguments
+/// with it, and a folder that does not read as a rule allows nothing.
+fn normalize_agent_folders(folders: &AgentFoldersJSON) -> AgentFoldersJSON {
+    fn by_agent<T: Clone>(
+        map: &std::collections::BTreeMap<String, T>,
+    ) -> std::collections::BTreeMap<String, T> {
+        map.iter()
+            .map(|(agent, value)| (agent.trim().to_ascii_lowercase(), value.clone()))
+            .collect()
+    }
+    AgentFoldersJSON {
+        file_calls: by_agent(&folders.file_calls),
+        machine_mounts: by_agent(&folders.machine_mounts),
+        file_changes: folders
+            .file_changes
+            .iter()
+            .map(|agent| agent.trim().to_ascii_lowercase())
+            .collect(),
+        agent_folders: by_agent(&folders.agent_folders),
+        ..folders.clone()
+    }
+}
+
 impl AgentVisibilityParams {
     pub fn new_from_json(json: &AgentVisibilityParamsJSON) -> Self {
         let lower =
@@ -2153,6 +2468,11 @@ impl AgentVisibilityParams {
                     .iter()
                     .map(|n| n.to_ascii_uppercase())
                     .collect(),
+                env_key_words: json
+                    .mcp_credential_markers
+                    .env_key_words
+                    .as_ref()
+                    .map(|words| words.iter().map(|w| w.to_ascii_uppercase()).collect()),
             },
             delegation_markers: DelegationMarkersJSON {
                 spawn_tool_names: lower(&json.delegation_markers.spawn_tool_names),
@@ -2161,6 +2481,8 @@ impl AgentVisibilityParams {
                 text_markers: lower(&json.delegation_markers.text_markers),
                 text_reason_keys: lower(&json.delegation_markers.text_reason_keys),
             },
+            agent_harness_confinement_scopes: json.agent_harness_confinement_scopes.clone(),
+            observed_instruction_paths: json.observed_instruction_paths.clone(),
             agent_llm_traffic: json
                 .agent_llm_traffic
                 .iter()
@@ -2169,7 +2491,20 @@ impl AgentVisibilityParams {
                         agent.clone(),
                         AgentLlmTrafficJSON {
                             llm_hosts: traffic.llm_hosts.clone(),
-                            provider_endpoints: lower(&traffic.provider_endpoints),
+                            provider_endpoints: {
+                                let mut endpoints = lower(&traffic.provider_endpoints);
+                                for endpoint in lower(
+                                    json.agent_account_model_endpoints
+                                        .get(agent)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default(),
+                                ) {
+                                    if !endpoints.contains(&endpoint) {
+                                        endpoints.push(endpoint);
+                                    }
+                                }
+                                endpoints
+                            },
                         },
                     )
                 })
@@ -2242,11 +2577,21 @@ impl AgentVisibilityParams {
                 .as_ref()
                 .map(normalize_agent_stop_services)
                 .unwrap_or_default(),
+            agent_opened_browsers: json
+                .agent_opened_browsers
+                .as_ref()
+                .map(normalize_agent_opened_browsers),
             agent_quarantine_plans: normalize_agent_quarantine_plans(&json.agent_quarantine_plans),
             agent_quarantine_command_folders: normalize_agent_quarantine_command_folders(
                 &json.agent_quarantine_command_folders,
             ),
             agent_install_markers: normalize_agent_install_markers(&json.agent_install_markers),
+            agent_folders: json.agent_folders.as_ref().map(normalize_agent_folders),
+            agent_configuration_places: json
+                .agent_configuration_places
+                .clone()
+                .unwrap_or_default()
+                .agents,
             skipped_entries: Vec::new(),
         }
     }
@@ -2497,6 +2842,41 @@ pub fn agent_harnesses() -> AgentHarnessesJSON {
     PARAMS_SNAPSHOT.load().agent_harnesses.clone()
 }
 
+/// The confinement scope the harness `slug` documents
+/// (`agent_harness_confinement_scopes`); empty for a slug without one.
+pub fn agent_harness_confinement_scope(
+    slug: &str,
+) -> Vec<crate::harness_efficacy::HarnessActionClass> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_harness_confinement_scopes
+        .get(slug)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The agent type whose configuration folder `directory` is
+/// (`observed_instruction_paths`), any case.
+pub fn observed_instruction_config_directory_agent(directory: &str) -> Option<String> {
+    PARAMS_SNAPSHOT
+        .load()
+        .observed_instruction_paths
+        .config_directories
+        .get(&directory.to_ascii_lowercase())
+        .cloned()
+}
+
+/// Whether `directory` is an instruction folder of a workspace's root
+/// (`observed_instruction_paths`), any case.
+pub fn is_observed_instruction_subdirectory(directory: &str) -> bool {
+    let directory = directory.to_ascii_lowercase();
+    PARAMS_SNAPSHOT
+        .load()
+        .observed_instruction_paths
+        .instruction_subdirectories
+        .contains(&directory)
+}
+
 /// Agent confinement rules: OS confinement markers, the agents' own config
 /// files, and Claude Code's approval-mode ranking (needles lowercased).
 pub fn agent_confinement() -> AgentConfinementJSON {
@@ -2633,6 +3013,18 @@ pub fn agent_stop_services() -> std::collections::BTreeMap<String, Vec<AgentStop
     PARAMS_SNAPSHOT.load().agent_stop_services.clone()
 }
 
+/// The browsers an agent can open for its user. A file from before they were
+/// published leaves the embedded ones in force. `None` only for a build whose
+/// embedded file has none.
+pub fn agent_opened_browsers() -> Option<AgentOpenedBrowsersJSON> {
+    lazy_static! {
+        static ref EMBEDDED: Option<AgentOpenedBrowsersJSON> =
+            build_fallback_params().agent_opened_browsers;
+    }
+    let published = PARAMS_SNAPSHOT.load().agent_opened_browsers.clone();
+    published.or_else(|| EMBEDDED.clone())
+}
+
 /// `agent_type`'s quarantine plan: which files are its launch programs.
 /// `None` for an agent type the params publish no plan for: no file of it is
 /// locked.
@@ -2662,6 +3054,42 @@ pub fn agent_quarantine_command_folders() -> AgentQuarantineCommandFoldersJSON {
 /// build may have no code for.
 pub fn agent_install_markers() -> std::collections::BTreeMap<String, AgentInstallMarkersJSON> {
     PARAMS_SNAPSHOT.load().agent_install_markers.clone()
+}
+
+/// Where an agent this build may have no code for keeps its MCP servers and
+/// its instruction files; `None` when the files do not say.
+pub(crate) fn agent_configuration(agent_type: &str) -> Option<AgentConfigurationJSON> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_configuration_places
+        .get(agent_type)
+        .cloned()
+}
+
+/// The agents [`agent_configuration`] answers for.
+pub(crate) fn configured_agents() -> Vec<String> {
+    PARAMS_SNAPSHOT
+        .load()
+        .agent_configuration_places
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// What is published on the folders agents use. A file from before it was
+/// published leaves the embedded one in force: without the always-allowed
+/// folders, an agent's own settings would look like a folder no list allows.
+/// `None` only for a build whose embedded file has none.
+pub fn agent_folders() -> Option<AgentFoldersJSON> {
+    let folders = PARAMS_SNAPSHOT.load().agent_folders.clone();
+    folders.or_else(embedded_agent_folders)
+}
+
+fn embedded_agent_folders() -> Option<AgentFoldersJSON> {
+    lazy_static! {
+        static ref EMBEDDED: Option<AgentFoldersJSON> = build_fallback_params().agent_folders;
+    }
+    EMBEDDED.clone()
 }
 
 /// The parent images `agent_type`'s tool processes have, and those of them
@@ -3072,6 +3500,15 @@ mod tests {
         assert!(agent_provider_endpoints("cursor")
             .iter()
             .any(|e| e == "cursor.sh:443"));
+        // Codex signed in with a ChatGPT account calls its model there. The
+        // file names that endpoint in a field of its own; the accessor serves
+        // it with the others, and to no other agent.
+        assert!(agent_provider_endpoints("codex")
+            .iter()
+            .any(|e| e == "chatgpt.com:443"));
+        assert!(!agent_provider_endpoints("pi")
+            .iter()
+            .any(|e| e.contains("chatgpt.com")));
         assert!(agent_llm_hosts("no_such_agent").is_empty());
         assert!(agent_provider_endpoints("no_such_agent").is_empty());
     }
@@ -3884,6 +4321,61 @@ mod tests {
         assert!(params_from_published_json(&value.to_string()).is_err());
     }
 
+    /// The folders are embedded, and read as they are published.
+    #[test]
+    fn test_agent_folders_are_embedded() {
+        let folders = agent_folders().expect("the built-in copy has them");
+        assert_eq!(build_fallback_params().agent_folders, Some(folders.clone()));
+        assert_eq!(folders.file_calls["paseo"], []);
+        let read = &folders.file_calls["claude_code"][0];
+        assert_eq!(read.arguments, ["file_path", "notebook_path"]);
+        assert_eq!(
+            (read.names, read.act),
+            (AgentFileArgument::File, AgentFileAct::Read)
+        );
+        assert_eq!(folders.machine_mounts["claude_desktop"], "/sessions/*/mnt");
+        let own: Vec<&str> = folders.agent_folders["hermes"]
+            .on(DesktopPlatform::Windows)
+            .collect();
+        assert_eq!(own, ["~/.hermes", "~/AppData/Local/hermes"]);
+    }
+
+    /// A file from before the folders is taken, and leaves the embedded ones
+    /// in force: without them an agent's own settings would be folders no
+    /// list allows. One that is there and cannot be read refuses the file.
+    #[test]
+    fn test_a_file_without_the_agent_folders_is_taken() {
+        let mut value = embedded_visibility_value();
+        let folders = value
+            .as_object_mut()
+            .expect("an object")
+            .remove("agent_folders")
+            .expect("the built-in copy has them");
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(params.agent_folders, None);
+        assert_eq!(
+            params.agent_folders.or_else(embedded_agent_folders),
+            agent_folders()
+        );
+
+        for (field, unreadable) in [
+            (
+                "file_calls",
+                serde_json::json!({"codex": [{"tools": ["x"], "arguments": ["y"], "names": "url", "act": "read"}]}),
+            ),
+            ("temporary_folders", serde_json::json!({"common": []})),
+            ("file_changes", serde_json::Value::Null),
+        ] {
+            let mut folders = folders.clone();
+            folders[field] = unreadable;
+            value["agent_folders"] = folders;
+            assert!(
+                params_from_published_json(&value.to_string()).is_err(),
+                "{field}"
+            );
+        }
+    }
+
     /// The services are published for an agent that has a stop plan for the
     /// same platform, and none of that plan's programs is one: a service is
     /// found through its own list only.
@@ -3962,6 +4454,68 @@ mod tests {
         }
     }
 
+    /// The browsers are published, and every folder is a whole one from the
+    /// root of a disk. A file from before the list is taken and leaves the
+    /// embedded one in force; one that cannot be read refuses the file.
+    #[test]
+    fn test_the_browsers_an_agent_opens_are_published() {
+        let published = agent_opened_browsers().expect("the built-in copy has them");
+        assert_eq!(
+            build_fallback_params().agent_opened_browsers,
+            Some(published.clone())
+        );
+        let mut value = embedded_visibility_value();
+        let raw: AgentOpenedBrowsersJSON =
+            serde_json::from_value(value["agent_opened_browsers"].clone()).expect("a list");
+        assert_eq!(raw, published, "published as it is read");
+        for platform in ["linux", "windows"] {
+            assert!(published
+                .browsers
+                .iter()
+                .any(|browser| browser.platforms == [platform]));
+        }
+        // What makes a browser one a program drives is no argument of a page.
+        assert!(published.arguments.iter().all(|argument| ![
+            "debug",
+            "headless",
+            "automation",
+            "data-dir",
+            "extension"
+        ]
+        .iter()
+        .any(|word| argument.contains(word))));
+
+        value["agent_opened_browsers"] = serde_json::json!({
+            "browsers": [
+                {"platforms": ["Windows"], "names": ["Edge"], "folders": ["\\Edge\\"]},
+                {"platforms": ["windows"], "names": ["edge"], "folders": ["edge/"]},
+                {"platforms": ["windows"], "names": ["edge"], "folders": ["/"]},
+                {"platforms": ["windows"], "names": [], "folders": ["/edge/"]}
+            ],
+            "arguments": ["-url", "https", "--app=x", ""]
+        });
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(
+            params.agent_opened_browsers,
+            Some(AgentOpenedBrowsersJSON {
+                browsers: vec![AgentOpenedBrowserJSON {
+                    platforms: vec!["windows".to_string()],
+                    names: vec!["edge".to_string()],
+                    folders: vec!["/edge/".to_string()],
+                }],
+                arguments: vec!["-url".to_string()],
+            })
+        );
+        value["agent_opened_browsers"] = serde_json::json!({"browsers": []});
+        assert!(params_from_published_json(&value.to_string()).is_err());
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("agent_opened_browsers");
+        let params = params_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(params.agent_opened_browsers, None);
+    }
+
     /// Every agent that has a stop plan has a quarantine plan, normalized,
     /// whose entries name something to lock and carry evidence. The embedded
     /// snapshot marks none as measured.
@@ -3973,7 +4527,7 @@ mod tests {
             plans.keys().collect::<Vec<_>>(),
             params.agent_stop_plans.keys().collect::<Vec<_>>()
         );
-        assert_eq!(plans.len(), 9);
+        assert_eq!(plans.len(), 10);
         for (agent, plan) in plans {
             assert!(plan.lock_images && !plan.to_measure.is_empty(), "{agent}");
             assert!(plan.applies_to(DesktopPlatform::Linux), "{agent}");
@@ -4217,7 +4771,7 @@ mod tests {
     #[test]
     fn test_a_strict_list_or_a_missing_field_refuses_the_file() {
         type Edit = fn(&mut serde_json::Value);
-        let edits: [(&str, Edit); 6] = [
+        let edits: [(&str, Edit); 9] = [
             // A host inside content is not declared traffic: a guard.
             ("transcript_hints.content_input_keys", |v| {
                 v["transcript_hints"]["content_input_keys"][0] = serde_json::json!(1)
@@ -4237,6 +4791,15 @@ mod tests {
                     .as_object_mut()
                     .expect("an entry")
                     .remove("provider_endpoints");
+            }),
+            ("agent_harness_confinement_scopes", |v| {
+                v["agent_harness_confinement_scopes"]["srt"][0] = serde_json::json!("telepathy")
+            }),
+            ("observed_instruction_paths", |v| {
+                v["observed_instruction_paths"]["config_directories"] = serde_json::json!([])
+            }),
+            ("agent_account_model_endpoints", |v| {
+                v["agent_account_model_endpoints"]["codex"] = serde_json::json!("chatgpt.com:443")
             }),
             // Prices feed a budget record.
             ("model_pricing.entries", |v| {

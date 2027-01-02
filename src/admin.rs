@@ -1,33 +1,13 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform_impl {
-    use std::process::Command;
-    use std::str;
-
+    /// Whether this process acts as root: what `sudo <program>` gives. The
+    /// account it acts as decides alone. `SUDO_USER` does not: `sudo -u
+    /// <account>` sets it for a program that has that account's rights and no
+    /// more, and any account can set it by hand.
     pub fn is_admin() -> bool {
-        // Run the "id -u" command to check the user ID
-        match Command::new("id").arg("-u").output() {
-            Ok(output) => {
-                if output.status.success() {
-                    let uid = str::from_utf8(&output.stdout).unwrap_or("").trim();
-                    if uid == "0" {
-                        true
-                    } else {
-                        // Check if the process has the SUDO_USER environment variable
-                        if std::env::var("SUDO_USER").is_ok() {
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            }
-            Err(e) => {
-                tracing::error!("Error running id -u: {}", e);
-                false
-            }
-        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        euid == 0
     }
 }
 
@@ -87,5 +67,38 @@ mod tests {
         let status = get_admin_status();
         println!("Admin status: {}", status);
         // We do not assert here because different test environments might have different privileges.
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod account_tests {
+    use super::get_admin_status;
+    use std::process::Command;
+
+    const CHILD: &str = "EDAMAME_TEST_ADMIN_CHILD";
+
+    /// The answer in a process started with `SUDO_USER`: this test runs
+    /// itself again, since the environment is one for the whole process.
+    #[test]
+    fn the_account_decides_and_not_sudo_user() {
+        if std::env::var_os(CHILD).is_some() {
+            println!("answer={}", get_admin_status());
+            return;
+        }
+        let id = Command::new("id").arg("-u").output().expect("id runs");
+        let root = String::from_utf8_lossy(&id.stdout).trim() == "0";
+        assert_eq!(get_admin_status(), root);
+        let child = Command::new(std::env::current_exe().expect("this test program"))
+            .args([
+                "--exact",
+                "admin::account_tests::the_account_decides_and_not_sudo_user",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SUDO_USER", "someone")
+            .output()
+            .expect("this test runs again");
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(said.contains(&format!("answer={root}")), "{said}");
     }
 }

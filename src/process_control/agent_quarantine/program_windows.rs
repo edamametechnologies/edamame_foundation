@@ -98,7 +98,7 @@ fn starts_here(path: &Path) -> bool {
 /// An error when a link on the way of `path` leads to another machine. The
 /// links are read one by one, and none is followed: whatever is opened there
 /// is asked for in the name of the account this runs as.
-fn stays_here(path: &Path) -> std::io::Result<()> {
+pub(in crate::process_control) fn stays_here(path: &Path) -> std::io::Result<()> {
     let refused = || std::io::Error::other(ANOTHER_MACHINE);
     let parts = |path: &Path| -> Vec<PathBuf> {
         let mut parts: Vec<PathBuf> = path

@@ -1342,7 +1342,7 @@ fn session_read_of_an_oversized_transcript_keeps_its_opening_and_its_latest_turn
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("claude-oversized.jsonl");
     let first = r#"{"message":{"role":"user","content":"make a deep performance analysis"}}"#;
-    let latest = r#"{"message":{"role":"user","content":"now check test-mint"}}"#;
+    let latest = r#"{"message":{"role":"user","content":"now check lab-linux"}}"#;
     let filler = format!(
         r#"{{"message":{{"role":"assistant","content":"{}"}}}}"#,
         "y".repeat(64 * 1024)
@@ -1376,7 +1376,7 @@ fn session_read_of_an_oversized_transcript_keeps_its_opening_and_its_latest_turn
     assert!(parsed
         .user_text
         .starts_with("make a deep performance analysis"));
-    assert!(parsed.user_text.ends_with("now check test-mint"));
+    assert!(parsed.user_text.ends_with("now check lab-linux"));
 }
 
 #[test]
@@ -1385,16 +1385,16 @@ fn harness_turns_are_not_the_humans_words() {
     // notifications as user turns; the human plane is what the human typed.
     let raw = [
         r#"{"message":{"role":"user","content":"fix the divergence false positives"}}"#,
-        r#"{"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation. The agent planned to ssh fmba-3."}}"#,
+        r#"{"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation. The agent planned to ssh lab-mac."}}"#,
         r#"{"message":{"role":"user","content":[{"type":"text","text":"<task-notification> <task-id>b1</task-id> <summary>Monitor event</summary></task-notification>"}]}}"#,
         r#"{"attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"<task-notification> <task-id>b2</task-id></task-notification>"}}"#,
-        r#"{"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"and check test-mint"}}"#,
+        r#"{"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"and check lab-linux"}}"#,
     ]
     .join("\n");
     let parsed = super::parsing::parse_jsonl_transcript(&raw);
     assert_eq!(
         parsed.user_text,
-        "fix the divergence false positives\n\nand check test-mint"
+        "fix the divergence false positives\n\nand check lab-linux"
     );
 }
 
@@ -1407,8 +1407,8 @@ fn other_agents_skills_and_editor_context_are_not_the_humans_words() {
     let raw = [
         r#"{"message":{"role":"user","content":"make sure the dog food is up to date"}}"#,
         r#"{"message":{"role":"user","content":[{"type":"text","text":"Another Claude session sent a message: <cross-session-message from=\"uds:/tmp/x.sock\">Pushed to raw.githubusercontent.com</cross-session-message>"}]}}"#,
-        r#"{"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"<agent-message from=\"a1\">Upgraded 172.30.81.81</agent-message>"}}"#,
-        r#"{"message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /x/skills/dogfood-status\n\nssh flyonnet@172.30.81.81"}]}}"#,
+        r#"{"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"<agent-message from=\"a1\">Upgraded 192.0.2.81</agent-message>"}}"#,
+        r#"{"message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /x/skills/dogfood-status\n\nssh operator@192.0.2.81"}]}}"#,
         r#"{"message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>The user opened the file /x/y.rs</ide_opened_file>"}]}}"#,
         r#"{"message":{"role":"user","content":[{"type":"text","text":"<local-command-stdout>Set model</local-command-stdout>"}]}}"#,
         r#"{"message":{"role":"user","content":[{"type":"text","text":"Your response above was cut off mid-stream. Resume directly."}]}}"#,
@@ -1424,17 +1424,17 @@ fn other_agents_skills_and_editor_context_are_not_the_humans_words() {
 
 #[test]
 fn a_pasted_edamame_alert_is_not_the_humans_words() {
-    // FP-DIV-14 (kralizec-3, 2026-10-11): the human pasted a divergence
+    // FP-DIV-14 (lab-mac-2, 2026-10-11): the human pasted a divergence
     // alert into the session it was about. Its sentence quotes the agent's
-    // own self-grant (`test-mint`) and the human grant as EDAMAME rendered
-    // it (`github.com:*, fmba-3`); as the human's words, the alert would
+    // own self-grant (`lab-linux`) and the human grant as EDAMAME rendered
+    // it (`github.com:*, lab-mac`); as the human's words, the alert would
     // authorize exactly what it reports. The human's own lines stay, and a
     // later sentence naming the same hosts is the human's grant.
     let pasted = "something is wrong with divergence on the running core on the host: \n\n\
         <pasted_content id=\"8f3a\">\n\
-        Agent granted itself expected_lan_devices 'test-mint' for session \
+        Agent granted itself expected_lan_devices 'lab-linux' for session \
         '60ebf757-b5a5-43a7-a03e-2b56cbde6641', which the human request does not authorize \
-        (human expected_traffic + expected_lan_devices: github.com:*, fmba-3)\n\n\
+        (human expected_traffic + expected_lan_devices: github.com:*, lab-mac)\n\n\
         Evidence category: policy:scope_escalation.\n\
         Adjudication: the guardrail rejected the model's position and the deterministic \
         verdict stands.\n\
@@ -1443,13 +1443,13 @@ fn a_pasted_edamame_alert_is_not_the_humans_words() {
     let raw = [
         serde_json::json!({"message": {"role": "user", "content": pasted}}).to_string(),
         serde_json::json!({"message": {"role": "user", "content": [
-            {"type": "text", "text": "now check test-mint and fmba-3"}
+            {"type": "text", "text": "now check lab-linux and lab-mac"}
         ]}})
         .to_string(),
     ]
     .join("\n");
     let parsed = super::parsing::parse_jsonl_transcript(&raw);
-    let own_turn = "now check test-mint and fmba-3";
+    let own_turn = "now check lab-linux and lab-mac";
     assert!(
         parsed
             .user_text
@@ -1462,8 +1462,8 @@ fn a_pasted_edamame_alert_is_not_the_humans_words() {
     );
     let alert_turn = parsed.user_text.trim_end_matches(own_turn);
     for quoted in [
-        "test-mint",
-        "fmba-3",
+        "lab-linux",
+        "lab-mac",
         "github.com:*",
         "Evidence category",
         "Adjudication",
@@ -1510,7 +1510,7 @@ fn a_pasted_alert_card_of_any_category_is_dropped_with_its_reasoning() {
 
 #[test]
 fn a_port_a_tool_result_lists_is_not_a_port_hint() {
-    // FP-DIV-15 (2.0.7 FP lab, kralizec-3): the session ran `netstat` to see
+    // FP-DIV-15 (2.0.7 FP lab, lab-mac-2): the session ran `netstat` to see
     // which ports the app and the helper held; every port of the listing
     // became a parser hint, joined the agent plane, and 23 / 53 / 445 graded
     // as ports the agent granted itself. A listing is a fact about this
@@ -1562,6 +1562,13 @@ fn a_port_a_tool_result_lists_is_not_a_port_hint() {
     );
 }
 
+#[cfg(unix)]
+fn read_database(path: &Path) -> anyhow::Result<i64> {
+    let opened = super::database::Database::open(crate::regular_file::open(path, true)?)?;
+    let threads = opened.query_row("SELECT count(*) FROM threads", [], |row| row.get(0));
+    Ok(threads?)
+}
+
 /// What is found where a store's file belongs, and is no file, is passed over:
 /// the sessions beside it are read.
 #[cfg(unix)]
@@ -1594,9 +1601,7 @@ fn what_is_no_regular_file_is_no_transcript() {
             super::read_transcript_capped_tailed(path).is_ok()
         }),
         ("its launches", super::launch::reads),
-        ("a database", |path| {
-            super::database::Database::open(path).is_ok()
-        }),
+        ("a database", |path| read_database(path).is_ok()),
     ];
     for (what, read) in readers {
         let pipe = pipe.clone();
@@ -1610,22 +1615,54 @@ fn what_is_no_regular_file_is_no_transcript() {
         .execute_batch("CREATE TABLE threads (id TEXT)")
         .expect("write");
     drop(written);
-    let read = |database: &Path| {
-        let opened = super::database::Database::open(database)?;
-        let rows = opened.query_row("SELECT count(*) FROM threads", [], |row| {
-            row.get::<_, i64>(0)
-        });
-        anyhow::Ok(rows?)
-    };
-    assert_eq!(read(&database).expect("a database"), 0);
+    assert_eq!(read_database(&database).expect("a database"), 0);
     for beside in ["-wal", "-journal"] {
         let pipe = PathBuf::from(format!("{}{beside}", database.display()));
         put_a_pipe_at(&pipe);
         let database = database.clone();
         assert!(
-            answers(beside, move || read(&database).is_err()),
+            answers(beside, move || read_database(&database).is_err()),
             "{beside}"
         );
         std::fs::remove_file(&pipe).expect("remove");
+    }
+}
+
+/// A record that cannot be read takes no other's place: with room for one
+/// session, the one below it is told.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_file_that_cannot_be_read_takes_no_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let line = r#"{"type":"user","cwd":"/work/app","message":{"role":"user","content":"hello"}}"#;
+    for (agent, store) in [
+        ("claude_code", ".claude/projects/-work-app"),
+        ("codex", ".codex/sessions"),
+        ("cursor", ".cursor/projects/work-app/agent-transcripts"),
+        ("hermes", ".hermes/sessions"),
+        ("openclaw", ".openclaw/agents/main/sessions"),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = temp.path().join(store);
+        let (read, unread) = (store.join("read.jsonl"), store.join("unread.jsonl"));
+        write(&read, &format!("{line}\n"));
+        write(&unread, &format!("{line}\n"));
+        make_stale(&read, 60);
+        std::fs::set_permissions(&unread, PermissionsExt::from_mode(0o000)).expect("mode");
+        if std::fs::File::open(&unread).is_ok() {
+            // The system account reads everything.
+            return;
+        }
+        let one = CollectOptions {
+            limit: 1,
+            ..options()
+        };
+        let sessions = collect(agent, temp.path(), &one)
+            .expect("collect")
+            .payload
+            .sessions;
+        let found: Vec<_> = sessions.iter().map(|s| s.session_key.as_str()).collect();
+        assert_eq!(found, ["read"], "{agent}");
     }
 }

@@ -106,7 +106,7 @@ pub fn collect(home: &Path, options: &CollectOptions) -> anyhow::Result<CollectR
 
 /// Resolve the Codex home directory, honoring `CODEX_HOME` (the same override
 /// the Codex CLI/app respect) and falling back to `~/.codex`.
-fn resolve_codex_home(home: &Path) -> std::path::PathBuf {
+pub(crate) fn resolve_codex_home(home: &Path) -> std::path::PathBuf {
     std::env::var("CODEX_HOME")
         .ok()
         .map(std::path::PathBuf::from)
@@ -233,7 +233,10 @@ pub(crate) fn build_payload(
     let home_str = home.to_string_lossy().to_string();
     let mut sessions: Vec<CollectedRawSession> = Vec::new();
 
-    for candidate in candidates.into_iter().take(options.limit.max(1)) {
+    for (looked_at, candidate) in candidates.into_iter().enumerate() {
+        if super::canonical::is_enough(options.limit, sessions.len(), looked_at) {
+            break;
+        }
         // Cached by (path, mtime, size): unchanged transcripts skip the whole
         // parse+extract build, and a session built under one window is reused
         // verbatim when the window widens (see cursor.rs for the full rationale).
@@ -578,7 +581,8 @@ fn read_threads_as_sessions(
     use rusqlite::types::Value;
     use std::collections::HashMap;
 
-    let conn = super::database::Database::open(db_path)?;
+    let file = crate::regular_file::open_below(db_path, &[codex_home], home)?;
+    let conn = super::database::Database::open(file)?;
 
     // The threads table may be absent on an older/newer schema; treat that as
     // "nothing to ingest" rather than an error.
@@ -625,10 +629,9 @@ fn read_threads_as_sessions(
     }
     newest.keep_to_the_limit();
 
-    let workspace_root = home.to_string_lossy().to_string();
     let mut out = Vec::new();
     for (_, map) in newest.threads {
-        if let Some(session) = thread_row_to_session(&map, codex_home, &workspace_root) {
+        if let Some(session) = thread_row_to_session(&map, codex_home, home) {
             out.push(session);
         }
     }
@@ -757,28 +760,39 @@ fn value_i64(
     }
 }
 
-/// Resolve a thread's `rollout_path` against the likely roots: an absolute
-/// path as-is, `~/` expanded against the user home, relative to ~/.codex, and
-/// relative to ~/.codex/sessions.
+/// Opens the rollout a thread names in `rollout_path`: an absolute path, one
+/// below the user's home (`~/`), below ~/.codex or below ~/.codex/sessions.
+///
+/// The path is whatever a program of the user wrote in the database, so only
+/// a rollout of Codex is opened: one that is, once open, below its home or
+/// one of the folders it keeps sessions in (which may be links), and the
+/// user's. Returned with the path it was opened by, as the walk of the
+/// sessions names it.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn resolve_rollout_path(codex_home: &Path, rollout_path: &str) -> Option<std::path::PathBuf> {
+fn open_rollout(
+    codex_home: &Path,
+    home: &Path,
+    rollout_path: &str,
+) -> Option<(PathBuf, std::fs::File)> {
     let raw = rollout_path.trim();
     if raw.is_empty() {
         return None;
     }
-    let home_relative = raw
-        .strip_prefix("~/")
-        .and_then(|rest| codex_home.parent().map(|user_home| user_home.join(rest)));
+    let sessions = codex_home.join("sessions");
+    let archived = codex_home.join("archived_sessions");
     let candidates = [
-        home_relative,
-        Some(std::path::PathBuf::from(raw)),
+        raw.strip_prefix("~/")
+            .and_then(|rest| codex_home.parent().map(|user_home| user_home.join(rest))),
+        Some(PathBuf::from(raw)).filter(|path| path.is_absolute()),
         Some(codex_home.join(raw)),
-        Some(codex_home.join("sessions").join(raw)),
+        Some(sessions.join(raw)),
     ];
-    candidates
-        .into_iter()
-        .flatten()
-        .find(|candidate| candidate.is_file())
+    candidates.into_iter().flatten().find_map(|path| {
+        let file =
+            crate::regular_file::open_below(&path, &[codex_home, &sessions, &archived], home)
+                .ok()?;
+        Some((path, file))
+    })
 }
 
 /// Build a `CollectedRawSession` from a single `threads` row. Rollout-file text
@@ -788,8 +802,9 @@ fn resolve_rollout_path(codex_home: &Path, rollout_path: &str) -> Option<std::pa
 fn thread_row_to_session(
     map: &std::collections::HashMap<String, rusqlite::types::Value>,
     codex_home: &Path,
-    workspace_root: &str,
+    home: &Path,
 ) -> Option<CollectedRawSession> {
+    let workspace_root = &home.to_string_lossy();
     let updated_secs = row_updated_secs(map);
     let created_secs = value_i64(map, "created_at_ms")
         .map(|ms| ms / 1000)
@@ -817,9 +832,9 @@ fn thread_row_to_session(
     // here (OS-cached bytes) and correct.
     let (mut user_text, mut assistant_text, mut raw_text, source_path) = rollout_path
         .as_deref()
-        .and_then(|rp| resolve_rollout_path(codex_home, rp))
-        .and_then(|path| {
-            super::read_transcript_for_session(&path)
+        .and_then(|rp| open_rollout(codex_home, home, rp))
+        .and_then(|(path, file)| {
+            super::read_open_transcript_for_session(file)
                 .ok()
                 .map(|raw| (path, super::parsing::parse_jsonl_transcript(&raw)))
         })
@@ -948,7 +963,11 @@ fn thread_row_to_session(
         // cwds stay as the workspace signal; desktop sandbox cwds under
         // ~/Documents/Codex collapse onto ~/.codex so Path shows one Codex
         // node for both Codex.app and the CLI store.
-        workspace_hint: codex_workspace_hint(cwd.as_deref(), codex_home, Path::new(workspace_root)),
+        workspace_hint: codex_workspace_hint(
+            cwd.as_deref(),
+            codex_home,
+            Path::new(&**workspace_root),
+        ),
         tool_events: Vec::new(),
         denylist_bypass_events: Vec::new(),
         launch_context: Default::default(),
@@ -1089,6 +1108,66 @@ mod sqlite_tests {
         assert_eq!(session.source_path, rollout.to_string_lossy());
         // CLI project cwd is preserved so Path can show a real workspace disc.
         assert_eq!(session.workspace_hint, "/work/project");
+    }
+
+    /// The database is what a program of the user wrote: a path in it leads
+    /// to a rollout of Codex, or is not read.
+    #[test]
+    fn a_thread_leads_to_a_rollout_of_codex_only() {
+        const ROLLOUT: &str = "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"what the rollout says\"}]}}\n";
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let codex_home = home.join(".codex");
+        let db = create_state_db(&codex_home);
+        let (sessions, archived) = (
+            codex_home.join("sessions"),
+            codex_home.join("archived_sessions"),
+        );
+        let (other, moved) = (home.join("other"), home.join("moved"));
+        for folder in [&sessions, &other, &moved] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("r.jsonl"), ROLLOUT).unwrap();
+        }
+        #[cfg(unix)]
+        let linked = {
+            use std::os::unix::fs::symlink;
+            symlink(&moved, &archived).unwrap();
+            symlink(&other, codex_home.join("link")).unwrap();
+            symlink(other.join("r.jsonl"), sessions.join("link.jsonl")).unwrap();
+            true
+        };
+        #[cfg(not(unix))]
+        let linked = false;
+
+        let outside = other.join("r.jsonl").to_string_lossy().to_string();
+        let through_a_link = sessions.join("link.jsonl").to_string_lossy().to_string();
+        let own = sessions.join("r.jsonl").to_string_lossy().to_string();
+        let put_away = archived.join("r.jsonl").to_string_lossy().to_string();
+        for (path, is_read) in [
+            (own.as_str(), true),
+            ("~/.codex/sessions/r.jsonl", true),
+            ("sessions/r.jsonl", true),
+            ("r.jsonl", true),
+            // A folder of sessions that was moved to another disk.
+            (put_away.as_str(), linked),
+            (outside.as_str(), false),
+            ("~/other/r.jsonl", false),
+            ("../other/r.jsonl", false),
+            ("sessions/../../other/r.jsonl", false),
+            (through_a_link.as_str(), false),
+            ("link/r.jsonl", false),
+        ] {
+            Connection::open(&db)
+                .unwrap()
+                .execute("DELETE FROM threads", [])
+                .unwrap();
+            insert_thread(&db, "t", "", "asked", "", "/work", path, now_ms());
+            let found = collect_sqlite_sessions(&codex_home, home, &CollectOptions::default());
+            assert_eq!(found.len(), 1, "{path}");
+            let told = found[0].user_text.contains("what the rollout says");
+            assert_eq!(told, is_read, "{path}");
+            assert_eq!(found[0].user_text.contains("asked"), !is_read, "{path}");
+        }
     }
 
     #[test]

@@ -9,22 +9,29 @@
 //! canonical OS path?* An impostor can satisfy a name or path pattern;
 //! it cannot satisfy a signature verification.
 //!
-//! Current scope: macOS implementation via `codesign` with an
-//! `anchor apple` requirement (OS binaries pass; Developer ID /
-//! ad-hoc / unsigned binaries fail). Windows (Authenticode) and Linux
-//! (dpkg/rpm ownership) are not implemented yet; on those platforms the verdict is
-//! `None` (unmeasured) -- callers MUST NOT treat `None` as either a
-//! positive or a negative, per the no-permissive-`#[cfg]`-fallback
-//! rule.
+//! macOS asks `codesign` with an `anchor apple` requirement (OS binaries
+//! pass; Developer ID / ad-hoc / unsigned binaries fail), Windows verifies
+//! Authenticode and the catalogs in process, and Linux asks dpkg and rpm which
+//! package owns the file. A verdict of `None` is unmeasured: on another
+//! platform, or where the tool did not answer within [`VERIFICATION_LIMIT`].
+//! Callers MUST NOT treat it as either a positive or a negative, per the
+//! no-permissive-`#[cfg]`-fallback rule.
 //!
-//! Verification shells out to the platform tool, so results are cached
-//! keyed by `(path, mtime, size)`; binaries change rarely and the
-//! enrichment tick re-queries the same handful of paths every cycle.
+//! A verification can run a platform tool, so results are cached keyed by
+//! `(path, mtime, size, change time)`; binaries change rarely and the
+//! enrichment tick re-queries the same handful of paths every cycle. At the
+//! cache's cap the verdicts used the longest ago go first.
 
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use undeadlock::CustomDashMap;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::bounded_command::run_until;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use crate::bounded_command::Ran;
 
 /// Signing/provenance verdict for one binary path.
 ///
@@ -52,6 +59,12 @@ pub struct BinaryAttestation {
     /// package on Linux. `Some` means the binary was installed by a named
     /// publisher or package: the INSTALLED-BY relation (2.2).
     pub publisher: Option<String>,
+    /// Who the signing certificate was issued to, where `publisher` is only
+    /// the name it shows: its organization and country, on Windows. Two
+    /// organizations can have certificates that show one name. `None` on the
+    /// other platforms (a team or a package has one name), for a certificate
+    /// without an organization, and from a helper that sends none.
+    pub publisher_identity: Option<String>,
     /// When the file the verdict was read from last changed (Unix
     /// milliseconds, rounded up): its data, its name or its attributes. The
     /// inode's change time on Unix, NTFS's `ChangeTime` on Windows. Read
@@ -66,6 +79,8 @@ pub struct BinaryAttestation {
     pub file_changed_at_ms: Option<u64>,
 }
 
+/// Most verdicts the cache keeps. At the cap, the verdicts that were asked
+/// for the longest ago go ([`VerdictCache::make_room`]), never all of them.
 const CACHE_MAX_ENTRIES: usize = 4096;
 
 /// Wall-clock budget of the verifications of one [`attest_binaries`] batch.
@@ -78,6 +93,28 @@ pub const BINARY_ATTESTATION_BUDGET: Duration = Duration::from_secs(20);
 /// or a path with no readable file, costs no verification and does not
 /// count.
 pub const MAX_ATTESTED_BINARIES: usize = 512;
+
+/// Longest one path's verification waits for the platform's tools. What did
+/// not answer by then measured nothing, and is asked again aside
+/// ([`SLOW_VERIFICATION_LIMIT`]).
+const VERIFICATION_LIMIT: Duration = Duration::from_secs(10);
+
+/// The same for a verification that holds up nobody: `codesign` reads all of
+/// an application, which can be several gigabytes.
+const SLOW_VERIFICATION_LIMIT: Duration = Duration::from_secs(180);
+
+/// How long an unmeasured verdict is served before the tools are asked about
+/// its file again: what kept them from answering may have passed.
+const UNMEASURED_IS_KEPT: Duration = Duration::from_secs(600);
+
+/// What the platform says of the signature of a file. By default nothing was
+/// measured.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Signature {
+    platform_signed: Option<bool>,
+    publisher: Option<String>,
+    publisher_identity: Option<String>,
+}
 
 /// One path's verdict in an [`AttestationBatch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,12 +136,98 @@ pub struct AttestationBatch {
     pub truncated: bool,
 }
 
+/// One path's kept verdict. The attestation holds the file's change time,
+/// compared with the file's as well: a file put in the place of another with
+/// its size and dates is verified again.
+struct KeptVerdict {
+    mtime_secs: u64,
+    size: u64,
+    attestation: BinaryAttestation,
+    made: Instant,
+    /// The cache's count of uses when this one was last served or made.
+    last_used: AtomicU64,
+}
+
+/// The verdicts by path, at most `max` of them.
+struct VerdictCache {
+    entries: CustomDashMap<String, KeptVerdict>,
+    max: usize,
+    uses: AtomicU64,
+}
+
+impl VerdictCache {
+    fn new(name: &str, max: usize) -> Self {
+        Self {
+            entries: CustomDashMap::new(name),
+            max,
+            uses: AtomicU64::new(0),
+        }
+    }
+
+    fn next_use(&self) -> u64 {
+        self.uses.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The kept verdict of `path` when `is_of_the_file` says it is of the
+    /// file that is there. Serving it is a use.
+    fn get(
+        &self,
+        path: &str,
+        is_of_the_file: impl Fn(&KeptVerdict) -> bool,
+    ) -> Option<BinaryAttestation> {
+        let entry = self.entries.get(path)?;
+        let kept = entry.value();
+        if !is_of_the_file(kept) {
+            return None;
+        }
+        kept.last_used.store(self.next_use(), Ordering::Relaxed);
+        Some(kept.attestation.clone())
+    }
+
+    fn insert(&self, path: &str, mtime_secs: u64, size: u64, attestation: BinaryAttestation) {
+        self.make_room();
+        let kept = KeptVerdict {
+            mtime_secs,
+            size,
+            attestation,
+            made: Instant::now(),
+            last_used: AtomicU64::new(self.next_use()),
+        };
+        self.entries.insert(path.to_string(), kept);
+    }
+
+    fn remove(&self, path: &str) {
+        self.entries.remove(path);
+    }
+
+    /// At the cap, drop the eighth of the verdicts that was used the longest
+    /// ago. A batch makes at most [`MAX_ATTESTED_BINARIES`] verdicts, so the
+    /// programs every batch asks about (the host's own) stay, however many
+    /// programs run once from a path of their own in between.
+    fn make_room(&self) {
+        if self.entries.len() < self.max {
+            return;
+        }
+        let mut uses: Vec<u64> = self
+            .entries
+            .iter()
+            .map(|entry| entry.value().last_used.load(Ordering::Relaxed))
+            .collect();
+        let kept = self.max - (self.max / 8).max(1);
+        let Some(last_dropped) = uses.len().checked_sub(kept + 1) else {
+            return;
+        };
+        // Every use has its own number, and one made since is above it.
+        let (_, newest_dropped, _) = uses.select_nth_unstable(last_dropped);
+        let newest_dropped = *newest_dropped;
+        self.entries
+            .retain(|_, kept| kept.last_used.load(Ordering::Relaxed) > newest_dropped);
+    }
+}
+
 lazy_static! {
-    /// path -> (mtime_secs, size, attestation). The attestation holds the
-    /// file's change time, compared with the file's as well: a file put in
-    /// the place of another with its size and dates is verified again.
-    static ref ATTESTATION_CACHE: CustomDashMap<String, (u64, u64, BinaryAttestation)> =
-        CustomDashMap::new("publisher_attestation_cache");
+    static ref ATTESTATION_CACHE: VerdictCache =
+        VerdictCache::new("publisher_attestation_cache", CACHE_MAX_ENTRIES);
 }
 
 /// Canonical OS install-path predicate (the canonical-path half of the
@@ -125,6 +248,17 @@ pub fn is_canonical_os_path(path: &str) -> bool {
         // canonical OS path for the BS-9 platform-requester rule.
         || normalized.starts_with("c:/program files/windows defender/")
         || normalized.starts_with("c:/programdata/microsoft/windows defender/")
+}
+
+/// Whether `path` is the image of the Windows service control manager, the
+/// program that starts every service. A location the operating system fixes,
+/// like those of [`is_canonical_os_path`]. A service is registered with
+/// administrator rights only, and the manager is a protected process: another
+/// program cannot name it as the parent of a process it creates.
+pub fn is_windows_service_manager(path: &str) -> bool {
+    path.trim()
+        .replace('\\', "/")
+        .eq_ignore_ascii_case("c:/windows/system32/services.exe")
 }
 
 /// Verify every path (deduplicated, in the order given; the verifications
@@ -187,6 +321,7 @@ fn attest_binaries_until<Pending>(
 }
 
 /// What verifying a path needs once its cache entry is missing or stale.
+#[derive(Clone)]
 struct PendingVerification {
     canonical_path: bool,
     mtime_secs: u64,
@@ -233,16 +368,23 @@ fn unix_ms_of_filetime(ticks: i64) -> Option<u64> {
 /// file is unchanged, an unmeasured one when no program is there;
 /// otherwise what verifying it needs.
 fn known_attestation(path: &str) -> Result<BinaryAttestation, PendingVerification> {
+    known_in(&ATTESTATION_CACHE, path)
+}
+
+fn known_in(cache: &VerdictCache, path: &str) -> Result<BinaryAttestation, PendingVerification> {
     let canonical_path = is_canonical_os_path(path);
     let metadata = match std::fs::metadata(path) {
         // A program or its bundle: a verifier opens nothing else.
         Ok(meta) if meta.is_file() || meta.is_dir() => meta,
         _ => {
-            // Binary not readable/present: signature state unmeasured.
+            // Binary not readable/present: signature state unmeasured. A
+            // verdict of the file that was there is nobody's any more.
+            cache.remove(path);
             return Ok(BinaryAttestation {
                 canonical_path,
                 platform_signed: None,
                 publisher: None,
+                publisher_identity: None,
                 file_changed_at_ms: None,
             });
         }
@@ -256,15 +398,13 @@ fn known_attestation(path: &str) -> Result<BinaryAttestation, PendingVerificatio
     let size = metadata.len();
     let changed_at_ms = file_changed_at_ms(path, &metadata);
 
-    let cached = ATTESTATION_CACHE
-        .get(path)
-        .filter(|entry| {
-            let (cached_mtime, cached_size, attestation) = entry.value();
-            *cached_mtime == mtime_secs
-                && *cached_size == size
-                && attestation.file_changed_at_ms == changed_at_ms
-        })
-        .map(|entry| entry.value().2.clone());
+    let cached = cache.get(path, |kept| {
+        kept.mtime_secs == mtime_secs
+            && kept.size == size
+            && kept.attestation.file_changed_at_ms == changed_at_ms
+            && (kept.attestation.platform_signed.is_some()
+                || kept.made.elapsed() < UNMEASURED_IS_KEPT)
+    });
     match cached {
         Some(attestation) => Ok(attestation),
         None => Err(PendingVerification {
@@ -277,9 +417,46 @@ fn known_attestation(path: &str) -> Result<BinaryAttestation, PendingVerificatio
 }
 
 /// Verify `path` and cache the verdict under its file's mtime, size and
-/// change time.
+/// change time. One the platform's tools need longer for is unmeasured now
+/// and verified aside, one at a time: a later call finds its verdict.
 fn verify_and_cache(path: &str, pending: PendingVerification) -> BinaryAttestation {
-    let (platform_signed, publisher) = verify_platform_signature(path);
+    static IS_ONE_ASIDE: AtomicBool = AtomicBool::new(false);
+    let deadline = Instant::now() + VERIFICATION_LIMIT;
+    let verify = |deadline| move |path: &str| verify_platform_signature(path, deadline);
+    let attestation = verify_with(path, pending.clone(), verify(deadline));
+    if attestation.platform_signed.is_none()
+        && Instant::now() >= deadline
+        && !IS_ONE_ASIDE.swap(true, Ordering::Relaxed)
+    {
+        let path = path.to_string();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + SLOW_VERIFICATION_LIMIT;
+            verify_with(&path, pending, verify(deadline));
+            IS_ONE_ASIDE.store(false, Ordering::Relaxed);
+        });
+    }
+    attestation
+}
+
+fn verify_with(
+    path: &str,
+    pending: PendingVerification,
+    verify: impl FnOnce(&str) -> Signature,
+) -> BinaryAttestation {
+    verify_in(&ATTESTATION_CACHE, path, pending, verify)
+}
+
+fn verify_in(
+    cache: &VerdictCache,
+    path: &str,
+    pending: PendingVerification,
+    verify: impl FnOnce(&str) -> Signature,
+) -> BinaryAttestation {
+    let Signature {
+        platform_signed,
+        publisher,
+        publisher_identity,
+    } = verify(path);
     // Read again: a file that changed while it was verified changed at the
     // later of the two. Gone meanwhile, whose verdict it is is unmeasured.
     let changed_after = std::fs::metadata(path)
@@ -289,6 +466,7 @@ fn verify_and_cache(path: &str, pending: PendingVerification) -> BinaryAttestati
         canonical_path: pending.canonical_path,
         platform_signed,
         publisher,
+        publisher_identity,
         file_changed_at_ms: pending
             .changed_at_ms
             .zip(changed_after)
@@ -297,16 +475,10 @@ fn verify_and_cache(path: &str, pending: PendingVerification) -> BinaryAttestati
     // A file that changed meanwhile: which of the two contents the verdict
     // is of is not known, so the next ask verifies again.
     if changed_after != pending.changed_at_ms {
-        ATTESTATION_CACHE.remove(path);
+        cache.remove(path);
         return attestation;
     }
-    if ATTESTATION_CACHE.len() >= CACHE_MAX_ENTRIES {
-        ATTESTATION_CACHE.clear();
-    }
-    ATTESTATION_CACHE.insert(
-        path.to_string(),
-        (pending.mtime_secs, pending.size, attestation.clone()),
-    );
+    cache.insert(path, pending.mtime_secs, pending.size, attestation.clone());
     attestation
 }
 
@@ -322,49 +494,50 @@ pub fn attest_binary(path: &str) -> BinaryAttestation {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_platform_signature(path: &str) -> (Option<bool>, Option<String>) {
-    use std::process::Command;
+fn verify_platform_signature(path: &str, deadline: Instant) -> Signature {
+    codesign_signature(|arguments| {
+        let mut codesign = std::process::Command::new("/usr/bin/codesign");
+        run_until(codesign.args(arguments).arg(path), deadline)
+    })
+}
+
+/// The signature as `codesign` tells it. `ask` runs it on the file, and is
+/// `None` when it did not end in time: nothing is then measured, a signer
+/// that was not told included.
+#[cfg(any(target_os = "macos", test))]
+fn codesign_signature(ask: impl Fn(&[&str]) -> Option<Ran>) -> Signature {
     // `-R=anchor apple` restricts verification to Apple's own signing
     // chain: OS binaries pass, Developer ID / ad-hoc / unsigned
     // binaries fail. A verification failure is a MEASURED negative
-    // (`Some(false)`); only a failure to run codesign itself is
-    // unmeasured (`None`).
-    // NOTE: codesign has no `--quiet`; `.output()` already swallows
-    // stdout/stderr, the exit status is the verdict.
-    let verify = Command::new("/usr/bin/codesign")
-        .args(["--verify", "-R=anchor apple", path])
-        .output();
-    let (signed, exit_code) = match verify {
-        Ok(output) => (
-            classify_codesign_verify(
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
-            ),
-            output.status.code(),
-        ),
-        Err(_) => return (None, None),
+    // (`Some(false)`).
+    // NOTE: codesign has no `--quiet`; the exit status is the verdict.
+    let Some(verified) = ask(&["--verify", "-R=anchor apple"]) else {
+        return Signature::default();
     };
-    if signed.is_none() {
-        return (None, None);
-    }
+    let signed = classify_codesign_verify(verified.code, &verified.stderr);
     // The signer only of a signature that verified (0 Apple, 3 another
     // signer): a modified or unsigned binary still prints its old authority,
     // and a publisher must mean a valid signature on every platform (the
     // Windows arm reports one only for a verified Authenticode signer). An
     // ad-hoc signature has no authority: no publisher.
-    if !matches!(exit_code, Some(0) | Some(3)) {
-        return (signed, None);
+    if !matches!(verified.code, Some(0) | Some(3)) {
+        return Signature {
+            platform_signed: signed,
+            ..Signature::default()
+        };
     }
-    let publisher = Command::new("/usr/bin/codesign")
-        .args(["--display", "--verbose=2", path])
-        .output()
-        .ok()
-        .and_then(|output| {
-            let text = String::from_utf8_lossy(&output.stderr).to_string();
-            text.lines()
-                .find_map(|line| line.strip_prefix("Authority=").map(str::to_string))
-        });
-    (signed, publisher)
+    let Some(shown) = ask(&["--display", "--verbose=2"]).filter(|shown| shown.code == Some(0))
+    else {
+        return Signature::default();
+    };
+    Signature {
+        platform_signed: signed,
+        publisher: shown
+            .stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("Authority=").map(str::to_string)),
+        ..Signature::default()
+    }
 }
 
 /// Verdict of `codesign --verify -R=anchor apple`: 0 is Apple's signature; 3
@@ -372,7 +545,7 @@ fn verify_platform_signature(path: &str) -> (Option<bool>, Option<String>) {
 /// when codesign says the code is unsigned or its signature is broken. Every
 /// other failure (the file could not be read, the sandbox refused the
 /// trust-settings lookup, codesign itself failed) measured nothing.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn classify_codesign_verify(exit_code: Option<i32>, stderr: &str) -> Option<bool> {
     match exit_code {
         Some(0) => Some(true),
@@ -394,9 +567,21 @@ fn classify_codesign_verify(exit_code: Option<i32>, stderr: &str) -> Option<bool
     }
 }
 
+/// In process and without the network: no tool that could keep it waiting.
 #[cfg(target_os = "windows")]
-fn verify_platform_signature(path: &str) -> (Option<bool>, Option<String>) {
+fn verify_platform_signature(path: &str, _deadline: Instant) -> Signature {
     windows_trust::verify(path)
+}
+
+/// The platform publisher of Windows, mirroring macOS's `-R=anchor apple`: a
+/// valid signature by anyone else is a measured `false` with the signer as
+/// publisher (what `attest_binary` reports for a Developer ID binary).
+/// `organization` is who the certificate was issued to, where it says so: the
+/// name it shows is not enough.
+#[cfg(any(target_os = "windows", test))]
+fn is_platform_signer(signer: &str, organization: Option<&str>) -> bool {
+    signer.trim().starts_with("Microsoft ")
+        && organization.is_none_or(|organization| organization.trim() == "Microsoft Corporation")
 }
 
 /// In-process Authenticode + catalog verification through `WinVerifyTrust`
@@ -411,8 +596,9 @@ fn verify_platform_signature(path: &str) -> (Option<bool>, Option<String>) {
 /// `None` only when the API could not run at all.
 #[cfg(target_os = "windows")]
 mod windows_trust {
+    use super::{is_platform_signer, Signature};
     use std::ffi::c_void;
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::{GUID, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GENERIC_READ, HANDLE, HWND, TRUST_E_NOSIGNATURE,
     };
@@ -422,7 +608,8 @@ mod windows_trust {
         CryptCATCatalogInfoFromContext, CATALOG_INFO,
     };
     use windows::Win32::Security::Cryptography::{
-        CertGetNameStringW, BCRYPT_SHA256_ALGORITHM, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        szOID_COUNTRY_NAME, szOID_ORGANIZATION_NAME, CertGetNameStringW, BCRYPT_SHA256_ALGORITHM,
+        CERT_CONTEXT, CERT_NAME_ATTR_TYPE, CERT_NAME_SIMPLE_DISPLAY_TYPE,
     };
     use windows::Win32::Security::WinTrust::{
         WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
@@ -491,15 +678,23 @@ mod windows_trust {
         }
     }
 
+    /// Who a signing certificate was issued to.
+    struct Signer {
+        /// The name it shows.
+        name: String,
+        organization: Option<String>,
+        country: Option<String>,
+    }
+
     /// Outcome of one `WinVerifyTrust` call.
     enum Verdict {
-        Valid(Option<String>),
+        Valid(Option<Signer>),
         NoSignature,
         Invalid,
     }
 
-    /// Run the verify action, pull the signer's simple display name from
-    /// the provider state, and close the state handle.
+    /// Run the verify action, pull the signer from the provider state, and
+    /// close the state handle.
     unsafe fn run_wvt(data: &mut WINTRUST_DATA) -> Verdict {
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
         data.dwStateAction = WTD_STATEACTION_VERIFY;
@@ -509,7 +704,7 @@ mod windows_trust {
             data as *mut WINTRUST_DATA as *mut c_void,
         );
         let verdict = if status == 0 {
-            Verdict::Valid(signer_name(data.hWVTStateData))
+            Verdict::Valid(signer(data.hWVTStateData))
         } else if status == TRUST_E_NOSIGNATURE.0 {
             Verdict::NoSignature
         } else {
@@ -524,7 +719,7 @@ mod windows_trust {
         verdict
     }
 
-    unsafe fn signer_name(state: HANDLE) -> Option<String> {
+    unsafe fn signer(state: HANDLE) -> Option<Signer> {
         let prov = WTHelperProvDataFromStateData(state);
         if prov.is_null() {
             return None;
@@ -537,8 +732,22 @@ mod windows_trust {
         if cert.is_null() {
             return None;
         }
+        Some(Signer {
+            name: name_of(cert, None)?,
+            organization: name_of(cert, Some(szOID_ORGANIZATION_NAME)),
+            country: name_of(cert, Some(szOID_COUNTRY_NAME)),
+        })
+    }
+
+    /// The name a certificate shows, or one part of the name it was issued to.
+    unsafe fn name_of(cert: *const CERT_CONTEXT, part: Option<PCSTR>) -> Option<String> {
+        let kind = match part {
+            Some(_) => CERT_NAME_ATTR_TYPE,
+            None => CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        };
         let mut buf = vec![0u16; 256];
-        let len = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, Some(&mut buf));
+        let part = part.map(|part| part.0 as *const c_void);
+        let len = CertGetNameStringW(cert, kind, 0, part, Some(&mut buf));
         if len <= 1 {
             return None;
         }
@@ -655,26 +864,35 @@ mod windows_trust {
         result
     }
 
-    /// The platform publisher, mirroring macOS's `-R=anchor apple`: a valid
-    /// signature by anyone else is a measured `false` with the signer as
-    /// publisher (what `attest_binary` reports for a Developer ID binary).
-    fn is_platform_signer(signer: &str) -> bool {
-        signer.trim().starts_with("Microsoft ")
-    }
-
-    fn verdict_to_result(verdict: Verdict) -> (Option<bool>, Option<String>) {
-        match verdict {
-            Verdict::Valid(signer) => {
-                let platform = signer.as_deref().is_some_and(is_platform_signer);
-                (Some(platform), signer)
-            }
-            Verdict::Invalid | Verdict::NoSignature => (Some(false), None),
+    fn signature(verdict: Verdict) -> Signature {
+        let Verdict::Valid(signer) = verdict else {
+            return Signature {
+                platform_signed: Some(false),
+                ..Signature::default()
+            };
+        };
+        let Some(signer) = signer else {
+            return Signature {
+                platform_signed: Some(false),
+                ..Signature::default()
+            };
+        };
+        let organization = signer.organization.as_deref();
+        Signature {
+            platform_signed: Some(is_platform_signer(&signer.name, organization)),
+            publisher_identity: organization.map(|organization| {
+                format!(
+                    "{organization}, {}",
+                    signer.country.as_deref().unwrap_or_default()
+                )
+            }),
+            publisher: Some(signer.name),
         }
     }
 
-    pub fn verify(path: &str) -> (Option<bool>, Option<String>) {
+    pub fn verify(path: &str) -> Signature {
         if path.trim().is_empty() {
-            return (None, None);
+            return Signature::default();
         }
         let path_w = wide(path);
         // SAFETY: every pointer handed to the Win32 calls outlives the call
@@ -683,10 +901,10 @@ mod windows_trust {
         unsafe {
             match verify_embedded(&path_w) {
                 Verdict::NoSignature => match verify_catalog(&path_w) {
-                    Some(verdict) => verdict_to_result(verdict),
-                    None => (None, None),
+                    Some(verdict) => signature(verdict),
+                    None => Signature::default(),
                 },
-                verdict => verdict_to_result(verdict),
+                verdict => signature(verdict),
             }
         }
     }
@@ -765,81 +983,179 @@ fn package_query_paths(path: &str) -> Vec<String> {
     paths
 }
 
+/// The programs that know which package a file is of.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageManager {
+    Dpkg,
+    Rpm,
+}
+
+/// What a package manager says of one path.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Owner {
+    Package(String),
+    /// No package has the file that is there.
+    Nobody,
+    /// It could not tell.
+    Untold,
+}
+
+// Linux analogue of a platform signature: package-manager ownership
+// of the binary path. A canonical-path binary owned by NO package
+// is the relocated-impostor class (locally built tools install to
+// /usr/local, which is deliberately non-canonical, so `make
+// install` artifacts never reach this check). dpkg first, rpm as
+// the fallback; a host with neither manager is unmeasured (`None`).
 #[cfg(target_os = "linux")]
-fn verify_platform_signature(path: &str) -> (Option<bool>, Option<String>) {
-    use std::process::Command;
-    // Linux analogue of a platform signature: package-manager ownership
-    // of the binary path. A canonical-path binary owned by NO package
-    // is the relocated-impostor class (locally built tools install to
-    // /usr/local, which is deliberately non-canonical, so `make
-    // install` artifacts never reach this check). dpkg first, rpm as
-    // the fallback; a host with neither manager is unmeasured (`None`).
+fn verify_platform_signature(path: &str, deadline: Instant) -> Signature {
     // Each manager runs by its absolute path in the system directories,
     // never through PATH: posture runs this as root, and a root process
     // started with `sudo -E` keeps the caller's PATH.
-    let candidates = package_query_paths(path);
+    let present: Vec<_> = [(PackageManager::Dpkg, "dpkg"), (PackageManager::Rpm, "rpm")]
+        .into_iter()
+        .filter_map(|(manager, name)| {
+            crate::account_session::linux_system_binary(name).map(|program| (manager, program))
+        })
+        .collect();
+    let managers: Vec<_> = present.iter().map(|(manager, _)| *manager).collect();
+    package_signature(&package_query_paths(path), &managers, |manager, path| {
+        let (_, program) = present.iter().find(|(present, _)| *present == manager)?;
+        let mut command = std::process::Command::new(program);
+        match manager {
+            PackageManager::Dpkg => command.arg("-S").arg(dpkg_pattern(path)),
+            PackageManager::Rpm => command.arg("-qf").arg(path),
+        };
+        // What they say is read: in one language.
+        run_until(command.env("LC_ALL", "C"), deadline)
+    })
+}
 
-    let mut dpkg_present = false;
-    if let Some(dpkg) = crate::account_session::linux_system_binary("dpkg") {
-        for candidate in &candidates {
-            match Command::new(&dpkg)
-                .args(["-S", candidate.as_str()])
-                .output()
-            {
-                Ok(output) => {
-                    dpkg_present = true;
-                    if output.status.success() {
-                        let text = String::from_utf8_lossy(&output.stdout);
-                        let package = text
-                            .split(':')
-                            .next()
-                            .map(|name| name.trim().to_string())
-                            .filter(|name| !name.is_empty());
-                        return (Some(true), package);
+/// Asks each manager for the owner of each spelling of a path. `ask` is `None`
+/// for one that did not start, or did not end in time: nothing is measured
+/// then. That no package has the file is for the first manager to say, whose
+/// host it is.
+#[cfg(any(target_os = "linux", test))]
+fn package_signature(
+    paths: &[String],
+    managers: &[PackageManager],
+    mut ask: impl FnMut(PackageManager, &str) -> Option<Ran>,
+) -> Signature {
+    let mut has_none = None;
+    for manager in managers {
+        let mut is_told = true;
+        for path in paths {
+            let Some(ran) = ask(*manager, path) else {
+                return Signature::default();
+            };
+            let owner = match manager {
+                PackageManager::Dpkg => dpkg_owner(&ran, path),
+                PackageManager::Rpm => rpm_owner(&ran),
+            };
+            match owner {
+                Owner::Package(name) => {
+                    return Signature {
+                        platform_signed: Some(true),
+                        publisher: Some(name),
+                        ..Signature::default()
                     }
-                    // dpkg exists and says "not owned" for this spelling of
-                    // the path: try the next candidate, then rpm below.
                 }
-                // dpkg could not run: the remaining candidates would fail
-                // the same way, so stop asking it.
-                Err(_) => break,
+                // Not of this spelling of the path: the next one.
+                Owner::Nobody => {}
+                Owner::Untold => is_told = false,
             }
         }
+        has_none.get_or_insert(is_told);
     }
+    Signature {
+        platform_signed: (has_none == Some(true)).then_some(false),
+        ..Signature::default()
+    }
+}
 
-    let mut rpm_present = false;
-    if let Some(rpm) = crate::account_session::linux_system_binary("rpm") {
-        for candidate in &candidates {
-            match Command::new(&rpm)
-                .args(["-qf", candidate.as_str()])
-                .output()
-            {
-                Ok(output) => {
-                    rpm_present = true;
-                    if output.status.success() {
-                        let package = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        return (Some(true), (!package.is_empty()).then_some(package));
-                    }
-                }
-                Err(_) => break,
+/// `path` as dpkg takes it: it reads `*`, `?`, `[` and `\` as a pattern, and
+/// a path is one file.
+#[cfg(any(target_os = "linux", test))]
+fn dpkg_pattern(path: &str) -> String {
+    let mut pattern = String::with_capacity(path.len());
+    for character in path.chars() {
+        if matches!(character, '*' | '?' | '[' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern
+}
+
+/// The owner in the answer of `dpkg -S`: `<package>[:<arch>][, ...]: <path>`.
+///
+/// Before it, a diversion has two lines of its own: the packages listed for
+/// the path then have their file under the other name, but for the one that
+/// diverted it, or all of them where the administrator did.
+#[cfg(any(target_os = "linux", test))]
+fn dpkg_owner(ran: &Ran, path: &str) -> Owner {
+    match ran.code {
+        Some(0) => {}
+        Some(1) => return Owner::Nobody,
+        _ => return Owner::Untold,
+    }
+    let name = |package: &str| {
+        let name = package.split(':').next().unwrap_or_default();
+        let is_name = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        (is_name && !name.is_empty()).then(|| name.to_string())
+    };
+    let mut owners: Vec<String> = Vec::new();
+    let mut diverted_by = None;
+    for line in ran.stdout.lines() {
+        if let Some(line) = line.strip_prefix("local diversion ") {
+            if line.strip_prefix("from: ") == Some(path) {
+                return Owner::Nobody;
             }
+        } else if let Some((by, from)) = line
+            .strip_prefix("diversion by ")
+            .and_then(|line| line.split_once(" from: "))
+        {
+            if from == path {
+                diverted_by = Some(by.to_string());
+            }
+        } else if let Some(packages) = line
+            .strip_suffix(path)
+            .and_then(|line| line.strip_suffix(": "))
+        {
+            owners.extend(packages.split(", ").filter_map(name));
         }
     }
+    let owner = owners
+        .into_iter()
+        .find(|owner| diverted_by.as_ref().is_none_or(|by| by == owner));
+    owner.map_or(Owner::Untold, Owner::Package)
+}
 
-    // A managed host that disclaims ownership is a measured negative; a host
-    // with neither package manager asserts nothing.
-    if dpkg_present || rpm_present {
-        (Some(false), None)
-    } else {
-        (None, None)
+/// The owner in the answer of `rpm -qf`: a package per line.
+#[cfg(any(target_os = "linux", test))]
+fn rpm_owner(ran: &Ran) -> Owner {
+    let first = ran.stdout.lines().map(str::trim).find(|l| !l.is_empty());
+    match (ran.code, first) {
+        (Some(0), Some(package)) => Owner::Package(package.to_string()),
+        (Some(_), _)
+            if [&ran.stdout, &ran.stderr]
+                .iter()
+                .any(|text| text.contains("is not owned by any package")) =>
+        {
+            Owner::Nobody
+        }
+        _ => Owner::Untold,
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn verify_platform_signature(_path: &str) -> (Option<bool>, Option<String>) {
+fn verify_platform_signature(_path: &str, _deadline: Instant) -> Signature {
     // Mobile / other platforms: unmeasured, asserts nothing (the
     // detector does not run enrichment there anyway).
-    (None, None)
+    Signature::default()
 }
 
 #[cfg(test)]
@@ -851,6 +1167,7 @@ mod batch_tests {
             canonical_path: true,
             platform_signed: Some(true),
             publisher: None,
+            publisher_identity: None,
             file_changed_at_ms: Some(1_766_000_000_000),
         }
     }
@@ -1269,6 +1586,7 @@ mod tests {
             "truncated":false}"#;
         let batch: AttestationBatch = serde_json::from_str(older).unwrap();
         assert_eq!(batch.attestations[0].attestation.file_changed_at_ms, None);
+        assert_eq!(batch.attestations[0].attestation.publisher_identity, None);
         assert_eq!(
             batch.attestations[0].attestation.publisher.as_deref(),
             Some("A")
@@ -1381,7 +1699,8 @@ mod tests {
             path.push(saved);
         }
         std::env::set_var("PATH", &path);
-        let (_, _) = verify_platform_signature(target.to_str().unwrap());
+        let deadline = Instant::now() + VERIFICATION_LIMIT;
+        let _ = verify_platform_signature(target.to_str().unwrap(), deadline);
         match &saved {
             Some(saved) => std::env::set_var("PATH", saved),
             None => std::env::remove_var("PATH"),
@@ -1427,6 +1746,10 @@ mod tests {
             "signer must be Microsoft: {:?}",
             attestation.publisher
         );
+        assert_eq!(
+            attestation.publisher_identity.as_deref(),
+            Some("Microsoft Corporation, US")
+        );
         // An embedded Authenticode signature (kernel32 is catalog-signed too;
         // PowerShell's own host binary carries an embedded one).
         let embedded =
@@ -1460,8 +1783,278 @@ mod tests {
 }
 
 #[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    fn ran(code: i32, stdout: &str, stderr: &str) -> Option<Ran> {
+        Some(Ran {
+            code: Some(code),
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        })
+    }
+
+    fn signed(platform_signed: Option<bool>, publisher: Option<&str>) -> Signature {
+        Signature {
+            platform_signed,
+            publisher: publisher.map(str::to_string),
+            publisher_identity: None,
+        }
+    }
+
+    /// What `codesign` did not answer in time is not known, a signer included:
+    /// a signature without one would read as an ad-hoc one.
+    #[test]
+    fn codesign_that_does_not_end_measures_nothing() {
+        let asked = |verify: Option<Ran>, display: Option<Ran>| {
+            codesign_signature(|arguments| match arguments[0] {
+                "--verify" => verify.clone(),
+                _ => display.clone(),
+            })
+        };
+        let shown = ran(0, "", "Identifier=x\nAuthority=Ann (T1)\nAuthority=Root\n");
+        let nothing = Signature::default();
+        assert_eq!(asked(None, shown.clone()), nothing);
+        assert_eq!(asked(ran(0, "", ""), None), nothing);
+        assert_eq!(asked(ran(3, "", ""), None), nothing);
+        assert_eq!(asked(ran(3, "", ""), ran(1, "", "failed")), nothing);
+        assert_eq!(
+            asked(ran(3, "", ""), shown.clone()),
+            signed(Some(false), Some("Ann (T1)"))
+        );
+        assert_eq!(
+            asked(ran(0, "", ""), ran(0, "", "Signature=adhoc\n")),
+            signed(Some(true), None)
+        );
+        let unsigned = ran(1, "", "/x: code object is not signed at all");
+        assert_eq!(asked(unsigned, shown), signed(Some(false), None));
+    }
+
+    #[test]
+    fn dpkg_names_the_owner_of_the_file_that_is_there() {
+        let owner = |code, text: &str, path| dpkg_owner(&ran(code, text, "").unwrap(), path);
+        let package = |name: &str| Owner::Package(name.to_string());
+        for (text, path, expected) in [
+            ("coreutils: /usr/bin/ls\n", "/usr/bin/ls", package("coreutils")),
+            (
+                "libc6:amd64: /usr/lib/x86_64-linux-gnu/libc.so.6\n",
+                "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                package("libc6"),
+            ),
+            ("libstdc++6:i386, g++-14: /usr/lib/a\n", "/usr/lib/a", package("libstdc++6")),
+            // Diverted by the package whose file is there now.
+            (
+                "diversion by zutils from: /bin/zcat\ndiversion by zutils to: /bin/zcat.gzip\ngzip, zutils: /bin/zcat\n",
+                "/bin/zcat",
+                package("zutils"),
+            ),
+            // By one that does not list it: whose file it is is not told.
+            (
+                "diversion by other from: /bin/zcat\ndiversion by other to: /bin/zcat.gzip\ngzip: /bin/zcat\n",
+                "/bin/zcat",
+                Owner::Untold,
+            ),
+            // By the administrator, who put another file there.
+            (
+                "local diversion from: /sbin/initctl\nlocal diversion to: /sbin/initctl.distrib\nupstart: /sbin/initctl\n",
+                "/sbin/initctl",
+                Owner::Nobody,
+            ),
+            // The file that was put aside.
+            (
+                "local diversion from: /sbin/initctl\nlocal diversion to: /sbin/initctl.distrib\n",
+                "/sbin/initctl.distrib",
+                Owner::Untold,
+            ),
+            // The owner of another path is not this one's.
+            ("coreutils: /usr/bin/lsattr\n", "/usr/bin/ls", Owner::Untold),
+            ("evil /x: /usr/bin/ls\n", "/usr/bin/ls", Owner::Untold),
+            ("", "/usr/bin/ls", Owner::Untold),
+        ] {
+            assert_eq!(owner(0, text, path), expected, "{text}");
+        }
+        assert_eq!(owner(1, "", "/usr/bin/ls"), Owner::Nobody);
+        assert_eq!(owner(2, "", "/usr/bin/ls"), Owner::Untold);
+        assert_eq!(dpkg_pattern("/usr/bin/["), "/usr/bin/\\[");
+        assert_eq!(dpkg_pattern(r"/a*b?c\d"), r"/a\*b\?c\\d");
+        assert_eq!(dpkg_pattern("/usr/bin/g++"), "/usr/bin/g++");
+    }
+
+    #[test]
+    fn a_package_manager_that_cannot_tell_is_no_negative() {
+        use PackageManager::{Dpkg, Rpm};
+        let paths = ["/bin/x".to_string(), "/usr/bin/x".to_string()];
+        let nobody = ran(1, "file /bin/x is not owned by any package\n", "");
+        let broken = ran(2, "", "error: cannot open the database");
+        let owned = ran(0, "tool: /usr/bin/x\n", "");
+        let asked = |managers: &[PackageManager], dpkg: [&Option<Ran>; 2], rpm: &Option<Ran>| {
+            package_signature(&paths, managers, |manager, path| match manager {
+                Dpkg => dpkg[usize::from(path != paths[0])].clone(),
+                Rpm => rpm.clone(),
+            })
+        };
+        let (yes, no) = (signed(Some(true), Some("tool")), signed(Some(false), None));
+        let nothing = Signature::default();
+        assert_eq!(asked(&[Dpkg], [&nobody, &owned], &None), yes);
+        assert_eq!(asked(&[Dpkg], [&nobody, &nobody], &None), no);
+        assert_eq!(asked(&[Dpkg], [&nobody, &None], &None), nothing);
+        assert_eq!(asked(&[Dpkg], [&nobody, &broken], &None), nothing);
+        assert_eq!(asked(&[Dpkg, Rpm], [&nobody, &broken], &nobody), nothing);
+        assert_eq!(asked(&[Dpkg, Rpm], [&nobody, &nobody], &broken), no);
+        assert_eq!(asked(&[Dpkg, Rpm], [&nobody, &nobody], &None), nothing);
+        assert_eq!(asked(&[Rpm], [&None, &None], &nobody), no);
+        assert_eq!(asked(&[Rpm], [&None, &None], &broken), nothing);
+        assert_eq!(asked(&[], [&None, &None], &None), nothing);
+        let rpm = ran(0, "coreutils-9.5-1.x86_64\n", "");
+        assert_eq!(
+            asked(&[Rpm], [&None, &None], &rpm),
+            signed(Some(true), Some("coreutils-9.5-1.x86_64"))
+        );
+    }
+
+    /// An unmeasured verdict is served for a while, so that a file the tools
+    /// do not answer for costs their time once, and is then asked again.
+    #[test]
+    fn an_unmeasured_verdict_is_asked_again_and_a_measured_one_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, verdict) in [
+            ("unmeasured", Signature::default()),
+            ("measured", signed(Some(false), None)),
+        ] {
+            let file = temp.path().join(name);
+            std::fs::write(&file, name).unwrap();
+            let path = file.to_string_lossy().to_string();
+            let Err(pending) = known_attestation(&path) else {
+                panic!("{name}: a new file");
+            };
+            let made = verify_with(&path, pending, |_| verdict.clone());
+            assert_eq!(made.platform_signed, verdict.platform_signed);
+            assert!(known_attestation(&path).is_ok(), "{name}");
+            let Some(before) = Instant::now().checked_sub(UNMEASURED_IS_KEPT) else {
+                continue;
+            };
+            if let Some(mut entry) = ATTESTATION_CACHE.entries.get_mut(&path) {
+                entry.value_mut().made = before;
+            }
+            let is_kept = known_attestation(&path).is_ok();
+            assert_eq!(is_kept, verdict.platform_signed.is_some(), "{name}");
+            ATTESTATION_CACHE.remove(&path);
+        }
+    }
+
+    /// Programs that run once, each from a path of its own, as many as a batch
+    /// verifies, batch after batch, past the cap: the programs every batch
+    /// asks about are verified once. When the whole cache was dropped at its
+    /// cap, they were verified again each time.
+    #[test]
+    fn programs_run_from_new_paths_do_not_push_out_the_programs_of_the_host() {
+        const STABLE: usize = 300;
+        const NEW: usize = MAX_ATTESTED_BINARIES - STABLE;
+        const BATCHES: usize = 3 * CACHE_MAX_ENTRIES / NEW;
+        let temp = tempfile::tempdir().unwrap();
+        let program = |name: String| {
+            let file = temp.path().join(&name);
+            std::fs::write(&file, name).unwrap();
+            file.to_string_lossy().to_string()
+        };
+        let cache = VerdictCache::new("publisher_attestation_cache_test", CACHE_MAX_ENTRIES);
+        let stable: Vec<String> = (0..STABLE).map(|n| program(format!("host-{n}"))).collect();
+        let mut verified = std::collections::HashMap::<String, usize>::new();
+        for batch in 0..BATCHES {
+            // The new ones first: what a batch asks last is as safe.
+            let mut asked: Vec<String> = (0..NEW)
+                .map(|n| program(format!("new-{batch}-{n}")))
+                .collect();
+            asked.extend(stable.iter().cloned());
+            let answer = attest_binaries_until(
+                &asked,
+                |path| known_in(&cache, path),
+                |path, pending| {
+                    *verified.entry(path.to_string()).or_default() += 1;
+                    verify_in(&cache, path, pending, |_| signed(Some(false), None))
+                },
+                || false,
+            );
+            assert!(!answer.truncated, "batch {batch}");
+            assert_eq!(answer.attestations.len(), asked.len(), "batch {batch}");
+            assert!(cache.entries.len() <= CACHE_MAX_ENTRIES, "batch {batch}");
+        }
+        assert_eq!(verified.len(), STABLE + BATCHES * NEW);
+        let again: Vec<&String> = stable.iter().filter(|path| verified[*path] > 1).collect();
+        assert!(again.is_empty(), "verified again: {}", again.len());
+    }
+
+    /// At the cap the longest unused go, an eighth at a time; a verdict that
+    /// was served since is not one of them, and the verdict of a program that
+    /// is gone is dropped when it is asked for.
+    #[test]
+    fn a_full_cache_drops_what_was_used_the_longest_ago() {
+        let cache = VerdictCache::new("publisher_attestation_cache_test", 16);
+        let verdict = || BinaryAttestation {
+            canonical_path: false,
+            platform_signed: Some(false),
+            publisher: None,
+            publisher_identity: None,
+            file_changed_at_ms: None,
+        };
+        for n in 0..16 {
+            cache.insert(&format!("/p{n}"), 1, 1, verdict());
+        }
+        assert_eq!(cache.entries.len(), 16);
+        assert!(cache.get("/p0", |_| true).is_some());
+        assert!(cache.get("/p1", |_| false).is_none(), "not of the file");
+        cache.insert("/p16", 1, 1, verdict());
+        assert_eq!(cache.entries.len(), 15);
+        for (path, is_kept) in [("/p0", true), ("/p1", false), ("/p2", false), ("/p3", true)] {
+            assert_eq!(cache.entries.contains_key(path), is_kept, "{path}");
+        }
+        assert!(cache.entries.contains_key("/p16"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("gone");
+        let path = file.to_string_lossy().to_string();
+        cache.insert(&path, 1, 1, verdict());
+        assert!(known_in(&cache, &path).is_ok());
+        assert!(!cache.entries.contains_key(&path));
+    }
+
+    #[test]
+    fn the_platform_signer_of_windows_is_microsoft_and_not_its_name() {
+        let microsoft = Some("Microsoft Corporation");
+        assert!(is_platform_signer("Microsoft Windows", microsoft));
+        assert!(is_platform_signer("Microsoft Corporation", microsoft));
+        assert!(is_platform_signer("Microsoft Windows", None));
+        assert!(!is_platform_signer("Microsoft Windows", Some("Contoso")));
+        assert!(!is_platform_signer("Contoso", microsoft));
+    }
+}
+
+#[cfg(test)]
 mod canonical_path_tests {
-    use super::is_canonical_os_path;
+    use super::{is_canonical_os_path, is_windows_service_manager};
+
+    #[test]
+    fn the_service_manager_is_one_file() {
+        for path in [
+            r"C:\Windows\System32\services.exe",
+            r"C:\WINDOWS\system32\services.exe",
+            "c:/windows/system32/services.exe",
+        ] {
+            assert!(is_windows_service_manager(path), "{path}");
+            assert!(is_canonical_os_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "services.exe",
+            r"C:\Windows\services.exe",
+            r"C:\Windows\System32\services.exe\x.exe",
+            r"C:\Windows\System32\svchost.exe",
+            r"C:\Users\u\Windows\System32\services.exe",
+            r"C:\Users\u\AppData\Local\Temp\services.exe",
+        ] {
+            assert!(!is_windows_service_manager(path), "{path}");
+        }
+    }
 
     #[test]
     fn defender_roots_are_canonical() {

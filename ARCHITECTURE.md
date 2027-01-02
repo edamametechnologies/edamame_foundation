@@ -17,6 +17,7 @@ src/
 ├── version.rs                     # Version management
 ├── runtime.rs                     # Async runtime management
 ├── logger.rs                      # Structured logging with memory buffer
+├── native_crash.rs                # Windows: crashes in native code, reported at the next start
 │
 │ # Helper Protocol (gRPC IPC, desktop only)
 ├── helper_proto.rs                # Protocol Buffer definitions
@@ -24,6 +25,7 @@ src/
 ├── helper_tx.rs                   # Client-side interface
 ├── helper_rx_utility.rs           # Helper utility order implementations
 ├── helper_state.rs                # Activation state management
+├── app_return.rs                  # macOS helper: opens the application an update ended
 │
 │ # Threat Assessment
 ├── threat.rs                      # Core threat model structures
@@ -52,10 +54,20 @@ src/
 │ # Supported agents (the EDAMAME plugins for them are closed since 2.4.0)
 ├── agent_plugin.rs                # Per-agent directories, registry rows, icons
 ├── agent_plugin_icons.rs          # Embedded agent icons (crate-internal)
-├── supported_agents.rs            # Dynamic agent registry (index.json from GitHub)
+├── supported_agents.rs            # The supported agents (built in; signed params add to them)
 ├── agent_workspaces.rs            # Which workspace a session is filed under
 │                                  # (own / launched by another session /
 │                                  # temporary group) and unique labels.
+├── agent_folders/                 # Which folders each agent used, from its own
+│   │                              # records. An act counts, a mention never does.
+│   ├── mod.rs                     # The types, the second source (file changes),
+│   │                              # merging, and what a list of folders allows.
+│   ├── reader.rs                  # One bounded pass, from where the last ended.
+│   ├── records.rs                 # What a line of each format says was done.
+│   ├── stores.rs                  # Where each agent keeps its records.
+│   ├── names.rs / disks.rs        # One name for a folder: links, case, short
+│   │                              # names, network drives left alone.
+│   └── always_allowed.rs          # The published folders of the agents.
 ├── agent_transcripts/             # Per-agent transcript adapters used by the
 │   │                              # external observer in edamame_core. Compiles
 │   │                              # on every target; mobile callers get empty
@@ -134,6 +146,8 @@ service EDAMAMEHelper {
   side and return a `RawReasoningSessionPayload`-shaped JSON to the core's
   external transcript observer (so the macOS-sandboxed app can ingest
   transcripts from the user's real home).
+- `collect_agent_folders` - Read which folders an agent used from its records
+  on the helper side: names and times, one bounded pass per order.
 - `scan_secret_content` - Helper-side content scanner for sensitive paths
   surfaced by the attack pattern detector.
 - `attest_dev_trees` - Helper-side dev-tree attestation (toolchain build
@@ -158,6 +172,14 @@ Session data is serialized using **bincode** (binary format) for performance:
 | Other utility calls | JSON or plain strings | Small payloads |
 
 Base64 encoding is required because the protobuf `output` field is a string type.
+
+bincode reads fields by position, so a session list is only readable in the
+layout it was written in. The `get_sessions` and `get_whitelist_exceptions`
+answers carry a version tag naming that layout (`session_payload.rs`,
+`sessv1:`), checked before any field is read. The tag is sent only to a reader
+that asks for it with its own tag in `arg2`: an application before 2.4.3 sends
+an empty `arg2` and gets the list as before, and a helper before 2.4.3 ignores
+`arg2` and answers without a tag, which is read as layout 1.
 
 ### Timeout Configuration
 

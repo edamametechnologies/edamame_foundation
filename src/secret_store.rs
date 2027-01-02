@@ -719,7 +719,7 @@ pub fn secrets_location(
 
 /// FNV-1a, 64 bit: stable across Rust releases (unlike `DefaultHasher`), so a
 /// name derived from it survives an upgrade.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
         hash ^= u64::from(*byte);

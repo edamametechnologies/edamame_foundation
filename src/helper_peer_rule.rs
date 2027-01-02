@@ -39,11 +39,17 @@
 //! injected into the application's own process passes it.
 //!
 //! The mode is the helper's own (`vuln_detector_params::caller_check_helper_mode`):
-//! `enforce` drops a refused connection before TLS; `record` accepts it and
-//! logs the refusal `enforce` would have made. A helper built with the
+//! `enforce` drops a refused connection before TLS. `record` logs the refusal
+//! `enforce` would have made and looks at the peer's account instead
+//! ([`by_account`]): the helper acts as root, so it takes the orders
+//! of an account that may act as root ([`crate::caller_account`]) and drops
+//! any other's, and one whose account could not be read. The installed
+//! application is served whatever the account it runs in. No mode, parameter
+//! or policy turns that off. A helper built with the
 //! `caller-check-test-peers` feature (development and test machines only,
-//! never a shipping build) does the same as `record` whatever the mode.
+//! never a shipping build) accepts every peer whatever the mode.
 
+use crate::caller_account::Standing;
 use crate::pre_handshake::{
     AcceptErrorLog, ConnectionLimits, KnownPeers, PreHandshakeCount, PreHandshakePlace,
 };
@@ -79,14 +85,19 @@ pub const WINDOWS_PACKAGE_NAME: &str = "EDAMAMETechnologies.EDAMAMESecurity";
 /// and the package distributed outside the Store.
 pub const WINDOWS_PACKAGE_PUBLISHER_IDS: &[&str] = &["ydj36hqfg5erw", "rx2dyyqk4mc6r"];
 
+/// Whether this build can tell which process calls it: the `caller-lookup`
+/// feature. Without it no caller is measured, so the helper refuses to build.
+pub const CALLER_LOOKUP: bool = cfg!(feature = "caller-lookup");
+
 /// Whether this helper accepts the peers its rule refuses (and logs what it
 /// would have refused): the `caller-check-test-peers` feature, for the
 /// helpers of development and test machines. Never in a shipping build.
 pub const TEST_PEERS: bool = cfg!(feature = "caller-check-test-peers");
 
-/// A string present only in a build with the test feature, which a release
-/// check looks for in the artefact.
-#[cfg(feature = "caller-check-test-peers")]
+/// A string present only in a build with the test feature, which two release
+/// checks look for in the artefact (`tools/check_shipping_helper.sh`,
+/// `tools/check_signed_helper.ps1`).
+#[cfg(any(test, feature = "caller-check-test-peers"))]
 pub const TEST_PEERS_BUILD_MARKER: &str = "edamame-helper-caller-check-test-peers-build";
 
 /// At most this many checks run at once.
@@ -96,6 +107,10 @@ pub const CHECK_CONCURRENCY: usize = 4;
 pub const CHECK_QUEUE_MAX: usize = 64;
 /// A check that has not ended this long after the accept is `unchecked`.
 pub const CHECK_DEADLINE: Duration = Duration::from_secs(2);
+/// The account of a peer the rule does not let through is read by this many
+/// at once, each within this time of its turn and the read.
+const ACCOUNT_READS: usize = 4;
+const ACCOUNT_DEADLINE: Duration = Duration::from_secs(5);
 /// The warn lines of one peer image per minute; past them the lines are
 /// counted and the count said with the next line written.
 pub const LOG_LINES_PER_IMAGE_PER_MINUTE: u32 = 20;
@@ -293,6 +308,12 @@ pub enum PeerRefusal {
     ProcessReplaced { pid: u32 },
     /// The check did not end in time, or found no room in its queue.
     Unchecked { why: String },
+    /// The peer is not known as the application, and its account may not act
+    /// as root.
+    OtherAccount { who: String },
+    /// The peer is not known as the application, and its account could not
+    /// be read.
+    AccountUnread { why: String },
 }
 
 /// The rule: the read settled the caller, and every process named is the
@@ -345,8 +366,9 @@ pub fn judge(
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum PeerAction {
     Accept,
-    /// Accepted although the rule refuses it (`record`, or a test build):
-    /// logged with the refusal `enforce` would have made.
+    /// Accepted although the rule refuses it (`record` and an account that
+    /// may act as root, or a test build): logged with the refusal `enforce`
+    /// would have made.
     AcceptRecorded {
         would_refuse: PeerRefusal,
     },
@@ -371,6 +393,81 @@ pub fn act(
             would_refuse: refusal,
         },
     }
+}
+
+/// `action` for a peer of an account with this standing. One the rule only
+/// records is let through when its account may act as root, or when
+/// `is_the_application` says so after all: a check that missed its deadline
+/// says nothing of the peer, and the application may run in an account that
+/// administers nothing.
+pub fn by_account(
+    action: PeerAction,
+    account: Standing,
+    is_the_application: impl FnOnce() -> bool,
+) -> PeerAction {
+    if !matches!(action, PeerAction::AcceptRecorded { .. }) {
+        return action;
+    }
+    let refusal = match account {
+        Standing::Operator => return action,
+        Standing::Other { who } => PeerRefusal::OtherAccount { who },
+        Standing::Unread { why } => PeerRefusal::AccountUnread {
+            why: why.to_string(),
+        },
+    };
+    if is_the_application() {
+        action
+    } else {
+        PeerAction::Refuse { refusal }
+    }
+}
+
+/// [`by_account`] for the connection accepted on `server_local` from `peer`,
+/// its account read now, off the async workers and within its deadline: one
+/// that could not be read in time is refused.
+async fn account_checked(
+    action: PeerAction,
+    server_local: Option<SocketAddr>,
+    peer: SocketAddr,
+    accepted_at_ms: u64,
+) -> PeerAction {
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(ACCOUNT_READS);
+    if TEST_PEERS || !matches!(action, PeerAction::AcceptRecorded { .. }) {
+        return action;
+    }
+    let unread = |why: &'static str| Standing::Unread { why };
+    let Some(server_local) = server_local else {
+        return by_account(action, unread("the connection has no address"), || false);
+    };
+    let recorded = action.clone();
+    let checked = tokio::time::timeout(ACCOUNT_DEADLINE, async move {
+        let permit = READS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            // Held while the read runs, one past its deadline included.
+            let _permit = permit;
+            by_account(
+                recorded,
+                crate::caller_account::standing(server_local, peer, accepted_at_ms),
+                || is_the_applications(server_local, peer),
+            )
+        })
+        .await
+        .ok()
+    })
+    .await;
+    match checked {
+        Ok(Some(checked)) => checked,
+        Ok(None) => by_account(action, unread("the read failed"), || false),
+        Err(_) => by_account(action, unread("the read did not end in time"), || false),
+    }
+}
+
+/// Whether the connection accepted on `server_local` from `peer` is the
+/// installed application's ([`known_application_peers`]).
+fn is_the_applications(server_local: SocketAddr, peer: SocketAddr) -> bool {
+    let known = std::cell::Cell::new(false);
+    known_application_peers(&[(server_local, peer)], &|_| known.set(true));
+    known.get()
 }
 
 /// The action for a connection that could not be checked, in the helper's
@@ -585,13 +682,17 @@ pub fn windows_in_package_dir(path: &str, windows_apps_root: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use platform::check_bundle as macos_check_bundle;
+
+#[cfg(target_os = "macos")]
 mod platform {
     use super::{Measured, PeerVersion, APPLICATION_TEAM_ID};
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::string::{CFString, CFStringRef};
+    use core_foundation::url::CFURL;
     use security_framework::os::macos::code_signing::{
-        Flags, GuestAttributes, SecCode, SecRequirement,
+        Flags, GuestAttributes, SecCode, SecRequirement, SecStaticCode,
     };
     use std::str::FromStr;
 
@@ -609,6 +710,51 @@ mod platform {
     /// `kSecCSSigningInformation`.
     const SIGNING_INFORMATION: u32 = 1 << 1;
 
+    /// The signing information of a code object that outlives the call.
+    fn signing_information(
+        code: *const std::ffi::c_void,
+    ) -> Option<CFDictionary<CFString, CFType>> {
+        let mut information: CFDictionaryRef = std::ptr::null();
+        // SAFETY: `code` is a live code object; the dictionary the call
+        // returns is owned by this function (create rule).
+        let status =
+            unsafe { SecCodeCopySigningInformation(code, SIGNING_INFORMATION, &mut information) };
+        (status == 0 && !information.is_null())
+            .then(|| unsafe { CFDictionary::wrap_under_create_rule(information) })
+    }
+
+    fn team_identifier(information: &CFDictionary<CFString, CFType>) -> Option<String> {
+        information
+            .find(unsafe { CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier) })
+            .and_then(|value| value.downcast::<CFString>())
+            .map(|team| team.to_string())
+    }
+
+    /// Whether the bundle at `bundle` is the application: its files as they
+    /// were signed, for every architecture and with the code it contains,
+    /// under the requirement a peer's running code must pass
+    /// ([`super::macos_requirement`]), and the publisher's team identifier.
+    /// Reads the whole bundle; asks no server.
+    pub(crate) fn check_bundle(bundle: &std::path::Path) -> Result<(), String> {
+        let url = CFURL::from_path(bundle, true).ok_or("its path does not read")?;
+        let code = SecStaticCode::from_path(&url, Flags::NONE)
+            .map_err(|e| format!("its signature does not read: {e}"))?;
+        let requirement = SecRequirement::from_str(&super::macos_requirement())
+            .map_err(|e| format!("the requirement does not read: {e}"))?;
+        code.check_validity(
+            Flags::CHECK_ALL_ARCHITECTURES | Flags::CHECK_NESTED_CODE | Flags::NO_NETWORK_ACCESS,
+            &requirement,
+        )
+        .map_err(|e| format!("it is not our application as it was signed: {e}"))?;
+        let team = signing_information(code.as_concrete_TypeRef() as *const std::ffi::c_void)
+            .and_then(|information| team_identifier(&information));
+        if team.as_deref() == Some(APPLICATION_TEAM_ID) {
+            Ok(())
+        } else {
+            Err("it is signed by another publisher".to_string())
+        }
+    }
+
     /// The running code of `pid`: the requirement, the team identifier in
     /// its signing information, its bundle path and the version its sealed
     /// `Info.plist` carries.
@@ -622,23 +768,10 @@ mod platform {
         let requirement_met = requirement
             .ok()
             .map(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
-        let mut information: CFDictionaryRef = std::ptr::null();
-        // SAFETY: the code object outlives the call; the dictionary it
-        // returns is owned by this function (create rule).
-        let status = unsafe {
-            SecCodeCopySigningInformation(
-                code.as_concrete_TypeRef() as *const std::ffi::c_void,
-                SIGNING_INFORMATION,
-                &mut information,
-            )
-        };
-        let (team, version) = if status == 0 && !information.is_null() {
-            let information: CFDictionary<CFString, CFType> =
-                unsafe { CFDictionary::wrap_under_create_rule(information) };
-            let team = information
-                .find(unsafe { CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier) })
-                .and_then(|value| value.downcast::<CFString>())
-                .map(|team| team.to_string());
+        let information =
+            signing_information(code.as_concrete_TypeRef() as *const std::ffi::c_void);
+        let (team, version) = if let Some(information) = information {
+            let team = team_identifier(&information);
             let version = information
                 .find(unsafe { CFString::wrap_under_get_rule(kSecCodeInfoPList) })
                 .and_then(|value| value.downcast::<CFDictionary>())
@@ -976,13 +1109,9 @@ fn keep_verdict(key: (u32, u64), verdict: bool) {
 
 /// The peers the helper keeps places for: the installed application where
 /// the kernel's record and the rule's measure exist (macOS and Windows,
-/// with the socket tables built in); none elsewhere, where no place is
-/// kept.
+/// with `caller-lookup`); none elsewhere, where no place is kept.
 fn known_peers() -> Option<KnownPeers> {
-    if cfg!(all(
-        feature = "packetcapture",
-        any(target_os = "macos", target_os = "windows")
-    )) {
+    if CALLER_LOOKUP && cfg!(any(target_os = "macos", target_os = "windows")) {
         Some(Arc::new(known_application_peers))
     } else {
         None
@@ -1068,7 +1197,7 @@ impl tonic::transport::server::Connected for AcceptedConnection {
 /// and at most [`CHECK_QUEUE_MAX`] connections wait for or run one; a
 /// connection past the queue, or whose check has not ended
 /// [`CHECK_DEADLINE`] after the accept, is `unchecked` (refused in
-/// `enforce`, accepted and logged in `record`). Each connection waits on
+/// `enforce`, judged by its account in `record`). Each connection waits on
 /// its own task, so a slow check never holds the others. A refused
 /// connection is dropped before the TLS handshake.
 ///
@@ -1161,12 +1290,15 @@ impl PeerChecks {
         if let Err(e) = stream.set_nodelay(true) {
             tracing::debug!("Helper: TCP_NODELAY not set on a connection: {}", e);
         }
+        let accepted_at_ms = flodbadd::process_events::now_ms();
+        let local = stream.local_addr().ok();
         let stream = AcceptedConnection { stream, place };
         let sender = self.sender.clone();
         if self.queued.fetch_add(1, Ordering::AcqRel) >= CHECK_QUEUE_MAX {
             self.queued.fetch_sub(1, Ordering::AcqRel);
-            let action = unchecked_action("check queue full");
             tokio::spawn(async move {
+                let action = unchecked_action("check queue full");
+                let action = account_checked(action, local, peer, accepted_at_ms).await;
                 log_action(&action, &[]).await;
                 if !matches!(action, PeerAction::Refuse { .. }) {
                     let _ = sender.send(Ok(stream)).await;
@@ -1177,8 +1309,8 @@ impl PeerChecks {
         let permits = self.permits.clone();
         let queued = self.queued.clone();
         tokio::spawn(async move {
-            let checked = match stream.stream.local_addr() {
-                Ok(local) => {
+            let checked = match local {
+                Some(local) => {
                     tokio::time::timeout(CHECK_DEADLINE, async move {
                         let permit = permits.acquire_owned().await.ok()?;
                         tokio::task::spawn_blocking(move || {
@@ -1193,7 +1325,7 @@ impl PeerChecks {
                     })
                     .await
                 }
-                Err(_) => Ok(None),
+                None => Ok(None),
             };
             queued.fetch_sub(1, Ordering::AcqRel);
             let (action, facts) = match checked {
@@ -1206,6 +1338,7 @@ impl PeerChecks {
                     Vec::new(),
                 ),
             };
+            let action = account_checked(action, local, peer, accepted_at_ms).await;
             log_action(&action, &facts).await;
             if !matches!(action, PeerAction::Refuse { .. }) {
                 let _ = sender.send(Ok(stream)).await;
@@ -1218,6 +1351,23 @@ impl PeerChecks {
 mod tests {
     use super::*;
     use CallerCheckMode::{Enforce, Record};
+
+    /// A script that looks for another string passes every test build.
+    #[test]
+    fn the_release_checks_look_for_the_test_builds_marker() {
+        for (script, text) in [
+            (
+                "check_shipping_helper.sh",
+                include_str!("../tools/check_shipping_helper.sh"),
+            ),
+            (
+                "check_signed_helper.ps1",
+                include_str!("../tools/check_signed_helper.ps1"),
+            ),
+        ] {
+            assert!(text.contains(TEST_PEERS_BUILD_MARKER), "{script}");
+        }
+    }
 
     fn application(pid: u32) -> PeerFacts {
         PeerFacts {
@@ -1399,6 +1549,73 @@ mod tests {
         assert!(helper_flag().starts_with("caller_check_test_peers=false,"));
     }
 
+    /// A peer the rule only records is let through for its account or as the
+    /// application after all, and refused otherwise; the account changes
+    /// nothing for a peer the rule accepted or refused.
+    #[test]
+    fn a_recorded_peer_is_let_through_by_its_account_alone() {
+        let recorded = || PeerAction::AcceptRecorded {
+            would_refuse: PeerRefusal::NotTheApplication { pid: 10 },
+        };
+        let other = || Standing::Other {
+            who: "uid 501".to_string(),
+        };
+        let not_asked = || -> bool { panic!("asked for an account that may act as root") };
+        assert_eq!(
+            by_account(recorded(), Standing::Operator, not_asked),
+            recorded()
+        );
+        assert_eq!(
+            by_account(recorded(), other(), || false),
+            PeerAction::Refuse {
+                refusal: PeerRefusal::OtherAccount {
+                    who: "uid 501".to_string()
+                }
+            }
+        );
+        assert_eq!(
+            by_account(recorded(), Standing::Unread { why: "gone" }, || false),
+            PeerAction::Refuse {
+                refusal: PeerRefusal::AccountUnread {
+                    why: "gone".to_string()
+                }
+            }
+        );
+        // The application, in an account that administers nothing.
+        assert_eq!(by_account(recorded(), other(), || true), recorded());
+        let refused = || PeerAction::Refuse {
+            refusal: PeerRefusal::NoProcess,
+        };
+        for settled in [PeerAction::Accept, refused()] {
+            for account in [Standing::Operator, other()] {
+                let judged = by_account(settled.clone(), account, not_asked);
+                assert_eq!(judged, settled);
+            }
+        }
+    }
+
+    /// A connection whose account nothing can read is not handed on, whatever
+    /// the mode; this process's own is.
+    #[cfg(any(target_os = "linux", target_os = "macos", feature = "caller-lookup"))]
+    #[tokio::test]
+    async fn the_account_of_a_recorded_peer_is_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_accepted, peer) = listener.accept().await.unwrap();
+        let now = flodbadd::process_events::now_ms();
+        let recorded = PeerAction::AcceptRecorded {
+            would_refuse: PeerRefusal::NoProcess,
+        };
+        let own = account_checked(recorded.clone(), Some(addr), peer, now).await;
+        assert_eq!(own, recorded);
+        let nobody = SocketAddr::new(peer.ip(), 1);
+        for server_local in [Some(addr), None] {
+            let action = account_checked(recorded.clone(), server_local, nobody, now).await;
+            assert_eq!(matches!(action, PeerAction::Refuse { .. }), !TEST_PEERS);
+        }
+    }
+
     /// The helper's flags carry the rule's counts, each `key=value`, split
     /// on commas as the core reads them.
     #[tokio::test]
@@ -1452,6 +1669,10 @@ mod tests {
         }
         let warnings = Arc::new(AtomicU64::new(0));
         let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
+        // With one subscriber alive, a log line that another thread reaches first is
+        // asked about on that thread, which has none, and stays off for all: a second
+        // one makes tracing ask every subscriber.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

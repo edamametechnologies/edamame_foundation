@@ -2269,8 +2269,9 @@ lazy_static! {
     /// A name of a client of [`CLIENT_CREDENTIAL_OPTIONS`] or of a wrapper
     /// that takes a credential (`sshpass`), with an optional `.exe`: the
     /// candidates [`client_mentions`] reads further. ASCII, case aside.
+    /// The longest names first: `mariadb-dump` is read whole.
     static ref CLIENT_PROGRAM_MENTION: Regex = {
-        let names: Vec<String> = CLIENT_CREDENTIAL_OPTIONS
+        let mut names: Vec<String> = CLIENT_CREDENTIAL_OPTIONS
             .iter()
             .flat_map(|client| client.programs.iter())
             .chain(
@@ -2281,6 +2282,7 @@ lazy_static! {
             )
             .map(|name| regex::escape(name))
             .collect();
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         Regex::new(&format!(r"(?i-u)\b(?:{})(?:\.exe)?\b", names.join("|")))
             .expect("Failed to compile client program regex")
     };
@@ -5274,5 +5276,129 @@ mod tests {
             redact_outbound_json_text("not json: mysql -pS3CRET-FAKE"),
             "not json: mysql -p[REDACTED]"
         );
+    }
+}
+
+/// `redaction_vectors.json`: the tables, the token shapes and the examples of
+/// [`redact_log_line`] that the application's port of it (Dart) is tested
+/// with too. A rule changed here is changed there, the file with it.
+#[cfg(test)]
+mod shared_vector_tests {
+    use super::*;
+    use serde_json::json;
+
+    const VECTORS: &str = include_str!("redaction_vectors.json");
+
+    /// A text of the file with its `{fake:prefix:length}`,
+    /// `{upper:prefix:length}` and `{dashes}` written out: the file holds no
+    /// text shaped as a token.
+    fn written_out(text: &str) -> String {
+        const BODY: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        Regex::new(r"\{(?:(fake|upper):([^:}]*):([0-9]+)|dashes)\}")
+            .unwrap()
+            .replace_all(text, |caps: &Captures| {
+                let Some(kind) = caps.get(1) else {
+                    return "-----".to_string();
+                };
+                let body: String = BODY
+                    .chars()
+                    .cycle()
+                    .take(caps[3].parse().unwrap())
+                    .collect();
+                let token = format!("{}{body}", &caps[2]);
+                match kind.as_str() {
+                    "upper" => token.to_ascii_uppercase(),
+                    _ => token,
+                }
+            })
+            .into_owned()
+    }
+
+    #[test]
+    fn the_shared_vectors_hold_the_tables_and_the_shapes() {
+        let vectors: Value = serde_json::from_str(VECTORS).unwrap();
+        let clients: Vec<Value> = CLIENT_CREDENTIAL_OPTIONS
+            .iter()
+            .map(|client| {
+                json!({
+                    "programs": client.programs,
+                    "value": client.value,
+                    "attached_only": client.attached_only,
+                    "user_password": client.user_password,
+                    "auth_type": client.auth_type,
+                    "token_auth_types": client.token_auth_types,
+                    "subcommands": client.subcommands,
+                })
+            })
+            .collect();
+        let wrappers: Vec<Value> = COMMAND_WRAPPERS
+            .iter()
+            .map(|wrapper| {
+                json!({
+                    "names": wrapper.names,
+                    "options_with_value": wrapper.options_with_value,
+                    "positionals": wrapper.positionals,
+                    "assignments": wrapper.assignments,
+                    "credential": wrapper.credential,
+                })
+            })
+            .collect();
+        let tables = json!({
+            "secret_exact_fields": SECRET_EXACT_FIELDS,
+            "secret_field_suffixes": SECRET_FIELD_SUFFIXES,
+            "log_privacy_fields": LOG_PRIVACY_FIELDS,
+            "strong_secret_suffixes": STRONG_SECRET_SUFFIXES,
+            "prose_after_secret_name":
+                PROSE_AFTER_SECRET_NAME.split_ascii_whitespace().collect::<Vec<_>>(),
+            "client_credential_options": clients,
+            "command_wrappers": wrappers,
+            "command_prefix_words": COMMAND_PREFIX_WORDS,
+            "command_separator_words": COMMAND_SEPARATOR_WORDS,
+            "prose_command_max_words": PROSE_COMMAND_MAX_WORDS,
+            "prose_value_mentions_read_on": PROSE_VALUE_MENTIONS_READ_ON,
+            "prose_command_starters": PROSE_COMMAND_STARTERS.iter().collect::<String>(),
+            "prose_word_lead": PROSE_WORD_LEAD.iter().collect::<String>(),
+            "prose_word_trail": PROSE_WORD_TRAIL.iter().collect::<String>(),
+        });
+        for (name, table) in tables.as_object().unwrap() {
+            assert_eq!(&vectors["tables"][name], table, "{name}");
+        }
+        assert_eq!(
+            vectors["tables"].as_object().unwrap().len(),
+            tables.as_object().unwrap().len()
+        );
+        let shapes: Vec<&str> = SECRET_SHAPE_REGEX.capture_names().flatten().collect();
+        assert_eq!(vectors["shapes"], json!(shapes));
+        // The passes of `redact_log_line`, the outermost first.
+        let source = include_str!("redaction.rs");
+        let body = &source[source.find("pub fn redact_log_line(").unwrap()..];
+        let body = &body[body.find('{').unwrap()..body.find("\n}").unwrap()];
+        let rules: Vec<&str> = Regex::new(r"\b(redact_[a-z_]+)\(")
+            .unwrap()
+            .captures_iter(body)
+            .map(|caps| caps.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(vectors["rules"], json!(rules));
+    }
+
+    #[test]
+    fn the_shared_examples_are_masked_as_they_say() {
+        let vectors: Value = serde_json::from_str(VECTORS).unwrap();
+        let mut without_example: Vec<&str> = SECRET_SHAPE_REGEX.capture_names().flatten().collect();
+        let mut wrong = Vec::new();
+        for example in vectors["examples"].as_array().unwrap() {
+            let text = written_out(example["text"].as_str().unwrap());
+            let masked = redact_log_line(&text);
+            if masked != example["log_line"].as_str().unwrap() {
+                wrong.push(format!("{text:?} is masked as {masked:?}"));
+            }
+            if let Some(shape) = example["shape"].as_str() {
+                let caps = SECRET_SHAPE_REGEX.captures(&text).expect(shape);
+                assert!(caps.name(shape).is_some(), "{shape}: {text}");
+                without_example.retain(|name| *name != shape);
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert!(without_example.is_empty(), "{without_example:?}");
     }
 }

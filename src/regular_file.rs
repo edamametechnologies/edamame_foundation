@@ -9,9 +9,10 @@
 //! `secret_content_scan` and `agent_transcripts::capture`, which refuse a
 //! link in any component of the path, have an open of their own.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Opens `path` for reading when it is a regular file, and refuses anything
 /// else at once.
@@ -21,24 +22,31 @@ use std::path::Path;
 ///
 /// - Unix: no open waits (`O_NONBLOCK`) or takes a controlling terminal, and
 ///   only a regular file is opened: opening a device can act on it.
-/// - Windows: only a file on a disk. A directory does not open; a pipe or a
-///   device is refused by its kind once open, and learns nothing of this
-///   process from it (`SECURITY_ANONYMOUS`). Without `follow_links` a reparse
-///   point is opened itself: a symbolic link is then refused, another kind (a
-///   file a cloud provider keeps) is read as the file it is.
+/// - Windows: only a file on a disk. A directory does not open, and is refused
+///   as what it is: the system answers as for a file the person may not read.
+///   A pipe or a device is refused by its kind once open, and learns nothing
+///   of this process from it (`SECURITY_ANONYMOUS`). Without `follow_links` a
+///   reparse point is opened itself: a symbolic link is then refused, another
+///   kind (a file a cloud provider keeps) is read as the file it is.
 pub fn open(path: &Path, follow_links: bool) -> Result<File> {
-    #[cfg(unix)]
-    {
+    let is_file = || {
         let found = if follow_links {
-            std::fs::metadata(path)?
+            std::fs::metadata(path)
         } else {
-            std::fs::symlink_metadata(path)?
+            std::fs::symlink_metadata(path)
         };
-        if !found.is_file() {
-            return Err(not_regular());
-        }
+        found.map(|found| found.is_file())
+    };
+    #[cfg(unix)]
+    if !is_file()? {
+        return Err(not_regular());
     }
-    open_checked(path, follow_links)
+    let opened = open_checked(path, follow_links);
+    #[cfg(windows)]
+    if opened.is_err() && is_file().is_ok_and(|is_file| !is_file) {
+        return Err(not_regular());
+    }
+    opened
 }
 
 /// The open, whatever is at `path` by now, and the check on what was opened.
@@ -66,7 +74,229 @@ fn open_checked(path: &Path, follow_links: bool) -> Result<File> {
     if !on_disk(&file) || !file.metadata()?.is_file() {
         return Err(not_regular());
     }
+    let is_read = READ_FOR.with_borrow(|person| person.as_ref().is_none_or(|p| p.owns(&file)));
+    if !is_read {
+        return Err(not_theirs());
+    }
     Ok(file)
+}
+
+/// Opens `path`, links followed, when the file that opens lies below one of
+/// `folders` and is read for the person whose home is `home`.
+///
+/// Both are asked of the open file, which is the one that is read: a name can
+/// lead somewhere else by the time it is looked at again.
+pub fn open_below(path: &Path, folders: &[&Path], home: &Path) -> Result<File> {
+    let file = open(path, true)?;
+    let place = place(&file)?;
+    let is_below = folders
+        .iter()
+        .filter_map(|folder| place_of_folder(folder).ok())
+        .any(|folder| place.starts_with(folder));
+    if !is_below || Person::of_home(home).is_some_and(|person| !person.owns(&file)) {
+        return Err(not_theirs());
+    }
+    Ok(file)
+}
+
+/// The path of an open file, without links, as the system names it now:
+/// whatever was put at the name it was opened by. An error for a file that
+/// has no name any more.
+pub fn place(file: &File) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() == 0 {
+            return Err(ErrorKind::NotFound.into());
+        }
+    }
+    place_of_open(file)
+}
+
+/// The path of a folder, without links, in the form [`place`] gives.
+pub fn place_of_folder(folder: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let folder = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(folder)?;
+        place_of_open(&folder)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(folder).map(without_the_long_prefix)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn place_of_open(file: &File) -> Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, its end included, to
+    // the buffer, which is longer and outlives the call.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(Error::last_os_error());
+    }
+    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(0);
+    buffer.truncate(end);
+    Ok(std::ffi::OsString::from_vec(buffer).into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn place_of_open(file: &File) -> Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(windows)]
+fn place_of_open(file: &File) -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    };
+    // The longest path of the system.
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the handle of `file`, open for the call, and a buffer the call
+    // is given the length of. Flags 0: the normalized name, by its drive.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(file.as_raw_handle()),
+            &mut buffer,
+            GETFINALPATHNAMEBYHANDLE_FLAGS(0),
+        )
+    } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err(Error::last_os_error());
+    }
+    let place = std::ffi::OsString::from_wide(&buffer[..length]);
+    Ok(without_the_long_prefix(place.into()))
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
+fn place_of_open(_file: &File) -> Result<PathBuf> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+/// `\\?\C:\...` as `C:\...`, and `\\?\UNC\server\...` as `\\server\...`.
+#[cfg(not(unix))]
+fn without_the_long_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.get(1..2) == Some(":") => rest.into(),
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}").into(),
+            None => path,
+        },
+        None => path,
+    }
+}
+
+/// The person files are read for, where this process may read more than the
+/// person may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    uid: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    home: PathBuf,
+}
+
+impl Person {
+    /// The person whose home is `home`; `None` where this process reads with
+    /// that person's own rights, or for the home of the system itself. For a
+    /// home that cannot be looked at, somebody who owns nothing.
+    pub fn of_home(home: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: reads the id of this process.
+            if unsafe { libc::geteuid() } != 0 {
+                return None;
+            }
+            match std::fs::metadata(home).map(|home| home.uid()) {
+                Ok(0) => None,
+                uid => Some(Self::new(uid.unwrap_or(u32::MAX), home)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = home;
+            None
+        }
+    }
+
+    /// The account `uid`, whose home is `home`.
+    #[cfg(unix)]
+    pub fn new(uid: u32, home: &Path) -> Self {
+        Self {
+            uid,
+            home: place_of_folder(home).unwrap_or_else(|_| home.to_path_buf()),
+        }
+    }
+
+    /// Whether an open file is theirs to read: they own it, or the system
+    /// wrote it in their home (an agent started with `sudo`) and it has no
+    /// other name.
+    pub fn owns(&self, file: &File) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(found) = file.metadata() else {
+                return false;
+            };
+            found.uid() == self.uid
+                || (found.uid() == 0
+                    && found.nlink() == 1
+                    && place(file).is_ok_and(|place| place.starts_with(&self.home)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            true
+        }
+    }
+}
+
+thread_local! {
+    static READ_FOR: RefCell<Option<Person>> = const { RefCell::new(None) };
+}
+
+/// Until it is dropped, this thread opens nothing here that is not the
+/// person's: for a reader that opens files of its own, by names found on its
+/// way.
+pub struct ReadFor {
+    before: Option<Person>,
+    // Of the thread it was made on.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+impl ReadFor {
+    pub fn new(person: Option<Person>) -> Self {
+        Self {
+            before: READ_FOR.replace(person),
+            _here: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ReadFor {
+    fn drop(&mut self) {
+        READ_FOR.set(self.before.take());
+    }
 }
 
 /// The bytes of the regular file at `path`, links followed; an error when it
@@ -93,6 +323,10 @@ pub fn read_open(file: File, max_bytes: u64) -> Result<Vec<u8>> {
 
 fn not_regular() -> Error {
     Error::new(ErrorKind::InvalidInput, "not a regular file")
+}
+
+fn not_theirs() -> Error {
+    Error::new(ErrorKind::PermissionDenied, "not a file of this person")
 }
 
 /// A pipe and a device can answer a query of their attributes as a file does.
@@ -160,7 +394,10 @@ mod tests {
     fn a_directory_is_refused() {
         let temp = tempfile::tempdir().unwrap();
         for follow in [true, false] {
-            assert!(open(temp.path(), follow).is_err());
+            let refused = open(temp.path(), follow).unwrap_err();
+            // Not as a file the person may not read.
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{refused}");
+            assert_eq!(refused.raw_os_error(), None);
         }
     }
 
@@ -198,6 +435,93 @@ mod tests {
             assert!(open(&link, true).is_ok());
             assert!(open(&link, false).is_err());
         }
+    }
+
+    /// Makes a link to a folder; `false` where this account may not.
+    fn link_folder(to: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(to, link).is_ok();
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_dir(to, link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        return false;
+    }
+
+    #[test]
+    fn an_open_file_is_where_it_is_and_not_where_its_name_leads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = place_of_folder(temp.path()).unwrap();
+        for name in ["kept", "other"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("f"), name).unwrap();
+        }
+        let path = root.join("kept").join("f");
+        let file = open(&path, true).unwrap();
+        assert_eq!(place(&file).unwrap(), path);
+        drop(file);
+
+        let link = root.join("link");
+        if link_folder(&root.join("other"), &link) {
+            let file = open(&link.join("f"), true).unwrap();
+            assert_eq!(place(&file).unwrap(), root.join("other").join("f"));
+        }
+
+        #[cfg(unix)]
+        {
+            let file = open(&path, true).unwrap();
+            std::fs::rename(root.join("kept"), root.join("moved")).unwrap();
+            assert!(link_folder(&root.join("other"), &root.join("kept")));
+            assert_eq!(place(&file).unwrap(), root.join("moved").join("f"));
+            std::fs::remove_file(root.join("moved").join("f")).unwrap();
+            assert!(place(&file).is_err());
+        }
+    }
+
+    #[test]
+    fn a_file_is_opened_below_its_folders_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (kept, moved, other) = (home.join("kept"), home.join("moved"), home.join("kept2"));
+        for folder in [&kept, &moved, &other] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("f"), "x").unwrap();
+        }
+        let linked = link_folder(&moved, &kept.join("link"));
+        let is_open = |path: &Path, folders: &[&Path]| open_below(path, folders, home).is_ok();
+        assert!(is_open(&kept.join("f"), &[&kept]));
+        assert!(!is_open(&other.join("f"), &[&kept]));
+        assert!(!is_open(&kept.join("..").join("kept2").join("f"), &[&kept]));
+        assert!(is_open(&other.join("f"), &[&kept, &other]));
+        assert!(!is_open(&kept.join("f"), &[&home.join("none")]));
+        if linked {
+            let through = kept.join("link").join("f");
+            assert!(!is_open(&through, &[&kept]));
+            // A folder that is a link itself is the folder it leads to.
+            assert!(is_open(&through, &[&kept, &kept.join("link")]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_somebody_else_is_not_opened_for_a_person() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("f");
+        std::fs::write(&path, "x").unwrap();
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        {
+            let _theirs = ReadFor::new(Some(Person::new(uid, temp.path())));
+            assert!(open(&path, true).is_ok());
+            {
+                let _nobody = ReadFor::new(Some(Person::new(u32::MAX, temp.path())));
+                // What the system wrote in a home is of that home.
+                assert_eq!(open(&path, true).is_ok(), uid == 0);
+                std::fs::hard_link(&path, temp.path().join("g")).unwrap();
+                assert!(open(&path, true).is_err());
+            }
+            assert!(open(&path, true).is_ok());
+        }
+        assert!(open(&path, true).is_ok());
     }
 
     #[cfg(windows)]

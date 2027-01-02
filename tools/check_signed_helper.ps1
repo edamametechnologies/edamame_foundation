@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Check that a packaged helper's executable carries a valid Authenticode
-signature by the expected signer, before the package ships.
+signature by the expected signer, and is not a test build, before the package
+ships.
 
 .DESCRIPTION
 On Windows the helper takes over the checks the application reports only
@@ -12,6 +13,12 @@ This check fails the build when the helper executable inside the package, or
 the given executable, is not signed, its signature does not verify, or its
 signer's simple display name is not the expected one. For an MSI the
 package's own signature is checked too.
+
+The executable must also not carry the marker of a build with the
+`caller-check-test-peers` feature (a helper that accepts any local peer on its
+channel). `check_shipping_helper.sh` checks the build itself; this reads the
+executable that is about to ship, so a package taken from an earlier build is
+checked as well.
 
 An MSI is read with an administrative image (`msiexec /a`): it writes the
 package's files into a temporary directory, installs no service and changes
@@ -57,6 +64,20 @@ function Test-Signed([string] $Path, [string] $What) {
     return $true
 }
 
+# The marker is compiled into a test build alone (`TEST_PEERS_BUILD_MARKER`).
+$marker = 'edamame-helper-caller-check-test-peers-build'
+
+function Test-NoTestBuild([string] $Path, [string] $What) {
+    # One character per byte: the marker is found wherever it stands.
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($Path))
+    if ($text.Contains($marker)) {
+        Write-Host "check_signed_helper: FAIL $What carries the test build's marker: $Path"
+        return $false
+    }
+    Write-Host "check_signed_helper: ok $What carries no test build marker"
+    return $true
+}
+
 if (-not (Test-Path -LiteralPath $Package -PathType Leaf)) {
     Write-Host "check_signed_helper: FAIL no package at $Package"
     exit 1
@@ -80,11 +101,13 @@ if ($Package -match '\.msi$') {
             exit 1
         }
         if (-not (Test-Signed $found[0].FullName "the packaged $Executable")) { $failed = $true }
+        if (-not (Test-NoTestBuild $found[0].FullName "the packaged $Executable")) { $failed = $true }
     } finally {
         Remove-Item -LiteralPath $image -Recurse -Force -ErrorAction SilentlyContinue
     }
 } else {
     if (-not (Test-Signed $Package $Executable)) { $failed = $true }
+    if (-not (Test-NoTestBuild $Package $Executable)) { $failed = $true }
 }
 
 if ($failed) { exit 1 }

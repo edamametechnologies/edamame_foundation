@@ -87,7 +87,7 @@ fn a_mark_on_a_program_of_the_user_and_a_group_is_believed() {
         set_mode(&program, 0o775);
         machine.apply();
         assert_eq!(mode(&program), 0o664);
-        std::fs::remove_file(machine.ledger().file()).unwrap();
+        machine.ledger().lose(None);
         if *what == "upkeep" {
             // Its holder has the time to ask for it again.
             assert!(order(&machine).files.is_empty());

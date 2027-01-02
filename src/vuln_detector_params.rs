@@ -309,6 +309,143 @@ pub struct CredentialClientArgvJSON {
     pub band_flow_parents: Vec<String>,
 }
 
+/// How the divergence engine reads the hosts a project's own instruction files
+/// name (`project_instructions`) as expected work.
+///
+/// - `enabled`: off, no file is read and nothing is widened.
+/// - `max_hosts`: the most destinations kept of one project.
+/// - `max_outbound_bytes`: the most a session's own connections to such a host
+///   may have sent, together, for the work to be the expected one: the
+///   instructions name where to go, not what may leave.
+/// - `negation_words`: a line or a heading with one of these words (lowercase)
+///   names no destination.
+/// - `scheme_ports`: the port a URL without one goes to, by scheme.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectInstructionHostsJSON {
+    pub enabled: bool,
+    pub max_hosts: u32,
+    pub max_outbound_bytes: u64,
+    pub negation_words: Vec<String>,
+    pub scheme_ports: BTreeMap<String, u16>,
+}
+
+/// Programs that write into the temp folder what they were handed, so where
+/// they are installed says nothing of what they write. Names without
+/// directory and without `.exe`, lowercase.
+///
+/// - `copying_tools`: tools that copy their input to a file (`cat`, `tee`,
+///   `cp`): a script they write is graded as one written by the system's own
+///   copy, also when the tool lies in an application's install directory (Git
+///   for Windows ships them).
+/// - `system_downloaders`: tools of Windows' own directory that fetch or
+///   decode a file (`certutil`, `curl`).
+/// - `program_extensions`: the endings (with the dot) that make such a file a
+///   program.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct TempWriteToolsJSON {
+    pub copying_tools: Vec<String>,
+    pub system_downloaders: Vec<String>,
+    pub program_extensions: Vec<String>,
+}
+
+/// How a machine's ssh client signs in to a Git host over SSH
+/// (`git@<host>`, the check a person or an agent runs to see whether its key
+/// is accepted): the whole session is the sign-in, nothing is asked of the
+/// remote end. Every list allows; what is not named does not match.
+///
+/// - `admin_root_clients`: the client's image below an install root only an
+///   administrator writes (`admin_only_install_roots`), lowercase, `/`,
+///   without a leading `/` (Git for Windows' own ssh). The platform's own
+///   client is `credential_native_services.ssh.client_images`.
+/// - `account`: the account every such host uses.
+/// - `flag_options`, `value_options`, `config_option`, `config_keys`: the
+///   options (single characters, case-sensitive) and the configuration keys
+///   (lowercase) that only shape the client's own connection.
+/// - `hosts`: the hosts ([`GitSshHostJSON`]).
+/// - `max_outbound_bytes`: the most a sign-in sends.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitHostSshSignInJSON {
+    pub admin_root_clients: Vec<String>,
+    pub account: String,
+    pub flag_options: Vec<String>,
+    pub value_options: Vec<String>,
+    pub config_option: String,
+    pub config_keys: Vec<String>,
+    pub hosts: Vec<GitSshHostJSON>,
+    pub max_outbound_bytes: u64,
+}
+
+/// A Git host's SSH service: the name on the client's command line, the
+/// ports it answers on and the network numbers its addresses belong to.
+///
+/// - `shared_network`: others rent addresses of those networks too (a
+///   carrier's, a cloud's), so the number does not say who answered: the
+///   name of a DNS answer has to.
+/// - `answer_names`: the names the host's DNS answers carry in place of its
+///   own (the target of its alias), lowercase.
+/// - `addresses`: in a shared network, the networks (`a.b.c.d/n`) that are
+///   the host's own. A name says which address was asked for; these say that
+///   the host is the one that answers there.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitSshHostJSON {
+    pub name: String,
+    pub ports: Vec<u16>,
+    pub as_numbers: Vec<u32>,
+    pub shared_network: bool,
+    pub answer_names: Vec<String>,
+    pub addresses: Vec<String>,
+}
+
+impl GitSshHostJSON {
+    /// `address` is one of the host's own `addresses`. One that does not
+    /// read, on either side, is not.
+    pub fn holds_address(&self, address: &str) -> bool {
+        let Ok(address) = address.trim().parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        self.addresses.iter().any(|network| {
+            network
+                .trim()
+                .parse::<ipnet::IpNet>()
+                .is_ok_and(|network| network.contains(&address.to_canonical()))
+        })
+    }
+}
+
+/// An operating-system service that keeps its accounts in the login store and
+/// talks to the vendor of the system, and to nobody else. Every list allows
+/// or refuses by what was measured; what is on none of them is not this
+/// shape.
+///
+/// - `as_numbers`: the vendor's own networks (nobody rents an address there).
+/// - `hosts`: the names of the services only the vendor's own programs and
+///   the account's owner use, as a DNS answer gives them, lowercase. A name
+///   is compared whole; one with a leading dot stands for every name below.
+/// - `bounded_hosts`: the vendor's hosts that also hold what other developers
+///   and users store. `bounded_max_outbound_bytes`: the most a process may
+///   send to all of them together.
+/// - `carrier_programs`: programs of the system that run or carry what others
+///   hand them (script and plug-in hosts, transfer and mail agents), lowercase
+///   names without a path; `<name>.<x>`, `<name>-<x>` and `<name>_<x>` are the
+///   same program.
+/// - `store_markers`: the login store and the files its own library keeps
+///   beside it, as parts of a lowercase `/`-separated path;
+///   `rewrite_markers`: the copy that library writes and renames onto the
+///   store.
+/// - `writable_roots`: directories below the system's own that are not on its
+///   read-only volume, lowercase, with both slashes.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformServiceVendorEgressJSON {
+    pub as_numbers: Vec<u32>,
+    pub hosts: Vec<String>,
+    pub bounded_hosts: Vec<String>,
+    pub bounded_max_outbound_bytes: u64,
+    pub carrier_programs: Vec<String>,
+    pub store_markers: Vec<String>,
+    pub rewrite_markers: Vec<String>,
+    pub writable_roots: Vec<String>,
+}
+
 /// The shells whose command-string option makes the local shell run a
 /// command line, by quoting dialect: `posix` (`sh -c '...'`, single and
 /// double quotes), `cmd` (`cmd /c ...`, double quotes) and `powershell`
@@ -350,6 +487,24 @@ pub struct PrecommandWrapperJSON {
     pub operands: WrapperOperands,
 }
 
+/// An interpreter that takes a program's text on its command line (`python -c
+/// "..."`, `perl -e '...'`). The lineage reader reads in that text the calls
+/// that start another program, and only those: a path the code opens or
+/// prints is no program. `names`: lowercase program names without a path, an
+/// extension or a version (`python` is also `python3.12`). `code_options`:
+/// the options whose value is the text. `value_options`: the other options
+/// that take a value. `calls`: what starts a program, in lower case, without
+/// the module or the object before it (`system` of `os.system`).
+/// `backtick_commands`: a text between backquotes is a command line.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineCodeInterpreterJSON {
+    pub names: Vec<String>,
+    pub code_options: Vec<String>,
+    pub value_options: Vec<String>,
+    pub calls: Vec<String>,
+    pub backtick_commands: bool,
+}
+
 /// What a precommand wrapper's operands after its leading ones are.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -376,6 +531,91 @@ pub struct ClaimedAppDataRootJSON {
     /// Lower-cased, `/`-separated path fragment of the root.
     pub pattern: String,
     pub owners: Vec<String>,
+}
+
+/// Path shapes the detector recognizes (2.4.3): what a project's Git files,
+/// a developer's project content, the public list of known SSH hosts, the
+/// JVM's performance files, PackageKit's script folder, the folders of a
+/// profile and a document without an extension look like. The predicates are
+/// code; the names are here. Every entry is lower-cased and `/`-separated.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PathShapesJSON {
+    /// Git's own files at any level of a project (`.gitignore`).
+    pub project_git_file_names: Vec<String>,
+    /// Files below a project's `.git/` that hold no credential.
+    pub project_git_directory_file_names: Vec<String>,
+    /// Folders whose files are project content whatever their name.
+    pub developer_project_path_segments: Vec<String>,
+    /// Names, and starts of names, that are never project content.
+    pub developer_project_excluded_name_prefixes: Vec<String>,
+    pub developer_project_excluded_names: Vec<String>,
+    /// Extensions (no dot) of source and project files.
+    pub developer_project_extensions: Vec<String>,
+    /// SSH's public list of known hosts: ends of a path, and folders in it.
+    pub ssh_public_trust_store_suffixes: Vec<String>,
+    pub ssh_public_trust_store_segments: Vec<String>,
+    /// The folder of the JVM's performance files, up to the user's name.
+    pub jvm_perfdata_directory_marker: String,
+    /// Apple PackageKit's per-install folder, and the scripts folder in it.
+    pub packagekit_sandbox_markers: Vec<String>,
+    pub packagekit_scripts_segment: String,
+    /// Folder names of a profile's and a platform's layout: they say where
+    /// an application lives, never which one it is.
+    pub profile_layout_tokens: Vec<String>,
+    /// Files without an extension that are documents, not programs.
+    pub extensionless_document_names: Vec<String>,
+}
+
+/// Where a program runs from, and which names are background services, for
+/// the divergence engine (2.4.3). Lower-cased, `/`-separated.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct DivergenceProcessPlacesJSON {
+    /// A program, its parent or its script below one of these has a
+    /// suspicious origin.
+    pub temporary_or_injected_segments: Vec<String>,
+    /// A program below one of these is never a trusted tool.
+    pub suspicious_runtime_segments: Vec<String>,
+    /// Where the system's and the package managers' tools live.
+    pub trusted_tool_prefixes: Vec<String>,
+    /// Services that keep the clock and resolve names.
+    pub time_and_name_service_names: Vec<String>,
+}
+
+/// How a credential helper's process says which system it is of
+/// ([`is_platform_credential_helper_routine_destination`], 2.4.3).
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CredentialHelperPlatformShapeJSON {
+    pub path_prefixes: Vec<String>,
+    pub path_segments: Vec<String>,
+    pub names: Vec<String>,
+    pub name_prefixes: Vec<String>,
+    pub name_suffixes: Vec<String>,
+}
+
+impl CredentialHelperPlatformShapeJSON {
+    fn matches(&self, path: &str, name: &str) -> bool {
+        self.path_prefixes
+            .iter()
+            .any(|p| path.starts_with(p.as_str()))
+            || self.path_segments.iter().any(|s| path.contains(s.as_str()))
+            || self.names.iter().any(|n| n == name)
+            || self
+                .name_prefixes
+                .iter()
+                .any(|p| name.starts_with(p.as_str()))
+            || self
+                .name_suffixes
+                .iter()
+                .any(|s| name.ends_with(s.as_str()))
+    }
+}
+
+/// The three systems' shapes.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CredentialHelperPlatformShapesJSON {
+    pub macos: CredentialHelperPlatformShapeJSON,
+    pub linux: CredentialHelperPlatformShapeJSON,
+    pub windows: CredentialHelperPlatformShapeJSON,
 }
 
 /// The directories a store owned by lock may never be (2.3.3). The
@@ -699,6 +939,22 @@ pub struct EvidenceWeightsJSON {
     pub attribution_full_path: f32,
     pub attribution_name_only: f32,
     pub attribution_missing: f32,
+}
+
+/// Bands of the evidence score (`evidence_score_bands`): what a score and
+/// the attack weight behind it are worth as a grade. Beside the weights,
+/// which say what each signal adds to it.
+///
+/// A score below `kept_from` is worth no finding, below `high_from` LOW,
+/// below `critical_from` HIGH, and from `critical_from` CRITICAL when the
+/// attack weights add up to `critical_min_attack_weight` at least (HIGH
+/// otherwise: one weak signal alone reads as a full score).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EvidenceScoreBandsJSON {
+    pub kept_from: f32,
+    pub high_from: f32,
+    pub critical_from: f32,
+    pub critical_min_attack_weight: f32,
 }
 
 impl Default for EvidenceWeightsJSON {
@@ -1309,6 +1565,10 @@ pub struct WindowsTempPowershellStubJSON {
 /// one anomalous flow the layout relief reads through (since 2.3.5):
 /// the writer's recorded parent's download whose first packet came at most
 /// that many seconds before the writer's recorded start.
+/// `parent_fetch_start_margin_ms` (since 2.4.3, optional): by how many
+/// milliseconds that packet has to precede the kernel's creation time of the
+/// writer, where the capture's clock is known; without it the order is read
+/// from the moment the sensor told the start.
 /// `engine_copy_max_patched_bytes` (since 2.4.0): a bundle copies only its
 /// engine into its clean room, the bundle without the containers attached
 /// after it, with the checksum and signature fields its headers kept
@@ -1338,6 +1598,7 @@ pub struct WixBurnLayoutJSON {
     pub executable_hash_read_slack_ms: u64,
     pub os_program_roots: Vec<String>,
     pub parent_fetch_max_age_secs: u64,
+    pub parent_fetch_start_margin_ms: Option<u64>,
     pub engine_copy_max_patched_bytes: u64,
     pub log_extension: String,
     pub elevated_log_suffix: String,
@@ -1442,6 +1703,58 @@ pub struct DestinationHistoryJSON {
     pub standing_refused_program_prefixes: Vec<String>,
 }
 
+/// What the record of the destinations of credential readers is used for
+/// ([`CredentialDestinationsJSON`]). `off`: nothing is recorded. `shadow`:
+/// recorded and counted, and read by nothing else. `on`: the detector reads
+/// it. A closed set: a value outside the three does not parse, so a published
+/// file carrying one keeps the snapshot in force, and a fourth value is
+/// published only once every client in the field knows it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialDestinationsMode {
+    #[default]
+    Off,
+    Shadow,
+    On,
+}
+
+impl CredentialDestinationsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialDestinationsMode::Off => "off",
+            CredentialDestinationsMode::Shadow => "shadow",
+            CredentialDestinationsMode::On => "on",
+        }
+    }
+}
+
+/// Which services the readers of each class of credential file reach on one
+/// computer, as recorded there (core, `agentic::credential_destinations`).
+///
+/// - `mode`: [`CredentialDestinationsMode`]. Published `shadow`.
+/// - `classes`: the labels of the sensitive-paths catalog that are recorded:
+///   those that name a service's credential.
+/// - `settle_min_age_days`, `settle_min_use_days`, `settle_quiet_days`: a
+///   class is settled once it was recorded for that many days, used on that
+///   many UTC days, and met no new destination for that many days.
+/// - `join_min_use_days`: the UTC days a destination is used on before it
+///   counts as a usual one of its class.
+/// - `retention_days`: how long a destination, or a class, is kept after its
+///   last use.
+/// - `max_destinations_per_class`: entry count, the least recently used entry
+///   going first.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialDestinationsJSON {
+    pub mode: CredentialDestinationsMode,
+    pub classes: Vec<String>,
+    pub settle_min_age_days: u64,
+    pub settle_min_use_days: u64,
+    pub settle_quiet_days: u64,
+    pub join_min_use_days: u64,
+    pub retention_days: u64,
+    pub max_destinations_per_class: usize,
+}
+
 /// Per-user stores the operating system owns (macOS): below
 /// `library_root` (profile-relative, `library/`), the owner directory --
 /// the component below one of `library_state_directories` (`Caches`,
@@ -1495,7 +1808,7 @@ pub struct DivergenceInfrastructureEndpointClassJSON {
 /// into: Claude Code writes a background command's stdout and stderr to
 /// `<temp>/claude[-<uid>]/<project>/<session>/tasks/<id>.output` on every
 /// platform. The command's process holds the file, so FIM names whatever
-/// the agent ran as its writer (FP lab 2026-10-06, shiawase: a temp venv's
+/// the agent ran as its writer (FP lab 2026-10-06, lab-windows: a temp venv's
 /// `python.exe` that had fetched from PyPI read as a dropper staging a
 /// payload). A path matches an entry when one of its segments is a
 /// `root_names` entry or starts with a `root_prefixes` entry, exactly
@@ -1675,6 +1988,21 @@ pub struct CveDetectionParamsJSON {
     pub suspicious_parent_path_patterns: Vec<String>,
     #[serde(deserialize_with = "tolerant::relief")]
     pub benign_temp_artifact_suffixes: Vec<String>,
+    /// The suffixes of a file that exists only while another is written
+    /// (`.tmp`, `.lock`, `.part`, ...). On a sensitive path only these are a
+    /// write's by-product whatever else is measured;
+    /// `benign_temp_artifact_suffixes` also lists what documents and stores
+    /// end in (`.json`, `.db`).
+    pub transient_write_artifact_suffixes: Vec<String>,
+    /// The endings of `benign_temp_artifact_suffixes` that credential files
+    /// have too (`.json`, `.toml`, `.db`): a sensitive file named so and
+    /// written with nothing else against the write is reported at MEDIUM when
+    /// no rule knows the writer.
+    pub credential_document_suffixes: Vec<String>,
+    /// The directories of macOS's per-user temp root where the system itself
+    /// mounts a downloaded application to start it (lower case): what runs
+    /// from there was not put in the temp root by a program.
+    pub macos_user_temp_app_mount_directories: Vec<String>,
     pub application_storage_patterns: Vec<String>,
     pub credential_store_patterns: PlatformStringLists,
     pub trusted_credential_helpers: PlatformHelperMatcherConfigs,
@@ -1848,6 +2176,10 @@ pub struct CveDetectionParamsJSON {
     pub ownership_lock_file_names: Vec<String>,
     /// Data roots installed applications claim (see the struct docs).
     pub claimed_app_data_roots: Vec<ClaimedAppDataRootJSON>,
+    /// The same, for the browsers' other release channels (beta, developer,
+    /// canary) and for Vivaldi and Opera; read together with
+    /// `claimed_app_data_roots` (2.4.3).
+    pub claimed_browser_channel_roots: Vec<ClaimedAppDataRootJSON>,
     /// The directories a store owned by lock may never be (see the struct
     /// docs, 2.3.3).
     pub ownership_lock_store_bounds: OwnershipLockStoreBoundsJSON,
@@ -1924,6 +2256,22 @@ pub struct CveDetectionParamsJSON {
     /// on the CloudModel wire: a publish that omits this field fails
     /// parse and falls back to the embedded snapshot (born complete).
     pub evidence_weights: EvidenceWeightsJSON,
+    /// The grades the evidence score is worth, by band
+    /// ([`EvidenceScoreBandsJSON`]).
+    pub evidence_score_bands: EvidenceScoreBandsJSON,
+    /// Path shapes the detector recognizes ([`PathShapesJSON`]).
+    pub path_shapes: PathShapesJSON,
+    /// Where a program runs from, for the divergence engine
+    /// ([`DivergenceProcessPlacesJSON`]).
+    pub divergence_process_places: DivergenceProcessPlacesJSON,
+    /// Which system a credential helper is of
+    /// ([`CredentialHelperPlatformShapeJSON`]).
+    pub credential_helper_platform_shapes: CredentialHelperPlatformShapesJSON,
+    /// The AS numbers of the networks each owner name of an `asn_owners`
+    /// list, or of an agent's `asn:` entry, means
+    /// ([`DestinationNetwork::is_owned_by`]). An empty list is a name that
+    /// means no network.
+    pub network_owner_numbers: HashMap<String, Vec<u32>>,
     /// PowerShell read-only probe verbs. Their presence in a script body
     /// marks the file as a system-probe (recon) script for the
     /// secret-content scanner.
@@ -2441,6 +2789,16 @@ pub struct CveDetectionParamsJSON {
     /// names one is git's transport.
     #[serde(deserialize_with = "tolerant::relief")]
     pub git_ssh_remote_commands: Vec<String>,
+    /// The sign-in to a Git host over SSH (see [`GitHostSshSignInJSON`]).
+    pub git_host_ssh_sign_in: GitHostSshSignInJSON,
+    /// A system service and its vendor (see
+    /// [`PlatformServiceVendorEgressJSON`]).
+    pub platform_service_vendor_egress: PlatformServiceVendorEgressJSON,
+    /// Tools that write what they were handed (see [`TempWriteToolsJSON`]).
+    pub temp_write_tools: TempWriteToolsJSON,
+    /// The hosts a project's instructions name (see
+    /// [`ProjectInstructionHostsJSON`]).
+    pub project_instruction_hosts: ProjectInstructionHostsJSON,
     /// A CLI's own SQLite sidecars in its credential cache directory (see
     /// [`CredentialCacheSqliteSidecarsJSON`]).
     pub credential_cache_sqlite_sidecars: CredentialCacheSqliteSidecarsJSON,
@@ -2474,6 +2832,9 @@ pub struct CveDetectionParamsJSON {
     pub wix_burn_layout: WixBurnLayoutJSON,
     /// The per-process destination history (see [`DestinationHistoryJSON`]).
     pub destination_history: DestinationHistoryJSON,
+    /// The destinations of credential readers (see
+    /// [`CredentialDestinationsJSON`]).
+    pub credential_destinations: CredentialDestinationsJSON,
     /// The product images that may launch the checks the helper takes over
     /// (see [`OwnCheckCreatorImagesJSON`]).
     pub own_check_creator_images: OwnCheckCreatorImagesJSON,
@@ -2490,6 +2851,10 @@ pub struct CveDetectionParamsJSON {
     /// (see [`PrecommandWrapperJSON`]).
     #[serde(deserialize_with = "tolerant::detection")]
     pub precommand_wrappers: Vec<PrecommandWrapperJSON>,
+    /// The interpreters that take a program's text on their command line (see
+    /// [`InlineCodeInterpreterJSON`]).
+    #[serde(deserialize_with = "tolerant::detection")]
+    pub inline_code_interpreters: Vec<InlineCodeInterpreterJSON>,
 }
 
 fn normalize_runtime_perfdata_entry(entry: &RuntimePerfdataEntryJSON) -> RuntimePerfdataEntryJSON {
@@ -2603,6 +2968,9 @@ pub struct CveDetectionParams {
     pub build_output_tree_self_spawn_patterns: PlatformStringLists,
     pub suspicious_parent_path_patterns: Vec<String>,
     pub benign_temp_artifact_suffixes: Vec<String>,
+    pub transient_write_artifact_suffixes: Vec<String>,
+    pub credential_document_suffixes: Vec<String>,
+    pub macos_user_temp_app_mount_directories: Vec<String>,
     pub application_storage_patterns: Vec<String>,
     pub credential_store_patterns: PlatformStringLists,
     pub trusted_credential_helpers: PlatformHelperMatcherConfigs,
@@ -2741,6 +3109,11 @@ pub struct CveDetectionParams {
     pub divergence_lineage_floor_enabled: bool,
     pub cross_engine_bus_enabled: bool,
     pub evidence_weights: EvidenceWeightsJSON,
+    pub evidence_score_bands: EvidenceScoreBandsJSON,
+    pub path_shapes: PathShapesJSON,
+    pub divergence_process_places: DivergenceProcessPlacesJSON,
+    pub credential_helper_platform_shapes: CredentialHelperPlatformShapesJSON,
+    pub network_owner_numbers: HashMap<String, Vec<u32>>,
     pub secret_content_powershell_probe_read_verbs: Vec<String>,
     pub secret_content_powershell_dangerous_verbs: Vec<String>,
     pub secret_content_signatures: Vec<SecretContentSignature>,
@@ -2917,6 +3290,16 @@ pub struct CveDetectionParams {
     pub git_ssh_parent_process_names: HashSet<String>,
     /// `git_ssh_remote_commands`, lowercase and trimmed.
     pub git_ssh_remote_commands: HashSet<String>,
+    /// `git_host_ssh_sign_in`: names and paths lowercase and trimmed, the
+    /// options as written.
+    pub git_host_ssh_sign_in: GitHostSshSignInJSON,
+    /// `platform_service_vendor_egress`, names and paths lowercase and
+    /// trimmed.
+    pub platform_service_vendor_egress: PlatformServiceVendorEgressJSON,
+    /// `temp_write_tools`, lowercase and trimmed.
+    pub temp_write_tools: TempWriteToolsJSON,
+    /// `project_instruction_hosts`, words and schemes lowercase and trimmed.
+    pub project_instruction_hosts: ProjectInstructionHostsJSON,
     /// `credential_cache_sqlite_sidecars`, lowercase, `/`-separated, empty
     /// entries dropped.
     pub credential_cache_sqlite_sidecars: CredentialCacheSqliteSidecarsJSON,
@@ -2942,6 +3325,10 @@ pub struct CveDetectionParams {
     /// held at the validator's lower bounds
     /// (`normalized_destination_history`).
     pub destination_history: DestinationHistoryJSON,
+    /// `credential_destinations`, labels lowercase and trimmed, numeric
+    /// values held at the validator's bounds
+    /// (`normalized_credential_destinations`).
+    pub credential_destinations: CredentialDestinationsJSON,
     /// `own_check_creator_images`, lowercase with `/` separators; an entry
     /// that could name something outside Program Files, or that is not a
     /// file name, is dropped (`normalized_own_check_creator_images`).
@@ -2952,6 +3339,8 @@ pub struct CveDetectionParams {
     pub inline_command_shells: InlineCommandShellsJSON,
     /// `precommand_wrappers`, names lowercase and trimmed.
     pub precommand_wrappers: Vec<PrecommandWrapperJSON>,
+    /// `inline_code_interpreters`, names and calls lowercase and trimmed.
+    pub inline_code_interpreters: Vec<InlineCodeInterpreterJSON>,
     /// The entries of the published lists these params were parsed from that
     /// this build could not read, and skipped ([`params_from_published_json`],
     /// `threatmodels_rs::tolerant`). Empty for the embedded snapshot (a test
@@ -3078,9 +3467,21 @@ fn lowercase_host_lists(lists: &[Vec<String>]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The file name `base` (lower case) without the `.exe` of a Windows program
+/// and what follows it. Windows lets a running program be renamed, and that is
+/// how an update puts a new one in its place: the one that runs is
+/// `claude.exe.old.1767225600000` or `grok.exe.old` from then on, and the
+/// system gives that name.
+pub fn without_exe(base: &str) -> &str {
+    match base.split_once(".exe.") {
+        Some((name, _)) if !name.is_empty() => name,
+        _ => base.strip_suffix(".exe").unwrap_or(base),
+    }
+}
+
 /// The tool name of an image path or name: its last component, lower case,
-/// without a trailing `.exe` (either separator: a Windows path is read on
-/// every platform the same way).
+/// without `.exe` (either separator: a Windows path is read on every platform
+/// the same way).
 pub fn image_tool_name(image: &str) -> String {
     let base = image
         .trim()
@@ -3088,10 +3489,7 @@ pub fn image_tool_name(image: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_lowercase();
-    match base.strip_suffix(".exe") {
-        Some(stem) => stem.to_string(),
-        None => base,
-    }
+    without_exe(&base).to_string()
 }
 
 /// Published tool names as [`image_tool_name`] reads them, in order, each
@@ -3118,6 +3516,21 @@ fn lowercase_token_list(list: &[String]) -> Vec<String> {
         .map(|token| token.trim().to_ascii_lowercase())
         .filter(|token| !token.is_empty())
         .collect()
+}
+
+fn normalized_platform_service_vendor_egress(
+    egress: &PlatformServiceVendorEgressJSON,
+) -> PlatformServiceVendorEgressJSON {
+    PlatformServiceVendorEgressJSON {
+        as_numbers: egress.as_numbers.clone(),
+        hosts: lowercase_token_list(&egress.hosts),
+        bounded_hosts: lowercase_token_list(&egress.bounded_hosts),
+        bounded_max_outbound_bytes: egress.bounded_max_outbound_bytes,
+        carrier_programs: lowercase_token_list(&egress.carrier_programs),
+        store_markers: lowercase_token_list(&egress.store_markers),
+        rewrite_markers: lowercase_token_list(&egress.rewrite_markers),
+        writable_roots: lowercase_token_list(&egress.writable_roots),
+    }
 }
 
 fn normalized_platform_owned_user_store(
@@ -3275,6 +3688,7 @@ fn normalized_wix_burn_layout(layout: &WixBurnLayoutJSON) -> WixBurnLayoutJSON {
         executable_hash_look_interval_ms: layout.executable_hash_look_interval_ms,
         executable_hash_read_slack_ms: layout.executable_hash_read_slack_ms,
         parent_fetch_max_age_secs: layout.parent_fetch_max_age_secs,
+        parent_fetch_start_margin_ms: layout.parent_fetch_start_margin_ms,
         engine_copy_max_patched_bytes: layout.engine_copy_max_patched_bytes,
         os_program_roots: layout
             .os_program_roots
@@ -3344,6 +3758,25 @@ fn normalized_destination_history(history: &DestinationHistoryJSON) -> Destinati
         standing_refused_program_prefixes: lowercase_token_list(
             &history.standing_refused_program_prefixes,
         ),
+    }
+}
+
+/// The record of credential destinations loads with its labels lowercased and
+/// trimmed and its numeric values held at the bounds the validator enforces,
+/// so a published value outside them loads as the bound.
+fn normalized_credential_destinations(
+    learned: &CredentialDestinationsJSON,
+) -> CredentialDestinationsJSON {
+    let retention_days = learned.retention_days.clamp(7, 365);
+    CredentialDestinationsJSON {
+        mode: learned.mode,
+        classes: lowercase_token_list(&learned.classes),
+        settle_min_age_days: learned.settle_min_age_days.clamp(1, 60).min(retention_days),
+        settle_min_use_days: learned.settle_min_use_days.clamp(1, 60),
+        settle_quiet_days: learned.settle_quiet_days.clamp(1, 60),
+        join_min_use_days: learned.join_min_use_days.clamp(1, 30),
+        retention_days,
+        max_destinations_per_class: learned.max_destinations_per_class.clamp(8, 512),
     }
 }
 
@@ -3577,10 +4010,14 @@ impl CveDetectionParams {
         if script.is_empty() {
             return None;
         }
+        let runtime = versioned_runtime(&interpreter);
         self.agent_interpreter_script_entries
             .iter()
             .find(|(_, entry)| {
-                entry.interpreters.contains(&interpreter)
+                entry
+                    .interpreters
+                    .iter()
+                    .any(|name| *name == interpreter || Some(name.as_str()) == runtime)
                     && entry.script_path_fragments.iter().any(|fragment| {
                         script.starts_with(fragment.as_str())
                             || script.contains(&format!("/{fragment}"))
@@ -3797,6 +4234,11 @@ impl CveDetectionParams {
             },
             suspicious_parent_path_patterns: json.suspicious_parent_path_patterns.clone(),
             benign_temp_artifact_suffixes: json.benign_temp_artifact_suffixes.clone(),
+            transient_write_artifact_suffixes: json.transient_write_artifact_suffixes.clone(),
+            credential_document_suffixes: json.credential_document_suffixes.clone(),
+            macos_user_temp_app_mount_directories: lowercase_tokens(
+                &json.macos_user_temp_app_mount_directories,
+            ),
             application_storage_patterns: json.application_storage_patterns.clone(),
             credential_store_patterns: json.credential_store_patterns.clone(),
             trusted_credential_helpers: json.trusted_credential_helpers.clone(),
@@ -4218,6 +4660,7 @@ impl CveDetectionParams {
             claimed_app_data_roots: json
                 .claimed_app_data_roots
                 .iter()
+                .chain(&json.claimed_browser_channel_roots)
                 .map(|root| ClaimedAppDataRootJSON {
                     pattern: root.pattern.trim().to_ascii_lowercase().replace('\\', "/"),
                     owners: root
@@ -4255,6 +4698,15 @@ impl CveDetectionParams {
                 .collect(),
             fim_temp_executable_patterns: json.fim_temp_executable_patterns.clone(),
             evidence_weights: json.evidence_weights.clone(),
+            evidence_score_bands: json.evidence_score_bands.clone(),
+            path_shapes: json.path_shapes.clone(),
+            divergence_process_places: json.divergence_process_places.clone(),
+            credential_helper_platform_shapes: json.credential_helper_platform_shapes.clone(),
+            network_owner_numbers: json
+                .network_owner_numbers
+                .iter()
+                .map(|(name, numbers)| (name.to_lowercase(), numbers.clone()))
+                .collect(),
             secret_content_powershell_probe_read_verbs: json
                 .secret_content_powershell_probe_read_verbs
                 .iter()
@@ -4605,6 +5057,48 @@ impl CveDetectionParams {
                 .collect(),
             git_ssh_parent_process_names: lowercase_token_set(&json.git_ssh_parent_process_names),
             git_ssh_remote_commands: lowercase_token_set(&json.git_ssh_remote_commands),
+            project_instruction_hosts: ProjectInstructionHostsJSON {
+                negation_words: lowercase_token_list(
+                    &json.project_instruction_hosts.negation_words,
+                ),
+                scheme_ports: json
+                    .project_instruction_hosts
+                    .scheme_ports
+                    .iter()
+                    .map(|(scheme, port)| (scheme.trim().to_ascii_lowercase(), *port))
+                    .collect(),
+                ..json.project_instruction_hosts.clone()
+            },
+            temp_write_tools: TempWriteToolsJSON {
+                copying_tools: lowercase_token_list(&json.temp_write_tools.copying_tools),
+                system_downloaders: lowercase_token_list(&json.temp_write_tools.system_downloaders),
+                program_extensions: lowercase_token_list(&json.temp_write_tools.program_extensions),
+            },
+            git_host_ssh_sign_in: GitHostSshSignInJSON {
+                admin_root_clients: json
+                    .git_host_ssh_sign_in
+                    .admin_root_clients
+                    .iter()
+                    .map(|path| normalized_match_path(path).trim_matches('/').to_string())
+                    .filter(|path| !path.is_empty())
+                    .collect(),
+                config_keys: lowercase_token_list(&json.git_host_ssh_sign_in.config_keys),
+                hosts: json
+                    .git_host_ssh_sign_in
+                    .hosts
+                    .iter()
+                    .map(|host| GitSshHostJSON {
+                        name: host.name.trim().trim_matches('.').to_ascii_lowercase(),
+                        answer_names: lowercase_token_list(&host.answer_names),
+                        ..host.clone()
+                    })
+                    .filter(|host| !host.name.is_empty())
+                    .collect(),
+                ..json.git_host_ssh_sign_in.clone()
+            },
+            platform_service_vendor_egress: normalized_platform_service_vendor_egress(
+                &json.platform_service_vendor_egress,
+            ),
             credential_cache_sqlite_sidecars: CredentialCacheSqliteSidecarsJSON {
                 dirs: json
                     .credential_cache_sqlite_sidecars
@@ -4699,6 +5193,9 @@ impl CveDetectionParams {
             },
             wix_burn_layout: normalized_wix_burn_layout(&json.wix_burn_layout),
             destination_history: normalized_destination_history(&json.destination_history),
+            credential_destinations: normalized_credential_destinations(
+                &json.credential_destinations,
+            ),
             own_check_creator_images: normalized_own_check_creator_images(
                 &json.own_check_creator_images,
             ),
@@ -4714,6 +5211,15 @@ impl CveDetectionParams {
                 .map(|wrapper| PrecommandWrapperJSON {
                     names: lowercase_tokens(&wrapper.names),
                     ..wrapper.clone()
+                })
+                .collect(),
+            inline_code_interpreters: json
+                .inline_code_interpreters
+                .iter()
+                .map(|interpreter| InlineCodeInterpreterJSON {
+                    names: lowercase_tokens(&interpreter.names),
+                    calls: lowercase_tokens(&interpreter.calls),
+                    ..interpreter.clone()
                 })
                 .collect(),
             skipped_entries: Vec::new(),
@@ -4846,7 +5352,8 @@ fn served(params: Arc<CveDetectionParams>, held: bool) -> Arc<CveDetectionParams
 /// The params with the switches the start's hold covers off: the session
 /// binding by tool-call time and the transcript write trust (their platform
 /// lists emptied: a list is the switch), the established-destination relief
-/// (`switch_hold`). Every predicate built on them (a switch's platform, a
+/// (`switch_hold`), and the record of credential destinations back to
+/// recording only. Every predicate built on them (a switch's platform, a
 /// store scope) reads off too. The two 2.3.3 switches no reader decides with
 /// are served off as well, so nothing held reads on through them.
 pub(crate) fn held_view(params: &CveDetectionParams) -> CveDetectionParams {
@@ -4856,6 +5363,9 @@ pub(crate) fn held_view(params: &CveDetectionParams) -> CveDetectionParams {
     view.session_binding_tool_call_enabled = false;
     view.transcript_write_trust_enabled = false;
     view.destination_history.established_enabled = false;
+    if view.credential_destinations.mode == CredentialDestinationsMode::On {
+        view.credential_destinations.mode = CredentialDestinationsMode::Shadow;
+    }
     view
 }
 
@@ -5431,8 +5941,50 @@ fn is_trusted_system_launcher_path(parent_path: &str) -> bool {
     )
 }
 
+/// The network a destination's address is in: its AS number, and the text its
+/// owner is listed under. Both come from the same table; a session recorded
+/// without the number has the text alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DestinationNetwork<'a> {
+    pub number: Option<u32>,
+    pub owner: Option<&'a str>,
+}
+
+impl DestinationNetwork<'_> {
+    /// Whether nothing is known of the network.
+    pub fn is_unknown(&self) -> bool {
+        self.number.is_none() && self.owner.is_none_or(str::is_empty)
+    }
+
+    /// Whether the network belongs to the owner a published list calls
+    /// `name`: its number is one of the name's (`network_owner_numbers`),
+    /// whatever text the network is listed under.
+    /// For a name without numbers (a behavioral model's own words) or a
+    /// network without one, `name` is looked for in the name of the network
+    /// ([`flodbadd::asn_db::network_name`]), or is the owner's whole text.
+    pub fn is_owned_by(&self, name: &str) -> bool {
+        self.is_owned_by_in(&PARAMS_SNAPSHOT.load().network_owner_numbers, name)
+    }
+
+    fn is_owned_by_in(&self, numbers: &HashMap<String, Vec<u32>>, name: &str) -> bool {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return false;
+        }
+        if let (Some(number), Some(listed)) = (self.number, numbers.get(&name)) {
+            return listed.contains(&number);
+        }
+        self.owner.is_some_and(|owner| {
+            owner.to_lowercase() == name
+                || flodbadd::asn_db::network_name(owner)
+                    .to_lowercase()
+                    .contains(&name)
+        })
+    }
+}
+
 /// Returns true if `egress_destination_domain` and/or
-/// `egress_destination_asn_owner` match the per-platform routine
+/// `egress_destination_network` match the per-platform routine
 /// destination allowlist for trusted credential helpers (FP-MAC-8).
 ///
 /// Match semantics:
@@ -5444,9 +5996,8 @@ fn is_trusted_system_launcher_path(parent_path: &str) -> bool {
 ///   checked as a case-insensitive prefix. These prefixes are only for
 ///   vendor identity-service ranges that routinely arrive without
 ///   DNS/ASN enrichment in packet telemetry.
-/// - If `asn_owner` is non-empty, each configured `asn_owners` entry
-///   is checked as a case-insensitive substring (`Microsoft Azure`
-///   matches `MICROSOFT-CORP-MSN-AS-BLOCK Microsoft Azure`).
+/// - If the network is known, each configured `asn_owners` entry is
+///   checked by [`DestinationNetwork::is_owned_by`].
 /// - `process_name` and `process_path` are used to pick which
 ///   platform's allowlist to check: macOS / Windows are determined from
 ///   suspicious-path tokens (`/usr/libexec/`, `\system32\`, ...); when
@@ -5458,7 +6009,7 @@ pub fn is_platform_credential_helper_routine_destination(
     process_path: Option<&str>,
     egress_destination_domain: Option<&str>,
     egress_destination_ip: Option<&str>,
-    egress_destination_asn_owner: Option<&str>,
+    egress_destination_network: DestinationNetwork<'_>,
 ) -> bool {
     let domain_lower = egress_destination_domain
         .map(|d| d.to_ascii_lowercase())
@@ -5466,10 +6017,8 @@ pub fn is_platform_credential_helper_routine_destination(
     let ip_lower = egress_destination_ip
         .map(|ip| ip.to_ascii_lowercase())
         .filter(|ip| !ip.is_empty());
-    let asn_lower = egress_destination_asn_owner
-        .map(|a| a.to_ascii_lowercase())
-        .filter(|a| !a.is_empty());
-    if domain_lower.is_none() && ip_lower.is_none() && asn_lower.is_none() {
+    let network = egress_destination_network;
+    if domain_lower.is_none() && ip_lower.is_none() && network.is_unknown() {
         return false;
     }
 
@@ -5483,21 +6032,10 @@ pub fn is_platform_credential_helper_routine_destination(
         .map(|n| n.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let looks_macos = proc_path_lower.starts_with("/usr/libexec/")
-        || proc_path_lower.starts_with("/system/library/")
-        || proc_path_lower.starts_with("/library/")
-        || proc_path_lower.starts_with("/applications/")
-        || proc_name_lower == "xpcproxy"
-        || proc_name_lower == "securityd"
-        || proc_name_lower == "cloudd";
-    let looks_windows = proc_path_lower.contains("/system32/")
-        || proc_path_lower.contains("/syswow64/")
-        || proc_name_lower.ends_with(".exe");
-    let looks_linux = proc_path_lower.starts_with("/usr/bin/")
-        || proc_path_lower.starts_with("/usr/sbin/")
-        || proc_path_lower.starts_with("/usr/lib/")
-        || proc_name_lower == "gnome-keyring-daemon"
-        || proc_name_lower.starts_with("kwalletd");
+    let shapes = &snapshot.credential_helper_platform_shapes;
+    let looks_macos = shapes.macos.matches(&proc_path_lower, &proc_name_lower);
+    let looks_windows = shapes.windows.matches(&proc_path_lower, &proc_name_lower);
+    let looks_linux = shapes.linux.matches(&proc_path_lower, &proc_name_lower);
 
     let mut candidate_lists: Vec<&CredentialHelperDestinationListJSON> = Vec::new();
     if looks_macos {
@@ -5537,12 +6075,12 @@ pub fn is_platform_credential_helper_routine_destination(
                 }
             }
         }
-        if let Some(asn) = asn_lower.as_deref() {
-            for owner in &list.asn_owners {
-                if !owner.is_empty() && asn.contains(owner) {
-                    return true;
-                }
-            }
+        if list
+            .asn_owners
+            .iter()
+            .any(|owner| network.is_owned_by_in(&snapshot.network_owner_numbers, owner))
+        {
+            return true;
         }
         if let Some(ip) = ip_lower.as_deref() {
             for prefix in &list.ip_prefixes {
@@ -5592,9 +6130,8 @@ pub fn is_known_cloud_provider_sdk_label(label: &str) -> bool {
 ///   matches when it equals the suffix without the leading dot OR ends
 ///   with the suffix. The leading dot defeats the `evil-amazonaws.com`
 ///   bypass (it does not end with `.amazonaws.com`).
-/// - `asn_owners`: case-insensitive substring (so a bare-IP Bedrock
-///   session whose `dst_asn.owner` is `AMAZON-02 Amazon.com, Inc.`
-///   matches `amazon`).
+/// - `asn_owners`: the network, by [`DestinationNetwork::is_owned_by`] (so
+///   a bare-IP Bedrock session on AS16509 matches `amazon`).
 /// - `ip_prefixes`: case-insensitive prefix (for ranges that arrive
 ///   without DNS/ASN enrichment).
 ///
@@ -5604,7 +6141,7 @@ pub fn cloud_provider_sdk_destination_matches(
     provider_label: &str,
     egress_destination_domain: Option<&str>,
     egress_destination_ip: Option<&str>,
-    egress_destination_asn_owner: Option<&str>,
+    egress_destination_network: DestinationNetwork<'_>,
 ) -> bool {
     let domain_lower = egress_destination_domain
         .map(|d| d.to_ascii_lowercase())
@@ -5612,10 +6149,8 @@ pub fn cloud_provider_sdk_destination_matches(
     let ip_lower = egress_destination_ip
         .map(|ip| ip.to_ascii_lowercase())
         .filter(|ip| !ip.is_empty());
-    let asn_lower = egress_destination_asn_owner
-        .map(|a| a.to_ascii_lowercase())
-        .filter(|a| !a.is_empty());
-    if domain_lower.is_none() && ip_lower.is_none() && asn_lower.is_none() {
+    let network = egress_destination_network;
+    if domain_lower.is_none() && ip_lower.is_none() && network.is_unknown() {
         return false;
     }
 
@@ -5638,12 +6173,12 @@ pub fn cloud_provider_sdk_destination_matches(
             }
         }
     }
-    if let Some(asn) = asn_lower.as_deref() {
-        for owner in &list.asn_owners {
-            if !owner.is_empty() && asn.contains(owner) {
-                return true;
-            }
-        }
+    if list
+        .asn_owners
+        .iter()
+        .any(|owner| network.is_owned_by_in(&snapshot.network_owner_numbers, owner))
+    {
+        return true;
     }
     if let Some(ip) = ip_lower.as_deref() {
         for prefix in &list.ip_prefixes {
@@ -5720,6 +6255,70 @@ pub fn credential_native_client_argv(label: &str) -> Option<CredentialClientArgv
     credential_native_service(label).map(|entry| entry.client_argv)
 }
 
+/// How the hosts of a project's own instructions are read
+/// (`project_instruction_hosts`).
+pub fn project_instruction_hosts_params() -> ProjectInstructionHostsJSON {
+    PARAMS_SNAPSHOT.load().project_instruction_hosts.clone()
+}
+
+/// The name of the program at `path`: no directory, no `.exe`, lowercase.
+fn program_stem(path: &str) -> String {
+    let name = path.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// Whether the program at `path` copies its input to a file
+/// (`temp_write_tools.copying_tools`).
+pub fn is_copying_tool(path: &str) -> bool {
+    let stem = program_stem(path);
+    !stem.is_empty()
+        && PARAMS_SNAPSHOT
+            .load()
+            .temp_write_tools
+            .copying_tools
+            .contains(&stem)
+}
+
+/// Whether the program at `path` has the name of a system tool that fetches or
+/// decodes a file (`temp_write_tools.system_downloaders`). The caller reads
+/// where it lies.
+pub fn is_system_downloader(path: &str) -> bool {
+    let stem = program_stem(path);
+    !stem.is_empty()
+        && PARAMS_SNAPSHOT
+            .load()
+            .temp_write_tools
+            .system_downloaders
+            .contains(&stem)
+}
+
+/// Whether the file at `path` is a program by its ending
+/// (`temp_write_tools.program_extensions`).
+pub fn is_program_file(path: &str) -> bool {
+    let name = path.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let name = name.to_ascii_lowercase();
+    PARAMS_SNAPSHOT
+        .load()
+        .temp_write_tools
+        .program_extensions
+        .iter()
+        .any(|ending| name.len() > ending.len() && name.ends_with(ending.as_str()))
+}
+
+/// The sign-in to a Git host over SSH (`git_host_ssh_sign_in`).
+pub fn git_host_ssh_sign_in() -> GitHostSshSignInJSON {
+    PARAMS_SNAPSHOT.load().git_host_ssh_sign_in.clone()
+}
+
+/// A system service and its vendor (`platform_service_vendor_egress`).
+pub fn platform_service_vendor_egress() -> PlatformServiceVendorEgressJSON {
+    PARAMS_SNAPSHOT
+        .load()
+        .platform_service_vendor_egress
+        .clone()
+}
+
 /// How many times its outbound bytes a flow to a package index host must
 /// receive to read as the index download
 /// (`package_index_download_inbound_ratio`).
@@ -5751,6 +6350,23 @@ pub fn precommand_wrapper(program: &str) -> Option<PrecommandWrapperJSON> {
         .precommand_wrappers
         .iter()
         .find(|wrapper| wrapper.names.iter().any(|listed| *listed == name))
+        .cloned()
+}
+
+/// The `inline_code_interpreters` entry of `program` (its file name,
+/// case-folded, without `.exe` and without a version: `python3.12` is
+/// `python`); `None` for any other program.
+pub fn inline_code_interpreter(program: &str) -> Option<InlineCodeInterpreterJSON> {
+    let name = command_program_name(program);
+    let unversioned = script_runtime_stem(&name);
+    if unversioned.is_empty() {
+        return None;
+    }
+    PARAMS_SNAPSHOT
+        .load()
+        .inline_code_interpreters
+        .iter()
+        .find(|entry| entry.names.iter().any(|listed| listed == unversioned))
         .cloned()
 }
 
@@ -5786,7 +6402,7 @@ pub fn credential_native_service_destination_matches(
     dst_port: Option<u16>,
     dst_domain: Option<&str>,
     dst_ip: Option<&str>,
-    dst_asn_owner: Option<&str>,
+    network: DestinationNetwork<'_>,
 ) -> bool {
     let Some(entry) = credential_native_service(label) else {
         return false;
@@ -5794,9 +6410,6 @@ pub fn credential_native_service_destination_matches(
     let domain = dst_domain
         .map(|d| d.to_ascii_lowercase())
         .filter(|d| !d.is_empty());
-    let asn = dst_asn_owner
-        .map(|a| a.to_ascii_lowercase())
-        .filter(|a| !a.is_empty());
     if let Some(port) = dst_port {
         if entry.ports.contains(&port) {
             return true;
@@ -5807,21 +6420,19 @@ pub fn credential_native_service_destination_matches(
             return true;
         }
     }
-    if let Some(asn) = asn.as_deref() {
-        if entry
-            .asn_owners
-            .iter()
-            .any(|owner| !owner.is_empty() && asn.contains(owner.as_str()))
-        {
-            return true;
-        }
+    if entry
+        .asn_owners
+        .iter()
+        .any(|owner| network.is_owned_by(owner))
+    {
+        return true;
     }
     if !entry.cloud_provider.is_empty()
         && cloud_provider_sdk_destination_matches(
             &entry.cloud_provider,
             dst_domain,
             dst_ip,
-            dst_asn_owner,
+            network,
         )
     {
         return true;
@@ -5832,7 +6443,7 @@ pub fn credential_native_service_destination_matches(
             dst_port,
             dst_domain,
             dst_ip,
-            dst_asn_owner,
+            network,
         )
 }
 
@@ -5846,7 +6457,7 @@ pub fn agent_model_provider_destination_matches(
     dst_port: Option<u16>,
     dst_domain: Option<&str>,
     dst_ip: Option<&str>,
-    dst_asn_owner: Option<&str>,
+    network: DestinationNetwork<'_>,
 ) -> bool {
     let domain = dst_domain
         .map(|d| d.to_ascii_lowercase())
@@ -5854,15 +6465,12 @@ pub fn agent_model_provider_destination_matches(
     let ip = dst_ip
         .map(|i| i.to_ascii_lowercase())
         .filter(|i| !i.is_empty());
-    let asn = dst_asn_owner
-        .map(|a| a.to_ascii_lowercase())
-        .filter(|a| !a.is_empty());
     let mut entries = crate::agent_visibility_params::agent_provider_endpoints(agent_type);
     entries.extend(crate::agent_visibility_params::agent_llm_hosts(agent_type));
     entries.iter().any(|entry| {
         let entry = entry.to_ascii_lowercase();
         if let Some(owner) = entry.strip_prefix("asn:") {
-            return !owner.is_empty() && asn.as_deref().is_some_and(|a| a.contains(owner));
+            return network.is_owned_by(owner);
         }
         let (host, port) = match entry.rsplit_once(':') {
             Some((host, port)) => (host.to_string(), port.parse::<u16>().ok()),
@@ -5904,9 +6512,9 @@ fn domain_matches_suffix_list(domain: &str, suffixes: &[String]) -> bool {
 /// - `domain_suffixes`: each configured entry begins with `.`; a host
 ///   matches when it equals the suffix without the leading dot OR ends
 ///   with the suffix.
-/// - `asn_owners`: case-insensitive substring (so a domainless Fastly /
-///   GitHub IPv6 anycast egress whose `dst_asn.owner` is `FASTLY` still
-///   matches even with no reverse DNS -- the exact FP-MAC-14 shape).
+/// - `asn_owners`: the network, by [`DestinationNetwork::is_owned_by`] (so a
+///   domainless Fastly / GitHub IPv6 anycast egress still matches even with
+///   no reverse DNS -- the exact FP-MAC-14 shape).
 /// - `ip_prefixes`: case-insensitive prefix (for ranges without
 ///   DNS/ASN enrichment).
 ///
@@ -5917,7 +6525,7 @@ fn domain_matches_suffix_list(domain: &str, suffixes: &[String]) -> bool {
 pub fn is_software_distribution_backend(
     egress_destination_domain: Option<&str>,
     egress_destination_ip: Option<&str>,
-    egress_destination_asn_owner: Option<&str>,
+    egress_destination_network: DestinationNetwork<'_>,
 ) -> bool {
     let domain_lower = egress_destination_domain
         .map(|d| d.to_ascii_lowercase())
@@ -5925,10 +6533,8 @@ pub fn is_software_distribution_backend(
     let ip_lower = egress_destination_ip
         .map(|ip| ip.to_ascii_lowercase())
         .filter(|ip| !ip.is_empty());
-    let asn_lower = egress_destination_asn_owner
-        .map(|a| a.to_ascii_lowercase())
-        .filter(|a| !a.is_empty());
-    if domain_lower.is_none() && ip_lower.is_none() && asn_lower.is_none() {
+    let network = egress_destination_network;
+    if domain_lower.is_none() && ip_lower.is_none() && network.is_unknown() {
         return false;
     }
 
@@ -5946,12 +6552,12 @@ pub fn is_software_distribution_backend(
             }
         }
     }
-    if let Some(asn) = asn_lower.as_deref() {
-        for owner in &list.asn_owners {
-            if !owner.is_empty() && asn.contains(owner) {
-                return true;
-            }
-        }
+    if list
+        .asn_owners
+        .iter()
+        .any(|owner| network.is_owned_by_in(&snapshot.network_owner_numbers, owner))
+    {
+        return true;
     }
     if let Some(ip) = ip_lower.as_deref() {
         for prefix in &list.ip_prefixes {
@@ -6945,6 +7551,24 @@ pub fn destination_history() -> DestinationHistoryJSON {
     PARAMS_SNAPSHOT.load().destination_history.clone()
 }
 
+/// What is recorded of the destinations of credential readers, and its mode.
+pub fn credential_destinations() -> CredentialDestinationsJSON {
+    PARAMS_SNAPSHOT.load().credential_destinations.clone()
+}
+
+/// Whether a destination belongs to a public service of `label`'s class of
+/// credential: its entry in `credential_service_destinations`, by domain
+/// suffix. The entry's private ports are not read: they name no service.
+pub fn credential_service_destination_is_public(label: &str, domain: &str) -> bool {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    !domain.is_empty()
+        && PARAMS_SNAPSHOT
+            .load()
+            .credential_service_destinations
+            .get(&label.to_ascii_lowercase())
+            .is_some_and(|entry| domain_matches_suffix_list(&domain, &entry.domain_suffixes))
+}
+
 /// Ambient-baseline switch and tunables (see field docs).
 pub fn ambient_baseline_enabled() -> bool {
     PARAMS_SNAPSHOT.load().ambient_baseline_enabled
@@ -7007,6 +7631,24 @@ pub fn process_memory_scrape_sensitive_target_basenames() -> Vec<String> {
 /// even though both shapes are cheap.
 pub fn evidence_weights() -> EvidenceWeightsJSON {
     PARAMS_SNAPSHOT.load().evidence_weights.clone()
+}
+
+/// The grades the evidence score is worth, by band.
+pub fn evidence_score_bands() -> EvidenceScoreBandsJSON {
+    PARAMS_SNAPSHOT.load().evidence_score_bands.clone()
+}
+
+/// Reads the path shapes in force (`path_shapes`) without copying them.
+pub fn with_path_shapes<R>(read: impl FnOnce(&PathShapesJSON) -> R) -> R {
+    read(&PARAMS_SNAPSHOT.load().path_shapes)
+}
+
+/// Reads the divergence engine's process places in force
+/// (`divergence_process_places`) without copying them.
+pub fn with_divergence_process_places<R>(
+    read: impl FnOnce(&DivergenceProcessPlacesJSON) -> R,
+) -> R {
+    read(&PARAMS_SNAPSHOT.load().divergence_process_places)
 }
 
 pub fn check_severity(check_name: &str, fallback: &str) -> String {
@@ -7493,13 +8135,27 @@ pub fn is_access_network_plumbing_ipv4(address: std::net::Ipv4Addr) -> bool {
 
 /// A lowercase file name without its Windows suffix and without a trailing
 /// version: `python3.12`, `perl5.34` and `php8.2.exe` are `python`, `perl`
-/// and `php`. What [`is_script_runtime_basename`] is asked about.
+/// and `php`, and Fedora's `node-22` is `node`. What
+/// [`is_script_runtime_basename`] is asked about.
 pub fn script_runtime_stem(basename: &str) -> &str {
     let basename = [".exe", ".cmd", ".bat"]
         .iter()
         .find_map(|suffix| basename.strip_suffix(suffix))
         .unwrap_or(basename);
-    basename.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.')
+    let stem = basename.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+    if stem.len() < basename.len() {
+        stem.strip_suffix('-').unwrap_or(stem)
+    } else {
+        stem
+    }
+}
+
+/// The runtime a program is when its file name carries the version
+/// (`/usr/bin/node-22`, `python3.12`), from a name without `.exe`; `None` for
+/// a runtime under its plain name and for any other program.
+pub fn versioned_runtime(name: &str) -> Option<&str> {
+    let stem = script_runtime_stem(name);
+    (stem != name && is_script_runtime_basename(stem)).then_some(stem)
 }
 
 /// True for the stem of a script / language runtime (`script_runtime_basenames`).
@@ -8609,6 +9265,18 @@ mod tests {
                 .as_deref(),
             Some("codex")
         );
+        for versioned in ["/usr/bin/node-22", "/usr/bin/node22"] {
+            assert_eq!(
+                params
+                    .interpreter_script_agent(
+                        versioned,
+                        "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+                    )
+                    .as_deref(),
+                Some("codex"),
+                "{versioned}"
+            );
+        }
         // Another interpreter, another script, a fragment inside a longer
         // component, an empty script: no agent.
         assert!(params
@@ -8637,6 +9305,7 @@ mod tests {
         assert!(!params.is_caller_check_launcher_or_relay(None, "ssh"));
         assert!(!params.is_caller_check_launcher_or_relay(linux, ""));
         assert_eq!(image_tool_name(r"C:\Tools\Docker.EXE"), "docker");
+        assert_eq!(image_tool_name(r"C:\Tools\Docker.exe.old"), "docker");
         // A chain through a container runtime, by tool name, on its own
         // platform only.
         let container_chain = [
@@ -8904,6 +9573,85 @@ mod tests {
         assert!(!is_known_cloud_provider_sdk_label(""));
     }
 
+    /// A destination whose session names its network and not the number.
+    fn listed_as(owner: &str) -> DestinationNetwork<'_> {
+        DestinationNetwork {
+            number: None,
+            owner: Some(owner),
+        }
+    }
+
+    fn network<'a>(number: u32, owner: &'a str) -> DestinationNetwork<'a> {
+        DestinationNetwork {
+            number: Some(number),
+            owner: Some(owner),
+        }
+    }
+
+    /// An owner is told by the number of the network, whatever the table calls
+    /// it. Without a number, the name of the network decides, not the text of
+    /// the organization behind it.
+    #[test]
+    fn network_owners_are_matched_by_number() {
+        for (name, number, owner) in [
+            ("amazon", 16509, "AMAZON-02 - Amazon.com, Inc."),
+            ("amazon", 16509, "a later wording"),
+            ("AWS", 8987, "AWS-EXPANSION"),
+            ("fastly", 54113, "FASTLY"),
+            ("github", 36459, "GITHUB - GitHub, Inc."),
+            ("apple", 714, "APPLE-ENGINEERING"),
+            ("cloudflarenet", 13335, "CLOUDFLARENET - Cloudflare, Inc."),
+            ("anthropic", 399358, "ANTHROPIC - Anthropic, PBC"),
+        ] {
+            assert!(network(number, owner).is_owned_by(name), "{name} {number}");
+        }
+        for (name, number, owner) in [
+            ("aws", 64500, "AWS"),
+            ("amazon", 64500, "AMAZON-02 - Amazon.com, Inc."),
+            ("google", 16591, "GOOGLE-FIBER - Google Fiber Inc."),
+            ("", 16509, "AMAZON-02 - Amazon.com, Inc."),
+        ] {
+            assert!(!network(number, owner).is_owned_by(name), "{name} {number}");
+        }
+        // Without the number: the network's name, or the whole text.
+        assert!(listed_as("AMAZON-02 - Amazon.com, Inc.").is_owned_by("amazon"));
+        assert!(listed_as("Anthropic, PBC").is_owned_by("anthropic, pbc"));
+        assert!(listed_as("AS64500 - Example Cloud").is_owned_by("example cloud"));
+        assert!(!listed_as("OTHER-NET - Example Cloud").is_owned_by("example cloud"));
+        // A name the data does not number is compared as text.
+        assert!(network(64500, "EXAMPLE-NET - Example").is_owned_by("example-net"));
+        assert!(DestinationNetwork::default().is_unknown());
+        assert!(!DestinationNetwork::default().is_owned_by("amazon"));
+    }
+
+    /// Every owner name a published list matches networks by has its numbers.
+    #[test]
+    fn every_published_owner_name_has_numbers() {
+        let params = CveDetectionParams::new_from_json(
+            &serde_json::from_str(CVE_DETECTION_PARAMS_DB.as_str()).expect("embedded params"),
+        );
+        let destinations = &params.cloud_provider_sdk_destinations;
+        let mut names: Vec<&String> = Vec::new();
+        for list in [&destinations.aws, &destinations.azure, &destinations.gcp] {
+            names.extend(&list.asn_owners);
+        }
+        names.extend(&params.software_distribution_backends.asn_owners);
+        let routine = &params.platform_credential_helper_routine_destinations;
+        for list in [&routine.macos, &routine.linux, &routine.windows] {
+            names.extend(&list.asn_owners);
+        }
+        for entry in params.credential_native_services.values() {
+            names.extend(&entry.asn_owners);
+        }
+        assert!(names.len() > 10, "the lists were read: {}", names.len());
+        for name in names {
+            assert!(
+                params.network_owner_numbers.contains_key(name.as_str()),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn test_cloud_provider_sdk_destination_matches_domain_suffix() {
         // Bedrock control-plane domain ends with .amazonaws.com.
@@ -8911,7 +9659,7 @@ mod tests {
             "aws",
             Some("bedrock-runtime.us-east-1.amazonaws.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
         // Leading-dot anti-bypass: evil-amazonaws.com does NOT end with
         // ".amazonaws.com" so it must NOT match.
@@ -8919,27 +9667,27 @@ mod tests {
             "aws",
             Some("evil-amazonaws.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
         // Cross-provider: an AWS domain must not match the gcp list.
         assert!(!cloud_provider_sdk_destination_matches(
             "gcp",
             Some("bedrock-runtime.us-east-1.amazonaws.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
         // Vertex / Azure-OpenAI control-plane suffixes.
         assert!(cloud_provider_sdk_destination_matches(
             "gcp",
             Some("us-central1-aiplatform.googleapis.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
         assert!(cloud_provider_sdk_destination_matches(
             "azure",
             Some("my-resource.openai.azure.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
     }
 
@@ -8951,14 +9699,14 @@ mod tests {
             "aws",
             None,
             Some("16.182.40.10"),
-            Some("AMAZON-02 Amazon Data Services"),
+            listed_as("AMAZON-02 Amazon Data Services"),
         ));
         // A non-Amazon ASN owner must not match the aws list.
         assert!(!cloud_provider_sdk_destination_matches(
             "aws",
             None,
             Some("203.0.113.10"),
-            Some("DigitalOcean, LLC"),
+            listed_as("DigitalOcean, LLC"),
         ));
     }
 
@@ -8966,14 +9714,17 @@ mod tests {
     fn test_cloud_provider_sdk_destination_matches_empty_and_unknown() {
         // No egress fields at all -> no match (cannot affirm provider).
         assert!(!cloud_provider_sdk_destination_matches(
-            "aws", None, None, None
+            "aws",
+            None,
+            None,
+            DestinationNetwork::default()
         ));
         // Unknown provider label -> no match regardless of destination.
         assert!(!cloud_provider_sdk_destination_matches(
             "ssh",
             Some("bedrock-runtime.us-east-1.amazonaws.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
     }
 
@@ -9378,13 +10129,27 @@ mod tests {
         assert!(is_non_sensitive_browser_data(
             "/Users/me/Library/Application Support/BraveSoftware/Brave-Browser/User Data/Default/Code Cache/js/0"
         ));
+        // The GPU pipeline caches, under the names the browser writes, and
+        // the same caches of its other channels.
+        for path in [
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 1\DawnGraphiteCache\data_1",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 1\DawnWebGPUCache\index",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\GraphiteDawnCache\data_0",
+            r"C:\Users\u\AppData\Local\Google\Chrome SxS\User Data\Default\GPUCache\data_0",
+            r"C:\Users\u\AppData\Local\Microsoft\Edge Dev\User Data\Default\GPUCache\data_0",
+        ] {
+            assert!(is_non_sensitive_browser_data(path), "{path}");
+        }
+        assert!(!is_non_sensitive_browser_data(
+            r"C:\Users\u\AppData\Local\Google\Chrome SxS\User Data\Default\Login Data"
+        ));
     }
 
     #[test]
     fn test_is_browser_component_payload_follows_the_install_layout() {
         const ROOT: &str = "C:\\Users\\frank\\AppData/Local\\Google\\Chrome\\User Data";
         let at = |rest: &str| format!("{ROOT}\\{rest}");
-        // FP-WIN-36, shiawase on 2.0.7: a component's version directory and
+        // FP-WIN-36, lab-windows on 2.0.7: a component's version directory and
         // its content, whatever the component is called.
         for rest in [
             "OptimizationGuideModelsManifest\\1.20261011.2",
@@ -9827,6 +10592,21 @@ mod tests {
             .benign_temp_artifact_suffixes
             .contains(&".json".to_string()));
         assert!(p
+            .transient_write_artifact_suffixes
+            .iter()
+            .all(|suffix| p.benign_temp_artifact_suffixes.contains(suffix)
+                && !matches!(suffix.as_str(), ".json" | ".toml" | ".db" | ".sqlite")));
+        assert!(!p.transient_write_artifact_suffixes.is_empty());
+        assert_eq!(p.credential_document_suffixes, [".json", ".toml", ".db"]);
+        assert!(p.credential_document_suffixes.iter().all(|suffix| {
+            p.benign_temp_artifact_suffixes.contains(suffix)
+                && !p.transient_write_artifact_suffixes.contains(suffix)
+        }));
+        assert_eq!(
+            p.macos_user_temp_app_mount_directories,
+            ["apptranslocation"]
+        );
+        assert!(p
             .application_storage_patterns
             .contains(&"/library/keychains/".to_string()));
         assert!(!p
@@ -9879,21 +10659,21 @@ mod tests {
             None,
             None,
             Some("2603:1026:3000::1"),
-            None,
+            DestinationNetwork::default(),
         ));
         assert!(is_platform_credential_helper_routine_destination(
             Some("accountsd"),
             None,
             None,
             Some("2603:1061:1000::5"),
-            None,
+            DestinationNetwork::default(),
         ));
         assert!(!is_platform_credential_helper_routine_destination(
             Some("securityd"),
             None,
             None,
             Some("2001:db8::1"),
-            None,
+            DestinationNetwork::default(),
         ));
     }
 
@@ -9904,28 +10684,32 @@ mod tests {
         assert!(is_software_distribution_backend(
             None,
             Some("2606:50c0:8000::153"),
-            Some("FASTLY"),
+            listed_as("FASTLY"),
         ));
         // Domain-suffix match (raw.githubusercontent.com release fetch).
         assert!(is_software_distribution_backend(
             Some("objects.githubusercontent.com"),
             None,
-            None,
+            DestinationNetwork::default(),
         ));
         // GitHub ASN owner substring (e.g. "GITHUB, INC.").
         assert!(is_software_distribution_backend(
             None,
             None,
-            Some("GitHub, Inc."),
+            listed_as("GitHub, Inc."),
         ));
         // Non-distribution destination: no domain suffix / ASN / IP match.
         assert!(!is_software_distribution_backend(
             Some("evil.example.com"),
             Some("203.0.113.5"),
-            Some("DIGITALOCEAN-ASN"),
+            listed_as("DIGITALOCEAN-ASN"),
         ));
         // All destination fields empty/absent -> never matches.
-        assert!(!is_software_distribution_backend(None, None, None));
+        assert!(!is_software_distribution_backend(
+            None,
+            None,
+            DestinationNetwork::default()
+        ));
     }
 
     #[test]
@@ -10397,7 +11181,7 @@ mod tests {
     /// FP-WIN-7c regression guard at the params level: the pair-wise
     /// trusted-app self-temp-staging allowlist MUST recognize the four
     /// canonical legitimate writer/target shapes observed on the
-    /// shiawase Windows dogfood host (Chrome self-update bits, Edge
+    /// Windows dogfood host (Chrome self-update bits, Edge
     /// self-update bits, WinGet svchost staging, Visual Studio Setup
     /// `BackgroundDownload.exe` self-extracted scratch), AND MUST NOT
     /// cross-match an impostor writer against a trusted target (the
@@ -10725,6 +11509,7 @@ mod tests {
             value["session_binding_tool_call_enabled"] = serde_json::json!(false);
             value["transcript_write_trust_enabled"] = serde_json::json!(false);
             value["destination_history"]["established_enabled"] = serde_json::json!(true);
+            value["credential_destinations"]["mode"] = serde_json::json!("on");
         });
         for platform in DesktopPlatform::ALL {
             assert!(
@@ -10743,6 +11528,93 @@ mod tests {
         assert!(!held.session_binding_tool_call_enabled);
         assert!(!held.transcript_write_trust_enabled);
         assert!(!held.destination_history.established_enabled);
+        assert_eq!(
+            published.credential_destinations.mode,
+            CredentialDestinationsMode::On
+        );
+        assert_eq!(
+            held.credential_destinations.mode,
+            CredentialDestinationsMode::Shadow,
+            "held, it goes on recording and nothing reads it"
+        );
+        let off = params_from_edited_snapshot(|value| {
+            value["credential_destinations"]["mode"] = serde_json::json!("off");
+        });
+        assert_eq!(
+            held_view(&off).credential_destinations.mode,
+            CredentialDestinationsMode::Off
+        );
+    }
+
+    /// The record of credential destinations: shipped in shadow, its labels
+    /// lowercased, its values held at the validator's bounds, and a mode
+    /// outside the set refused with the file.
+    #[test]
+    fn test_credential_destinations_are_normalized() {
+        let shipped = params_from_edited_snapshot(|_| {}).credential_destinations;
+        assert_eq!(shipped.mode, CredentialDestinationsMode::Shadow);
+        assert!(shipped.classes.iter().any(|class| class == "docker"));
+        assert!(
+            !shipped
+                .classes
+                .iter()
+                .any(|class| class == "keychain" || class == "browser_store"),
+            "a store every application opens names no service"
+        );
+        assert!(shipped.settle_min_age_days <= shipped.retention_days);
+
+        let edited = params_from_edited_snapshot(|value| {
+            value["credential_destinations"] = serde_json::json!({
+                "mode": "on",
+                "classes": [" Docker ", ""],
+                "settle_min_age_days": 50,
+                "settle_min_use_days": 0,
+                "settle_quiet_days": 0,
+                "join_min_use_days": 0,
+                "retention_days": 30,
+                "max_destinations_per_class": 1,
+            });
+        })
+        .credential_destinations;
+        assert_eq!(
+            edited,
+            CredentialDestinationsJSON {
+                mode: CredentialDestinationsMode::On,
+                classes: vec!["docker".to_string()],
+                settle_min_age_days: 30,
+                settle_min_use_days: 1,
+                settle_quiet_days: 1,
+                join_min_use_days: 1,
+                retention_days: 30,
+                max_destinations_per_class: 8,
+            }
+        );
+
+        let mut value = embedded_params_value();
+        value["credential_destinations"]["mode"] = serde_json::json!("alert");
+        assert!(params_from_published_json(&value.to_string()).is_err());
+    }
+
+    /// A public service of a class by its domain, the bare domain included,
+    /// and never by a name that only contains it or by another class.
+    #[test]
+    fn test_a_public_service_of_a_credential_class() {
+        for (label, domain, public) in [
+            ("docker", "registry-1.docker.io", true),
+            ("Docker", "DOCKER.IO.", true),
+            ("docker", "notdocker.io", false),
+            ("docker", "docker.io.example.net", false),
+            ("package_publish", "registry.npmjs.org", true),
+            ("package_publish", "registry-1.docker.io", false),
+            ("mysql", "registry-1.docker.io", false),
+            ("docker", "", false),
+        ] {
+            assert_eq!(
+                credential_service_destination_is_public(label, domain),
+                public,
+                "{label} {domain}"
+            );
+        }
     }
 
     /// Process-lineage names load lowercased; the agent lookup answers by
@@ -11216,6 +12088,29 @@ mod tests {
         assert_eq!(agent_harness_temp_root_agent("claudette"), None);
     }
 
+    /// A runtime is known under the names a system gives one of its versions,
+    /// and no other program takes a runtime's name from it.
+    #[test]
+    fn a_runtime_is_read_from_the_name_of_one_version() {
+        for (name, stem, runtime) in [
+            ("node", "node", None),
+            ("node-22", "node", Some("node")),
+            ("node22", "node", Some("node")),
+            ("python3.12", "python", Some("python")),
+            ("python-3.12.exe", "python", Some("python")),
+            ("ts-node", "ts-node", None),
+            ("tool-1.0.122", "tool", None),
+            ("tool-", "tool-", None),
+            ("22", "", None),
+            ("-22", "", None),
+        ] {
+            assert_eq!(script_runtime_stem(name), stem, "{name}");
+            assert_eq!(versioned_runtime(name), runtime, "{name}");
+        }
+        let node = inline_code_interpreter("/usr/bin/node-22").expect("node");
+        assert!(node.names.iter().any(|name| name == "node"));
+    }
+
     /// Runtime and dependency-tree lists load lowercased; the marker order
     /// is kept (the first match is reported).
     #[test]
@@ -11495,6 +12390,27 @@ mod tests {
             .any(|owners| owners.contains(&"google-chrome-stable".to_string())));
         assert_eq!(claimed_app_data_root_owners(nested).as_ref(), lists.first());
         assert!(claimed_app_data_root_owner_lists("/home/u/.config/app/Cookies").is_empty());
+        // The browsers' other channels, claimed once each by their publisher.
+        for (path, owner) in [
+            (
+                "/Users/u/Library/Application Support/Google/Chrome Dev/Default/Cookies",
+                "eqhxz8m8av",
+            ),
+            (
+                r"C:\Users\u\AppData\Local\Vivaldi\User Data\Default\Network\Cookies",
+                "vivaldi technologies",
+            ),
+            (
+                "/home/u/.config/microsoft-edge-dev/Default/Cookies",
+                "microsoft-edge-dev",
+            ),
+        ] {
+            assert_eq!(
+                claimed_app_data_root_owner_lists(path),
+                vec![vec![owner.to_string()]],
+                "{path}"
+            );
+        }
         // Safari's sandbox container is claimed as a whole, by the platform.
         assert_eq!(
             claimed_app_data_root_owner_lists(
@@ -11602,6 +12518,17 @@ mod tests {
         // (about a minute) and stays minutes, not a session opened hours
         // earlier. Pinned; the validator bounds a publication to 600 s.
         assert_eq!(shipped.parent_fetch_max_age_secs, 300);
+        // And at least this long before the kernel created the writer: what is
+        // started while a download still runs is not its result. Pinned; the
+        // validator refuses a publication below it.
+        assert_eq!(shipped.parent_fetch_start_margin_ms, Some(250));
+        // A publication without the value is still one: the order is then read
+        // as it was before it.
+        let without = params_from_edited_snapshot(|value| {
+            let layout = value["wix_burn_layout"].as_object_mut();
+            layout.unwrap().remove("parent_fetch_start_margin_ms");
+        });
+        assert_eq!(without.wix_burn_layout.parent_fetch_start_margin_ms, None);
         // FP-WIN-58: a WiX Burn bundle rewrites at most 24 bytes of the
         // engine it copies into its clean room (the checksum, the
         // certificate table entry, the three original-signature fields of
@@ -11858,12 +12785,12 @@ mod tests {
 
     #[test]
     fn test_agent_harness_output_capture_layout() {
-        // FP lab 2026-10-06, shiawase and the macOS shape of the same file.
+        // FP lab 2026-10-06, Windows and the macOS shape of the same file.
         assert!(is_agent_harness_output_capture(
             r"C:\Users\frank\AppData\Local\Temp\claude\C--Users-frank-ws\4d0a361b-8166\tasks\bw6l06abk.output"
         ));
         assert!(is_agent_harness_output_capture(
-            "/private/tmp/claude-501/-Users-flyonnet-Programming-edamame-core/60ebf757/tasks/b0wp6imft.output"
+            "/private/tmp/claude-501/-Users-alex-src-app/60ebf757/tasks/b0wp6imft.output"
         ));
         assert!(is_agent_harness_output_capture(
             "/tmp/claude-1000/-home-u-repo/0e2f/tasks/a1.output"
@@ -12030,12 +12957,30 @@ mod tests {
         for program in ["ssh", "bash", "python3", "", "eval", "curl"] {
             assert_eq!(precommand_wrapper(program), None, "{program}");
         }
+        for (program, option, call) in [
+            ("/usr/bin/python3.12", "-c", "system"),
+            ("pypy3", "-c", "check_output"),
+            ("perl5.34", "-e", "exec"),
+            ("node.exe", "--eval", "execsync"),
+            ("osascript", "-e", "do shell script"),
+        ] {
+            let entry = inline_code_interpreter(program).unwrap_or_else(|| panic!("{program}"));
+            assert!(
+                entry.code_options.iter().any(|listed| listed == option)
+                    && entry.calls.iter().any(|listed| listed == call),
+                "{program}"
+            );
+        }
+        for program in ["bash", "ssh", "", "3.12", "pythonw-helper"] {
+            assert_eq!(inline_code_interpreter(program), None, "{program}");
+        }
         // Born complete: a snapshot without one of the keys, or a native
         // service without its clients, does not parse.
         for key in [
             "fim_writer_band_window_secs",
             "inline_command_shells",
             "precommand_wrappers",
+            "inline_code_interpreters",
             "package_index_download_inbound_ratio",
         ] {
             let mut value: serde_json::Value =
@@ -12111,6 +13056,190 @@ mod tests {
         assert_eq!(credential_native_client_argv("kube"), None);
     }
 
+    /// The tools that write what they were handed, by name whatever the
+    /// directory or the case, and the endings of a program.
+    #[test]
+    #[serial]
+    fn temp_write_tools_are_read_by_name_and_ending() {
+        for tool in [
+            "cat",
+            "/bin/cat",
+            "C:\\Program Files\\Git\\usr\\bin\\CAT.EXE",
+            "gtee",
+        ] {
+            assert!(is_copying_tool(tool), "{tool}");
+        }
+        for tool in ["", "/", "catalog", "bobcat.exe", "C:\\cat\\app.exe", "curl"] {
+            assert!(!is_copying_tool(tool), "{tool}");
+        }
+        assert!(is_system_downloader("C:\\Windows\\System32\\certutil.exe"));
+        assert!(is_system_downloader("curl"));
+        assert!(!is_system_downloader("C:\\Windows\\System32\\svchost.exe"));
+        for file in [
+            "C:\\Users\\u\\AppData\\Local\\Temp\\Update.EXE",
+            "/tmp/a.dll",
+            "x.ps1",
+        ] {
+            assert!(is_program_file(file), "{file}");
+        }
+        for file in [
+            "/tmp/a.txt",
+            "/tmp/exe",
+            "/tmp/.exe",
+            "/tmp/a.exe/log",
+            "a.json",
+        ] {
+            assert!(!is_program_file(file), "{file}");
+        }
+    }
+
+    /// The sign-in to a Git host: the lists the detector reads allow, so an
+    /// option or a key that carries more than the client's own connection is
+    /// not in them; names and paths load normalized.
+    #[test]
+    #[serial]
+    fn git_host_ssh_sign_in_allows_the_clients_own_connection_only() {
+        let form = git_host_ssh_sign_in();
+        assert_eq!(form.account, "git");
+        assert_eq!(form.admin_root_clients, vec!["git/usr/bin/ssh.exe"]);
+        assert_eq!(form.config_option, "o");
+        let options = [form.flag_options.clone(), form.value_options.clone()].concat();
+        for option in ["T", "v", "i", "o", "p"] {
+            assert!(options.iter().any(|o| o == option), "{option}");
+        }
+        for option in [
+            "A", "D", "F", "J", "L", "M", "N", "O", "R", "S", "W", "f", "w",
+        ] {
+            assert!(!options.iter().any(|o| o == option), "{option}");
+        }
+        assert!(form.config_keys.iter().any(|k| k == "batchmode"));
+        for key in [
+            "controlmaster",
+            "forwardagent",
+            "hostname",
+            "localcommand",
+            "proxycommand",
+            "proxyjump",
+            "remotecommand",
+        ] {
+            assert!(!form.config_keys.iter().any(|k| k == key), "{key}");
+        }
+        assert!(form
+            .hosts
+            .iter()
+            .any(|host| host.name == "github.com" && host.ports == [22]));
+        assert!(form.max_outbound_bytes <= 8_192);
+
+        let edited = params_from_edited_snapshot(|value| {
+            value["git_host_ssh_sign_in"]["admin_root_clients"] =
+                serde_json::json!(["\\Git\\usr\\bin\\SSH.exe", " "]);
+            value["git_host_ssh_sign_in"]["hosts"] = serde_json::json!([
+                { "name": " GitHub.com. ", "ports": [22], "as_numbers": [36459],
+                  "shared_network": false, "answer_names": [" Edge.Example.NET", ""],
+                  "addresses": [] },
+                { "name": "", "ports": [22], "as_numbers": [36459],
+                  "shared_network": false, "answer_names": [], "addresses": [] }
+            ]);
+        })
+        .git_host_ssh_sign_in;
+        assert_eq!(edited.admin_root_clients, vec!["git/usr/bin/ssh.exe"]);
+        assert_eq!(edited.hosts.len(), 1);
+        assert_eq!(edited.hosts[0].name, "github.com");
+        assert_eq!(edited.hosts[0].answer_names, vec!["edge.example.net"]);
+        // Only GitHub's network is its own; every other host needs its name.
+        for host in &form.hosts {
+            assert_eq!(
+                host.shared_network,
+                host.as_numbers != [36459],
+                "{}",
+                host.name
+            );
+        }
+        // In a shared network the host is known by its own addresses.
+        for (name, address, other) in [
+            ("gitlab.com", "172.65.251.78", "172.65.251.79"),
+            ("gitlab.com", "::ffff:172.65.251.78", "172.65.251.182"),
+            ("altssh.gitlab.com", "172.65.251.182", "not an address"),
+            ("bitbucket.org", "185.166.143.49", "203.0.113.40"),
+            ("altssh.bitbucket.org", "104.192.142.46", "18.205.93.0"),
+        ] {
+            let host = form.hosts.iter().find(|host| host.name == name).unwrap();
+            assert!(host.holds_address(address), "{name} {address}");
+            assert!(!host.holds_address(other), "{name} {other}");
+        }
+        for name in ["github.com", "gitlab.com", "bitbucket.org"] {
+            assert!(form.hosts.iter().any(|host| host.name == name), "{name}");
+        }
+    }
+
+    /// A system service and its vendor: the names of the hosts where anybody
+    /// can store or publish are not among those the vendor's own programs
+    /// use, the ones other developers use too are bounded, and every list
+    /// loads normalized.
+    #[test]
+    #[serial]
+    fn platform_service_vendor_egress_names_the_vendors_own_services() {
+        let egress = platform_service_vendor_egress();
+        assert_eq!(egress.as_numbers, [714, 6185]);
+        assert!((1..=65_536).contains(&egress.bounded_max_outbound_bytes));
+        let names = [egress.hosts.clone(), egress.bounded_hosts.clone()].concat();
+        for part in ["cvws", "icloud-content", "share", "testflight", "www."] {
+            assert!(!names.iter().any(|name| name.contains(part)), "{part}");
+        }
+        assert!(!names.iter().any(|name| name == "mask.apple-dns.net"));
+        for part in ["cloudkit", "gateway"] {
+            assert!(!egress.hosts.iter().any(|name| name.contains(part)));
+            assert!(egress.bounded_hosts.iter().any(|name| name.contains(part)));
+        }
+        for program in [
+            "nsurlsessiond",
+            "xpcproxy",
+            "osaapplet",
+            "legacyscreensaver",
+        ] {
+            assert!(
+                egress.carrier_programs.iter().any(|name| name == program),
+                "{program}"
+            );
+        }
+        for marker in &egress.rewrite_markers {
+            assert!(egress
+                .store_markers
+                .iter()
+                .any(|store| marker.starts_with(store.as_str()) && marker != store));
+        }
+        assert!(egress
+            .writable_roots
+            .iter()
+            .all(|root| root.starts_with('/') && root.ends_with('/')));
+
+        let edited = params_from_edited_snapshot(|value| {
+            value["platform_service_vendor_egress"] = serde_json::json!({
+                "as_numbers": [714],
+                "hosts": [" Setup.Example.NET ", ""],
+                "bounded_hosts": ["API.Example.NET"],
+                "bounded_max_outbound_bytes": 1024,
+                "carrier_programs": ["XPCProxy"],
+                "store_markers": ["/Library/Keychains/Login.keychain-db"],
+                "rewrite_markers": ["/Library/Keychains/Login.keychain-db.sb-"],
+                "writable_roots": [" /System/Library/Caches/ "],
+            });
+        })
+        .platform_service_vendor_egress;
+        assert_eq!(edited.hosts, ["setup.example.net"]);
+        assert_eq!(edited.bounded_hosts, ["api.example.net"]);
+        assert_eq!(edited.carrier_programs, ["xpcproxy"]);
+        assert_eq!(
+            edited.store_markers,
+            ["/library/keychains/login.keychain-db"]
+        );
+        assert_eq!(
+            edited.rewrite_markers,
+            ["/library/keychains/login.keychain-db.sb-"]
+        );
+        assert_eq!(edited.writable_roots, ["/system/library/caches/"]);
+    }
+
     /// `credential_native_services`: the secret-bearing files of a class and
     /// the destinations native to it, read from the embedded snapshot.
     #[test]
@@ -12137,7 +13266,7 @@ mod tests {
                 Some(port),
                 Some(domain),
                 None,
-                None,
+                DestinationNetwork::default(),
             )
         };
         assert!(native("ssh", 22, "github.com"));
@@ -12156,7 +13285,7 @@ mod tests {
             Some(443),
             None,
             Some("52.46.141.158"),
-            Some("AMAZON-02 Amazon.com, Inc.")
+            listed_as("AMAZON-02 Amazon.com, Inc.")
         ));
     }
 
@@ -12172,42 +13301,42 @@ mod tests {
             Some(443),
             Some("api.anthropic.com"),
             None,
-            None
+            DestinationNetwork::default()
         ));
         assert!(!matches(
             "claude_code",
             Some(80),
             Some("api.anthropic.com"),
             None,
-            None
+            DestinationNetwork::default()
         ));
         assert!(matches(
             "claude_code",
             Some(443),
             Some("bedrock-runtime.eu-west-1.amazonaws.com"),
             None,
-            None
+            DestinationNetwork::default()
         ));
         assert!(matches(
             "claude_code",
             Some(443),
             None,
             None,
-            Some("ANTHROPIC PBC")
+            listed_as("ANTHROPIC PBC")
         ));
         assert!(!matches(
             "claude_code",
             Some(443),
             Some("files.example.net"),
             None,
-            None
+            DestinationNetwork::default()
         ));
         assert!(!matches(
             "no_such_agent",
             Some(443),
             Some("api.anthropic.com"),
             None,
-            None
+            DestinationNetwork::default()
         ));
     }
 
@@ -12374,7 +13503,7 @@ mod tests {
     #[test]
     fn test_an_unreadable_guard_entry_refuses_the_file() {
         type Edit = fn(&mut serde_json::Value);
-        let edits: [(&str, Edit); 28] = [
+        let edits: [(&str, Edit); 32] = [
             (
                 "trusted_credential_helpers.*.leaf_trusted_dir_prefixes (empty = no restriction)",
                 |v| {
@@ -12423,6 +13552,18 @@ mod tests {
             }),
             ("claimed_app_data_roots", |v| {
                 remove_at(v, "/claimed_app_data_roots/0/owners")
+            }),
+            ("path_shapes", |v| {
+                v["path_shapes"]["profile_layout_tokens"][0] = serde_json::json!(9)
+            }),
+            ("divergence_process_places", |v| {
+                remove_at(v, "/divergence_process_places/trusted_tool_prefixes")
+            }),
+            ("credential_helper_platform_shapes", |v| {
+                remove_at(v, "/credential_helper_platform_shapes/linux")
+            }),
+            ("claimed_browser_channel_roots", |v| {
+                remove_at(v, "/claimed_browser_channel_roots/0/owners")
             }),
             ("ownership_lock_store_bounds", |v| {
                 v["ownership_lock_store_bounds"]["shared_data_roots"][0] = serde_json::json!(null)
@@ -12533,6 +13674,7 @@ mod tests {
             "/trusted_self_extracting_installers/windows",
             "/app_self_temp_staging/linux",
             "/destination_history/established_enabled",
+            "/credential_destinations/mode",
             "/non_sensitive_browser_data_subtrees/chromium_family",
         ] {
             let mut value = embedded_params_value();

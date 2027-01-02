@@ -3,12 +3,14 @@
 //! bounds what it keeps.
 
 use std::ffi::{c_int, c_void};
-use std::path::Path;
+use std::fs::File;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags, OptionalExtension};
+
+mod calls;
 
 /// How long one database is read. The reads are a list of threads and a few
 /// look-ups by key.
@@ -22,10 +24,12 @@ const STEPS_BETWEEN_LOOKS: c_int = 10_000;
 
 /// An open database whose reads end with an error past [`READ_LIMIT`].
 pub(crate) struct Database {
-    // Dropped before what it reads: its file's methods, its handler's time.
+    // Dropped before what it reads: its file's methods, its handler's time,
+    // and what it opens.
     connection: Connection,
     _methods: Arc<ffi::sqlite3_io_methods>,
     _until: Arc<Instant>,
+    _reading: calls::Reading,
 }
 
 impl std::ops::Deref for Database {
@@ -37,31 +41,21 @@ impl std::ops::Deref for Database {
 }
 
 impl Database {
-    /// Opens the database at `path`, links followed. SQLite opens by name: the
-    /// database, and beside the file itself, not beside a link to it, the
-    /// files it keeps. Each is a regular file, or missing.
-    pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_until(path, Instant::now() + READ_LIMIT)
+    /// Reads the database `file`, the open file its caller checked, with the
+    /// log beside it. SQLite reads that file, whatever is at its name by now
+    /// ([`calls`]).
+    pub(crate) fn open(file: File) -> anyhow::Result<Self> {
+        Self::open_until(file, Instant::now() + READ_LIMIT)
     }
 
-    fn open_until(path: &Path, until: Instant) -> anyhow::Result<Self> {
-        // SQLite resolves links on Unix only.
-        #[cfg(unix)]
-        let path = &std::fs::canonicalize(path)?;
-        for suffix in ["", "-wal", "-journal"] {
-            let mut file = path.as_os_str().to_os_string();
-            file.push(suffix);
-            let Ok(found) = std::fs::metadata(&file) else {
-                continue;
-            };
-            if !found.is_file() || (suffix == "-wal" && found.len() > MAX_LOG_BYTES) {
-                anyhow::bail!("not a file that is read: the database{suffix}");
-            }
-        }
+    fn open_until(file: File, until: Instant) -> anyhow::Result<Self> {
+        let path = crate::regular_file::place(&file)?;
+        let reading = calls::Reading::new(&path, file)?;
         let connection = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        anyhow::ensure!(reading.is_taken(), "SQLite opened another file");
         // A reader moves nothing of the log to the database when it closes.
         connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         let methods = without_the_shared_index(&connection)?;
@@ -78,11 +72,18 @@ impl Database {
                 Arc::as_ptr(&until).cast_mut().cast(),
             );
         }
-        Ok(Self {
+        // Before the first read, which can fail: closing the connection still
+        // uses the methods, and only `Self` drops it before them.
+        let database = Self {
             connection,
             _methods: methods,
             _until: until,
-        })
+            _reading: reading,
+        };
+        // The first read opens the log: a database that has one that is not
+        // read is not read without it.
+        database.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(database)
     }
 
     /// Whether `name` is a table with rows of its own, not a view or a virtual
@@ -166,10 +167,16 @@ unsafe extern "C" fn is_past(until: *mut c_void) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regular_file::open;
+    use std::path::Path;
 
     fn database(path: &Path, schema: &str) {
         let written = Connection::open(path).unwrap();
         written.execute_batch(schema).unwrap();
+    }
+
+    fn read(path: &Path) -> anyhow::Result<Database> {
+        Database::open(open(path, true)?)
     }
 
     #[test]
@@ -179,7 +186,7 @@ mod tests {
         database(&path, "CREATE TABLE t (id INTEGER)");
         let started = Instant::now();
         let until = started + Duration::from_millis(200);
-        let opened = Database::open_until(&path, until).unwrap();
+        let opened = Database::open_until(open(&path, true).unwrap(), until).unwrap();
         let count = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c)
                      SELECT count(*) FROM c";
         let counted = opened.query_row(count, [], |row| row.get::<_, i64>(0));
@@ -195,7 +202,7 @@ mod tests {
                       CREATE VIEW computed AS SELECT 1 AS id;
                       CREATE VIRTUAL TABLE searched USING fts5(text)";
         database(&path, schema);
-        let opened = Database::open(&path).unwrap();
+        let opened = read(&path).unwrap();
         let found = ["threads", "computed", "searched", "none"].map(|name| opened.has_table(name));
         assert_eq!(found, [true, false, false, false]);
     }
@@ -206,7 +213,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("d.sqlite");
         let rows = || -> i64 {
-            let opened = Database::open(&path).unwrap();
+            let opened = read(&path).unwrap();
             let count = opened.query_row("SELECT count(*) FROM t", [], |row| row.get(0));
             count.unwrap()
         };
@@ -236,7 +243,7 @@ mod tests {
             .open(temp.path().join("d.sqlite-wal"))
             .unwrap();
         log.set_len(MAX_LOG_BYTES + 1).unwrap();
-        assert!(Database::open(&path).is_err());
+        assert!(read(&path).is_err());
     }
 
     /// The files beside a database are those beside the file a link leads to.
@@ -250,14 +257,87 @@ mod tests {
         let (file, link) = (kept.join("d.sqlite"), temp.path().join("d.sqlite"));
         database(&file, "CREATE TABLE threads (id TEXT)");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(Database::open(&link).unwrap().has_table("threads"));
+        assert!(read(&link).unwrap().has_table("threads"));
         for beside in ["-wal", "-journal"] {
             let pipe = kept.join(format!("d.sqlite{beside}"));
             put_a_pipe_at(&pipe);
             let link = link.clone();
-            let refused = answers(beside, move || Database::open(&link).is_err());
+            let refused = answers(beside, move || read(&link).is_err());
             assert!(refused, "{beside}");
             std::fs::remove_file(&pipe).unwrap();
         }
+    }
+
+    /// A database whose programs are gone has no log: none is made for it.
+    #[test]
+    fn a_reader_makes_nothing_beside_the_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("d.sqlite");
+        let schema = "PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER);
+                      INSERT INTO t VALUES (1)";
+        database(&path, schema);
+        let names = || std::fs::read_dir(temp.path()).unwrap().count();
+        assert_eq!(names(), 1);
+        let opened = read(&path).unwrap();
+        let count: i64 = opened
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((count, names()), (1, 1));
+        drop(opened);
+        assert_eq!(names(), 1);
+    }
+
+    /// The file that was checked is the one that is read, whatever its name
+    /// leads to since.
+    #[test]
+    fn the_open_file_is_read_and_not_its_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, other) = (temp.path().join("d.sqlite"), temp.path().join("other"));
+        database(&path, "CREATE TABLE checked (id INTEGER)");
+        database(&other, "CREATE TABLE another (id INTEGER)");
+        let file = open(&path, true).unwrap();
+        let place = crate::regular_file::place(&file).unwrap();
+        let reading = calls::Reading::new(&place, file).unwrap();
+        std::fs::rename(&path, temp.path().join("moved")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let connection = Connection::open_with_flags(
+            &place,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        assert!(reading.is_taken());
+        let name: String = connection
+            .query_row("SELECT name FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "checked");
+        // It was given once: another connection reads nothing by that name.
+        assert!(Connection::open(&place).is_err());
+        drop(connection);
+        drop(reading);
+        assert!(Connection::open(&place).is_ok());
+    }
+
+    /// A log that is a link, or lies in another folder, is not the database's.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_leads_elsewhere_is_not_read() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("d.sqlite");
+        let schema = "PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER)";
+        database(&path, schema);
+        let log = temp.path().join("d.sqlite-wal");
+        let kept = temp.path().join("kept");
+        std::fs::write(&kept, "").unwrap();
+        std::fs::set_permissions(&kept, PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+        symlink(&kept, &log).unwrap();
+        assert!(read(&path).is_err());
+        std::fs::remove_file(&log).unwrap();
+
+        // One that is read is left as it is.
+        std::fs::hard_link(&kept, &log).unwrap();
+        assert!(read(&path).unwrap().has_table("t"));
+        assert_eq!(std::fs::metadata(&kept).unwrap().mode() & 0o777, 0o600);
     }
 }

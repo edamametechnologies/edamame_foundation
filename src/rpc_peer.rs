@@ -69,6 +69,9 @@ pub struct RpcPeerResolution {
     /// Whether a process sensor runs where this was read
     /// (`flodbadd::process_events::sensor_active`).
     pub sensor_active: bool,
+    /// The account behind the client end. `None` when it could not be read,
+    /// and from a helper older than 2.4.3, which does not say.
+    pub account: Option<crate::caller_account::ClientAccount>,
 }
 
 /// The processes a read names, the kernel's first, then the holders, each
@@ -118,6 +121,12 @@ pub fn resolve_rpc_peer(request: &RpcPeerRequest) -> RpcPeerResolution {
         chains,
         delivered_through_ms: flodbadd::process_events::delivered_through_ms(),
         sensor_active: flodbadd::process_events::sensor_active(),
+        account: crate::caller_account::client_account(
+            request.server_local,
+            request.peer,
+            request.accept_ms,
+        )
+        .ok(),
     }
 }
 
@@ -235,7 +244,23 @@ impl LineBudget {
     /// past the cap over all keys.
     pub async fn take(&self, key: &str, now_ms: u64) -> Option<Taken> {
         let mut guard = self.state.lock().await;
-        let state = &mut *guard;
+        self.take_from(&mut guard, key, now_ms)
+    }
+
+    /// [`Self::take`] where nothing can be awaited. A line that arrives while
+    /// another one is being counted is dropped.
+    pub fn take_now(&self, key: &str, now_ms: u64) -> Option<Taken> {
+        use undeadlock::CustomMutexExt;
+        let taken = self
+            .state
+            .try_with(|state| self.take_from(state, key, now_ms));
+        if taken.is_none() {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+        }
+        taken.flatten()
+    }
+
+    fn take_from(&self, state: &mut BudgetState, key: &str, now_ms: u64) -> Option<Taken> {
         let minute = now_ms / 60_000;
         if state.minute != minute {
             state.minute = minute;
@@ -277,6 +302,32 @@ impl LineBudget {
     pub fn dropped_total(&self) -> u64 {
         self.dropped_total.load(Ordering::Relaxed)
     }
+}
+
+/// The log lines of failed calls of one kind per minute, and of every kind
+/// together, however often a caller repeats a call that fails.
+pub const FAILED_CALL_LINES_PER_KIND_PER_MINUTE: u32 = 20;
+pub const FAILED_CALL_LINES_PER_MINUTE: u32 = 120;
+/// The most characters of one such line: it can quote what the caller sent.
+pub const FAILED_CALL_LINE_MAX_CHARS: usize = 4096;
+
+/// The budget of a server's lines about the calls that fail.
+pub fn failed_call_budget() -> LineBudget {
+    LineBudget::with_cap(
+        FAILED_CALL_LINES_PER_KIND_PER_MINUTE,
+        256,
+        FAILED_CALL_LINES_PER_MINUTE,
+    )
+}
+
+/// `line` as it is logged, cut at [`FAILED_CALL_LINE_MAX_CHARS`] and with
+/// what was dropped before it; `None` when `taken` says it is not.
+pub fn failed_call_line(taken: Option<Taken>, budget: &LineBudget, line: &str) -> Option<String> {
+    let note = taken?.note("lines of this kind", budget.cap());
+    Some(match line.char_indices().nth(FAILED_CALL_LINE_MAX_CHARS) {
+        Some((end, _)) => format!("{}... ({} bytes){}", &line[..end], line.len(), note),
+        None => format!("{line}{note}"),
+    })
 }
 
 /// The bound of each resolution log: past it the log is moved to `.1` (the
@@ -504,6 +555,7 @@ mod tests {
             chains: Vec::new(),
             delivered_through_ms: Some(9_500),
             sensor_active: true,
+            account: None,
         }
     }
 
@@ -516,6 +568,39 @@ mod tests {
             vec![(10, Some(8_000)), (20, Some(9_000))]
         );
         assert_eq!(named_processes(&kernel(), None), vec![(10, Some(8_000))]);
+    }
+
+    /// The read names the process behind a real connection, this one: with
+    /// `caller-lookup` alone, no packet capture.
+    #[cfg(all(
+        feature = "caller-lookup",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn a_real_caller_is_named() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let resolution = resolve_rpc_peer(&RpcPeerRequest {
+            server_local: accepted.local_addr().unwrap(),
+            peer: client.local_addr().unwrap(),
+            ..request()
+        });
+        let me = std::process::id();
+        let Some(PeerLookup::Found { holders }) = &resolution.holders else {
+            panic!("{resolution:?}");
+        };
+        assert!(holders.iter().any(|holder| holder.pid == me), "{holders:?}");
+        // Linux: the kernel's record needs the eBPF program loaded.
+        if cfg!(not(target_os = "linux")) {
+            let KernelRecord::Named { processes } = &resolution.kernel else {
+                panic!("{resolution:?}");
+            };
+            assert_eq!(processes[0].pid, me);
+        }
+        let mine = resolution.chains.iter().find(|named| named.pid == me);
+        let links = &mine.expect("the caller's chain").chain.links;
+        assert!(links.len() > 1, "{links:?}");
     }
 
     /// The order's request and answer travel as JSON both ways.
@@ -535,6 +620,11 @@ mod tests {
                 resolution
             );
         }
+        // A helper older than 2.4.3 does not name the account.
+        let mut older = serde_json::to_value(resolution(true)).unwrap();
+        assert!(older.as_object_mut().unwrap().remove("account").is_some());
+        let read: RpcPeerResolution = serde_json::from_value(older).unwrap();
+        assert_eq!(read.account, None);
     }
 
     /// A method or class that is not a short plain name is logged as its

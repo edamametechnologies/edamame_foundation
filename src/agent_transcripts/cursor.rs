@@ -89,7 +89,10 @@ pub fn collect(home: &Path, options: &CollectOptions) -> anyhow::Result<CollectR
     // data (`agent_visibility_params::agent_llm_hosts`).
     let llm_hosts = crate::agent_visibility_params::agent_llm_hosts("cursor");
 
-    for candidate in candidates.into_iter().take(options.limit.max(1)) {
+    for (looked_at, candidate) in candidates.into_iter().enumerate() {
+        if super::canonical::is_enough(options.limit, sessions.len(), looked_at) {
+            break;
+        }
         // The built session is a pure function of the transcript bytes plus the
         // per-host-constant `workspace_root`/`home_str` and the Cursor path
         // constants, so it is cached by (path, mtime, size) and the whole
@@ -436,7 +439,7 @@ fn read_cursor_context_usage(
 ) -> anyhow::Result<()> {
     use rusqlite::types::ValueRef;
 
-    let conn = super::database::Database::open(db_path)?;
+    let conn = super::database::Database::open(crate::regular_file::open(db_path, true)?)?;
     if !conn.has_table("cursorDiskKV") {
         return Ok(());
     }

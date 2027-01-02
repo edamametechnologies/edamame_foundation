@@ -21,7 +21,10 @@
 //!
 //! Only forced values count on macOS: a user can write any key into their own
 //! preferences of the same domain with `defaults write`, and such a value is
-//! not a policy. `CFPreferencesAppValueIsForced` tells the two apart.
+//! not a policy. `CFPreferencesAppValueIsForced` tells the two apart. The
+//! files macOS keeps the forced values in are read beside it
+//! (`managed_preferences`), so that a policy that arrives or goes while the
+//! program runs is seen without a restart.
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -69,10 +72,19 @@ pub const KEY_AGENT_KILL_SWITCH_ATTACKS: &str = "AgentKillSwitchAttacks";
 pub const KEY_LOCK_PROTECTION: &str = "LockProtection";
 pub const KEY_NETWORK_MONITORING_CONSENT: &str = "NetworkMonitoringConsent";
 pub const KEY_SHARE_AI_FAILURE_DETAILS: &str = "ShareAIFailureDetails";
+/// Which parts of the AI details are shared (2.4.3): a comma-separated list
+/// among `agents`, `mcp_servers`, `programs`, `folders`, `secrets` and
+/// `findings`. Beside `ShareAIFailureDetails`, which says whether they are
+/// shared at all; enforced while set, with no lock key.
+pub const KEY_SHARE_AI_DETAIL_CATEGORIES: &str = "ShareAIDetailCategories";
 pub const KEY_CAPTURE_ENABLED: &str = "CaptureEnabled";
 pub const KEY_FILE_MONITOR_ENABLED: &str = "FileMonitorEnabled";
 /// LAN auto-scan (2.0.5): also a Hub-managed element (`lan_auto_scan`).
 pub const KEY_LAN_AUTO_SCAN: &str = "LanAutoScan";
+/// Who is asked for the names of the network addresses seen in sessions
+/// (`public`, `system` or `none`, 2.4.3): three public DNS services, the
+/// computer's own resolvers, or nobody. Under `LockMonitoring`, with capture.
+pub const KEY_NAME_LOOKUP: &str = "NameLookup";
 pub const KEY_LOCK_MONITORING: &str = "LockMonitoring";
 pub const KEY_HIDE_AI_SETTINGS: &str = "HideAISettings";
 /// The local RPC caller check's mode (`record` or `enforce`): above the
@@ -101,9 +113,11 @@ pub const MANAGED_POLICY_KEYS: &[&str] = &[
     KEY_LOCK_PROTECTION,
     KEY_NETWORK_MONITORING_CONSENT,
     KEY_SHARE_AI_FAILURE_DETAILS,
+    KEY_SHARE_AI_DETAIL_CATEGORIES,
     KEY_CAPTURE_ENABLED,
     KEY_FILE_MONITOR_ENABLED,
     KEY_LAN_AUTO_SCAN,
+    KEY_NAME_LOOKUP,
     KEY_LOCK_MONITORING,
     KEY_HIDE_AI_SETTINGS,
     KEY_CALLER_CHECK_MODE,
@@ -223,6 +237,29 @@ impl ManagedKillSwitchMode {
     }
 }
 
+/// Who the organization has asked for the names of network addresses
+/// (`NameLookup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedNameLookup {
+    /// Google, Cloudflare and Quad9: the product's default.
+    Public,
+    /// The computer's own resolvers.
+    System,
+    /// Nobody.
+    None,
+}
+
+impl ManagedNameLookup {
+    /// The policy spelling, which is the setting's name on every wire.
+    pub fn policy_name(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::System => "system",
+            Self::None => "none",
+        }
+    }
+}
+
 /// The update channel the organization sets (`UpdateChannel`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedUpdateChannel {
@@ -273,9 +310,19 @@ pub struct ManagedPolicy {
     pub lock_protection: bool,
     pub network_monitoring_consent: Option<bool>,
     pub share_ai_failure_details: Option<bool>,
+    /// The parts of the AI details that may be shared, sorted, each once.
+    /// `None`: the policy does not say. A list with a value that is not one
+    /// of the categories keeps the others, and one that names none of them
+    /// shares nothing: a typo never shares more than the list says.
+    pub share_ai_detail_categories: Option<Vec<String>>,
     pub capture_enabled: Option<bool>,
     pub file_monitor_enabled: Option<bool>,
     pub lan_auto_scan: Option<bool>,
+    /// Who is asked for the names of network addresses. A value that is none
+    /// of the three is an error and sets nothing.
+    pub name_lookup: Option<ManagedNameLookup>,
+    /// `LockMonitoring`: the user cannot change capture, the file monitor,
+    /// LAN auto-scan or the name lookup, whichever the policy sets.
     pub lock_monitoring: bool,
     pub hide_ai_settings: bool,
     /// The local RPC caller check's mode, pinned.
@@ -284,6 +331,10 @@ pub struct ManagedPolicy {
     /// invalid value is kept (as `Unrecognized`) rather than dropped: it
     /// still manages the channel, on stable.
     pub update_channel: Option<ManagedUpdateChannel>,
+    /// The OS store holds something that could not be read, and nothing was
+    /// known of it before (macOS, `managed_preferences`). Not "no policy":
+    /// what was applied is not to be taken back. The reason is in `errors`.
+    pub could_not_tell: bool,
     /// Keys the store held (valid or not), in [`MANAGED_POLICY_KEYS`] order.
     pub present_keys: Vec<String>,
     /// One line per rejected value or ignored lock.
@@ -314,11 +365,13 @@ impl ManagedPolicy {
         self.agent_kill_switch_policy.is_some() || self.agent_kill_switch_attacks.is_some()
     }
 
-    /// Capture, the file monitor or LAN auto-scan is set by policy.
+    /// Capture, the file monitor, LAN auto-scan or the name lookup is set by
+    /// policy.
     pub fn manages_monitoring(&self) -> bool {
         self.capture_enabled.is_some()
             || self.file_monitor_enabled.is_some()
             || self.lan_auto_scan.is_some()
+            || self.name_lookup.is_some()
     }
 
     /// Validate raw values into a policy. The single parser for every OS
@@ -496,19 +549,57 @@ impl ManagedPolicy {
             bool_value(values, KEY_NETWORK_MONITORING_CONSENT, &mut errors);
         policy.share_ai_failure_details =
             bool_value(values, KEY_SHARE_AI_FAILURE_DETAILS, &mut errors);
+        policy.share_ai_detail_categories = match values.get(KEY_SHARE_AI_DETAIL_CATEGORIES) {
+            None => None,
+            // Blank is "not set", as for every string key.
+            Some(ManagedValue::Str(s)) if s.trim().is_empty() => None,
+            Some(_) => {
+                let list = string_value(values, KEY_SHARE_AI_DETAIL_CATEGORIES, &mut errors)
+                    // Not a string, too long or not printable: reported.
+                    .unwrap_or_default();
+                let (known, unknown) =
+                    edamame_backend::ai_folder_backend::ai_categories_from(list.split(','));
+                for other in unknown {
+                    errors.push(format!(
+                        "{}: '{}' is not one of {}",
+                        KEY_SHARE_AI_DETAIL_CATEGORIES,
+                        other,
+                        edamame_backend::ai_folder_backend::AI_CATEGORIES.join(", ")
+                    ));
+                }
+                Some(known)
+            }
+        };
 
         policy.capture_enabled = bool_value(values, KEY_CAPTURE_ENABLED, &mut errors);
         policy.file_monitor_enabled = bool_value(values, KEY_FILE_MONITOR_ENABLED, &mut errors);
         policy.lan_auto_scan = bool_value(values, KEY_LAN_AUTO_SCAN, &mut errors);
+        policy.name_lookup = match string_value(values, KEY_NAME_LOOKUP, &mut errors)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            None => None,
+            Some("public") => Some(ManagedNameLookup::Public),
+            Some("system") => Some(ManagedNameLookup::System),
+            Some("none") => Some(ManagedNameLookup::None),
+            Some(other) => {
+                errors.push(format!(
+                    "{}: '{}' is not one of public, system, none",
+                    KEY_NAME_LOOKUP, other
+                ));
+                None
+            }
+        };
         policy.lock_monitoring =
             bool_value(values, KEY_LOCK_MONITORING, &mut errors).unwrap_or(false);
         if policy.lock_monitoring && !policy.manages_monitoring() {
             errors.push(format!(
-                "{}: ignored, the policy sets none of {}, {} or {}",
+                "{}: ignored, the policy sets none of {}, {}, {} or {}",
                 KEY_LOCK_MONITORING,
                 KEY_CAPTURE_ENABLED,
                 KEY_FILE_MONITOR_ENABLED,
-                KEY_LAN_AUTO_SCAN
+                KEY_LAN_AUTO_SCAN,
+                KEY_NAME_LOOKUP
             ));
             policy.lock_monitoring = false;
         }
@@ -659,14 +750,21 @@ impl ManagedPolicySource {
     }
 }
 
-/// The OS policy store of this platform, read now.
+/// The OS policy store of this platform, read now. On macOS the process
+/// remembers what the managed preferences files said last, for the read that
+/// cannot tell.
 pub fn read_managed_policy() -> (ManagedPolicySource, ManagedPolicy) {
     #[cfg(target_os = "macos")]
     {
-        (
-            ManagedPolicySource::ConfigurationProfile,
-            ManagedPolicy::from_values(&macos::read_forced_values(MACOS_PREFERENCE_DOMAIN)),
-        )
+        static PREFERENCES: once_cell::sync::Lazy<crate::managed_preferences::ManagedPreferences> =
+            once_cell::sync::Lazy::new(|| {
+                crate::managed_preferences::ManagedPreferences::new(MACOS_PREFERENCE_DOMAIN)
+            });
+        let answer = PREFERENCES.read();
+        let mut policy = ManagedPolicy::from_values(&answer.values);
+        policy.errors.extend(answer.problems);
+        policy.could_not_tell = answer.could_not_tell;
+        (ManagedPolicySource::ConfigurationProfile, policy)
     }
     #[cfg(target_os = "windows")]
     {
@@ -682,22 +780,33 @@ pub fn read_managed_policy() -> (ManagedPolicySource, ManagedPolicy) {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub(crate) mod macos {
     use super::*;
     use core_foundation::base::TCFType;
     use core_foundation::boolean::CFBoolean;
+    use core_foundation::data::CFData;
+    use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_foundation::propertylist::CFPropertyList;
     use core_foundation::string::CFString;
+    use core_foundation_sys::base::kCFAllocatorDefault;
     use core_foundation_sys::preferences::{
-        CFPreferencesAppValueIsForced, CFPreferencesCopyAppValue,
+        CFPreferencesAppSynchronize, CFPreferencesAppValueIsForced, CFPreferencesCopyAppValue,
+    };
+    use core_foundation_sys::propertylist::{
+        kCFPropertyListImmutable, CFPropertyListCreateWithData,
     };
 
     /// The forced (profile-delivered) values of `domain`. A value the user
     /// wrote into their own preferences is not forced and is skipped.
-    pub(super) fn read_forced_values(domain: &str) -> BTreeMap<String, ManagedValue> {
+    pub(crate) fn read_forced_values(domain: &str) -> BTreeMap<String, ManagedValue> {
         let domain = CFString::new(domain);
         let mut values = BTreeMap::new();
+        // Preferences are kept after the first read, and a change made
+        // outside this process is taken up here only. Its answer says whether
+        // pending writes were stored, which is nothing to a reader.
+        // SAFETY: the argument is a valid CFString for the call.
+        unsafe { CFPreferencesAppSynchronize(domain.as_concrete_TypeRef()) };
         for key in MANAGED_POLICY_KEYS {
             let cf_key = CFString::new(key);
             // SAFETY: both arguments are valid CFStrings for the duration of
@@ -720,24 +829,68 @@ mod macos {
                 }
                 CFPropertyList::wrap_under_create_rule(raw)
             };
-            let converted = if let Some(s) = value.downcast::<CFString>() {
-                ManagedValue::Str(s.to_string())
-            } else if let Some(b) = value.downcast::<CFBoolean>() {
-                ManagedValue::Bool(b.into())
-            } else if let Some(n) = value.downcast::<CFNumber>() {
-                match n.to_i64() {
-                    Some(i) => ManagedValue::Int(i),
-                    None => ManagedValue::Str(String::new()),
-                }
-            } else {
-                // Arrays, dictionaries, data, dates: no key takes one. An
-                // empty string is "not set" for string keys and an error for
-                // boolean ones, which is what the admin needs to see.
-                ManagedValue::Int(i64::MIN)
-            };
-            values.insert(key.to_string(), converted);
+            values.insert(key.to_string(), managed_value(&value));
         }
         values
+    }
+
+    fn managed_value(value: &CFPropertyList) -> ManagedValue {
+        if let Some(s) = value.downcast::<CFString>() {
+            ManagedValue::Str(s.to_string())
+        } else if let Some(b) = value.downcast::<CFBoolean>() {
+            ManagedValue::Bool(b.into())
+        } else if let Some(n) = value.downcast::<CFNumber>() {
+            match n.to_i64() {
+                Some(i) => ManagedValue::Int(i),
+                None => ManagedValue::Str(String::new()),
+            }
+        } else {
+            // Arrays, dictionaries, data, dates: no key takes one. An
+            // empty string is "not set" for string keys and an error for
+            // boolean ones, which is what the admin needs to see.
+            ManagedValue::Int(i64::MIN)
+        }
+    }
+
+    /// The policy keys of a managed preferences file (a property list, binary
+    /// or XML). Other keys of the domain are left out.
+    pub(crate) fn parse_preferences_file(
+        bytes: &[u8],
+    ) -> std::result::Result<BTreeMap<String, ManagedValue>, String> {
+        let not_understood = || "it is not a property list with keys".to_string();
+        let data = CFData::from_buffer(bytes);
+        // SAFETY: `data` is valid for the call; no format and no error is
+        // asked for (both may be NULL); the result is a +1 reference or NULL,
+        // and `wrap_under_create_rule` takes ownership of the former.
+        let list = unsafe {
+            let raw = CFPropertyListCreateWithData(
+                kCFAllocatorDefault,
+                data.as_concrete_TypeRef(),
+                kCFPropertyListImmutable,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if raw.is_null() {
+                return Err(not_understood());
+            }
+            CFPropertyList::wrap_under_create_rule(raw)
+        };
+        let keys = list
+            .downcast_into::<CFDictionary>()
+            .ok_or_else(not_understood)?;
+        let mut values = BTreeMap::new();
+        for key in MANAGED_POLICY_KEYS {
+            let name = CFString::new(key);
+            let name_ref = name.as_concrete_TypeRef() as *const std::ffi::c_void;
+            if let Some(value) = keys.find(name_ref) {
+                // SAFETY: a value of a property list dictionary is a property
+                // list object, not NULL and alive while `keys` is; the get
+                // rule retains it.
+                let value = unsafe { CFPropertyList::wrap_under_get_rule(*value) };
+                values.insert(key.to_string(), managed_value(&value));
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -937,7 +1090,8 @@ pub enum ManagedSecretsStatus {
     Absent,
     /// Not valid JSON / unknown field / bad value.
     Invalid,
-    /// Readable by others than root (macOS): refused, not read.
+    /// Readable by others than root (macOS), or not the Administrators' own
+    /// (Windows): refused, not used.
     InsecurePermissions,
     /// Exists but could not be read.
     Unreadable,
@@ -966,7 +1120,8 @@ impl ManagedSecretsStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedSecretsRead {
     pub status: ManagedSecretsStatus,
-    /// Why, for the non-loaded statuses (never a secret).
+    /// Why, for the non-loaded statuses; for a loaded file, what its
+    /// administrator should change, or nothing. Never a secret.
     pub detail: String,
     pub secrets: Option<ManagedSecrets>,
 }
@@ -1005,6 +1160,46 @@ pub fn secrets_file_permissions_ok(owner_uid: u32, mode: u32, require_root_owner
     (!require_root_owner || owner_uid == 0) && mode & 0o077 == 0
 }
 
+/// The text of a secrets file that is the Administrators' own, read from the
+/// handle the check was made on. The folders looked at are the two of
+/// [`WINDOWS_SECRETS_RELATIVE_PATH`]. A refusal names what was refused and
+/// the commands that repair it. With the text, whether other accounts can
+/// read the file too.
+#[cfg(windows)]
+fn read_the_administrators_file(path: &Path) -> std::io::Result<(String, bool)> {
+    use crate::machine_scope::{
+        open_admin_only_file, others_can_read, repair_commands, require_machine_folders,
+    };
+    use std::io::Read;
+
+    let refused = |e: std::io::Error, path: &Path, directory: bool| {
+        // An answer of Windows itself (this process may not read it) is not
+        // one of the check, and stays as it is.
+        if e.kind() != std::io::ErrorKind::PermissionDenied || e.get_ref().is_none() {
+            return e;
+        }
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e}. Look at what it holds, then run, as an administrator: {}",
+                repair_commands(path, directory)
+            ),
+        )
+    };
+    let folders: Vec<&Path> = path.ancestors().skip(1).take(3).collect();
+    if let [_, _, base] = folders[..] {
+        for folder in folders[..2].iter().rev() {
+            require_machine_folders(base, folder).map_err(|e| refused(e, folder, true))?;
+        }
+    }
+    let file = open_admin_only_file(path).map_err(|e| refused(e, path, false))?;
+    let others = others_can_read(&file, path)?;
+    let mut text = String::new();
+    file.take(MAX_SECRETS_FILE_BYTES)
+        .read_to_string(&mut text)?;
+    Ok((text, others))
+}
+
 /// Read the secrets file of this OS. The single function both the helper
 /// (`utility_get_managed_secrets`) and a standalone core call.
 pub fn read_managed_secrets() -> ManagedSecretsRead {
@@ -1019,8 +1214,10 @@ pub fn read_managed_secrets() -> ManagedSecretsRead {
 
 /// [`read_managed_secrets`] for an explicit path. `require_root_owner` is
 /// false only in tests (a test cannot create a root-owned file). On Windows
-/// the file's ACL is the admin's responsibility (SYSTEM + Administrators, see
-/// the deployment guide); it is not inspected here.
+/// it asks for a file that SYSTEM or the Administrators own and nobody else
+/// can change, in folders they own, none of them a link
+/// ([`crate::machine_scope`]). A file that other accounts can read is used
+/// there, and `detail` says so with the commands that change it.
 pub fn read_managed_secrets_at(path: &Path, require_root_owner: bool) -> ManagedSecretsRead {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -1055,8 +1252,6 @@ pub fn read_managed_secrets_at(path: &Path, require_root_owner: bool) -> Managed
             );
         }
     }
-    #[cfg(not(unix))]
-    let _ = require_root_owner;
     if metadata.len() > MAX_SECRETS_FILE_BYTES {
         return ManagedSecretsRead::without_secrets(
             ManagedSecretsStatus::Invalid,
@@ -1067,8 +1262,24 @@ pub fn read_managed_secrets_at(path: &Path, require_root_owner: bool) -> Managed
             ),
         );
     }
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
+    #[cfg(windows)]
+    let read = if require_root_owner {
+        read_the_administrators_file(path)
+    } else {
+        std::fs::read_to_string(path).map(|text| (text, false))
+    };
+    // Elsewhere the mode was refused above.
+    #[cfg(not(windows))]
+    let read = std::fs::read_to_string(path).map(|text| (text, false));
+    let (content, others_can_read) = match read {
+        Ok(read) => read,
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.get_ref().is_some() => {
+            return ManagedSecretsRead::without_secrets(
+                ManagedSecretsStatus::InsecurePermissions,
+                e.to_string(),
+            )
+        }
         Err(e) => {
             return ManagedSecretsRead::without_secrets(
                 ManagedSecretsStatus::Unreadable,
@@ -1079,7 +1290,16 @@ pub fn read_managed_secrets_at(path: &Path, require_root_owner: bool) -> Managed
     match parse_managed_secrets(&content) {
         Ok(secrets) => ManagedSecretsRead {
             status: ManagedSecretsStatus::Loaded,
-            detail: String::new(),
+            detail: if others_can_read {
+                format!(
+                    "accounts other than SYSTEM and the Administrators can read {}, and \
+                     the secrets in it. Run, as an administrator: {}",
+                    path.display(),
+                    crate::machine_scope::repair_commands(path, false)
+                )
+            } else {
+                String::new()
+            },
             secrets: Some(secrets),
         },
         Err(e) => ManagedSecretsRead::without_secrets(ManagedSecretsStatus::Invalid, e.to_string()),
@@ -1159,6 +1379,49 @@ mod tests {
         }
         assert!(MANAGED_POLICY_KEYS.contains(&KEY_CALLER_CHECK_MODE));
         assert_eq!(ManagedPolicy::default().caller_check_pin, None);
+    }
+
+    /// The categories of the AI details: a list in any order and case. What is
+    /// not a category is an error and never widens the list, down to a list
+    /// that names none: nothing is shared.
+    #[test]
+    fn the_shared_categories_are_a_list_a_typo_never_widens() {
+        let read = |value: ManagedValue| {
+            ManagedPolicy::from_values(&values(&[(KEY_SHARE_AI_DETAIL_CATEGORIES, value)]))
+        };
+        let some = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+
+        let policy = read(s(" Folders, agents,mcp_servers ,agents"));
+        assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+        assert_eq!(
+            policy.share_ai_detail_categories,
+            some(&["agents", "folders", "mcp_servers"])
+        );
+        assert!(policy.is_managed());
+        assert_eq!(policy.share_ai_failure_details, None, "a key of its own");
+
+        let policy = read(s("agents,folder"));
+        assert_eq!(policy.share_ai_detail_categories, some(&["agents"]));
+        assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+        assert!(policy.errors[0].contains("'folder'"), "{:?}", policy.errors);
+
+        for nothing_known in [
+            s("all"),
+            ManagedValue::Bool(true),
+            ManagedValue::Int(i64::MIN),
+        ] {
+            let policy = read(nothing_known.clone());
+            assert_eq!(
+                policy.share_ai_detail_categories,
+                some(&[]),
+                "{nothing_known:?}"
+            );
+            assert_eq!(policy.errors.len(), 1, "{:?}", policy.errors);
+        }
+
+        let policy = read(s("  "));
+        assert!(policy.errors.is_empty() && policy.share_ai_detail_categories.is_none());
+        assert_eq!(ManagedPolicy::default().share_ai_detail_categories, None);
     }
 
     /// The agent kill switch: each trigger takes `off`, `warn` or `enforce`,
@@ -1314,6 +1577,46 @@ mod tests {
             &MANAGED_POLICY_KEYS[lock - 2..lock],
             &[KEY_AGENT_KILL_SWITCH_POLICY, KEY_AGENT_KILL_SWITCH_ATTACKS]
         );
+    }
+
+    /// The name lookup: `public`, `system` or `none` in any case, under the
+    /// monitoring lock. Anything else is an error that sets nothing, so a
+    /// lock has nothing to lock; a blank value is not set.
+    #[test]
+    fn the_name_lookup_takes_its_three_values_and_nothing_else() {
+        for (text, expected) in [
+            ("public", ManagedNameLookup::Public),
+            ("System", ManagedNameLookup::System),
+            (" NONE ", ManagedNameLookup::None),
+        ] {
+            let policy = ManagedPolicy::from_values(&values(&[
+                (KEY_NAME_LOOKUP, s(text)),
+                (KEY_LOCK_MONITORING, ManagedValue::Bool(true)),
+            ]));
+            assert!(policy.errors.is_empty(), "{:?}", policy.errors);
+            assert_eq!(policy.name_lookup, Some(expected), "{text}");
+            assert_eq!(
+                expected.policy_name(),
+                text.trim().to_ascii_lowercase(),
+                "the name on every wire"
+            );
+            assert!(policy.lock_monitoring && policy.manages_monitoring());
+        }
+        for wrong in [s("off"), s("quad9"), ManagedValue::Bool(false)] {
+            let policy = ManagedPolicy::from_values(&values(&[
+                (KEY_NAME_LOOKUP, wrong.clone()),
+                (KEY_LOCK_MONITORING, ManagedValue::Bool(true)),
+            ]));
+            assert_eq!(policy.name_lookup, None, "{wrong:?}");
+            assert!(!policy.lock_monitoring, "a lock with nothing to lock");
+            assert_eq!(policy.errors.len(), 2, "{:?}", policy.errors);
+            assert!(policy.errors[0].starts_with(KEY_NAME_LOOKUP));
+            assert!(policy.errors[1].contains(KEY_NAME_LOOKUP));
+        }
+        let blank = ManagedPolicy::from_values(&values(&[(KEY_NAME_LOOKUP, s("  "))]));
+        assert_eq!(blank.name_lookup, None);
+        assert!(blank.errors.is_empty());
+        assert!(MANAGED_POLICY_KEYS.contains(&KEY_NAME_LOOKUP));
     }
 
     /// The update channel: `stable` or `beta` in any case; anything else is
@@ -1599,6 +1902,115 @@ mod tests {
             read_managed_secrets_at(&link, false).status,
             ManagedSecretsStatus::InsecurePermissions
         );
+    }
+
+    /// Where the tests run as an administrator (a hosted runner), the file
+    /// an administrator put there is used, and one that another account owns,
+    /// or can change, or that is reached through a folder of another account
+    /// or through a link, is refused with the path and the repair.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_only_the_administrators_file_is_used() {
+        if crate::admin::windows_elevation() != Some(true) {
+            println!("SKIPPED: not run as an administrator");
+            return;
+        }
+        let icacls = |path: &Path, words: &[&str]| {
+            let run = std::process::Command::new("icacls")
+                .arg(path)
+                .args(words)
+                .output()
+                .expect("icacls runs");
+            assert!(run.status.success(), "{words:?}: {run:?}");
+        };
+        const ADMINISTRATORS: &str = "*S-1-5-32-544";
+        const USERS: &str = "*S-1-5-32-545";
+        // As a deployment that sets no access list of its own leaves it: the
+        // Administrators' files, in folders where every account may create.
+        let deployed = || {
+            let machine = tempfile::tempdir().expect("a folder");
+            let path = machine.path().join(WINDOWS_SECRETS_RELATIVE_PATH);
+            let managed = path.parent().expect("a folder").to_path_buf();
+            let product = managed.parent().expect("a folder").to_path_buf();
+            std::fs::create_dir_all(&managed).expect("the folders");
+            for folder in [&product, &managed] {
+                icacls(folder, &["/setowner", ADMINISTRATORS]);
+                icacls(folder, &["/grant", "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)"]);
+            }
+            std::fs::write(&path, r#"{"hub_pin": "123456"}"#).expect("the file");
+            icacls(&path, &["/setowner", ADMINISTRATORS]);
+            icacls(
+                &path,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:F",
+                    "*S-1-5-32-544:F",
+                    "*S-1-5-32-545:RX",
+                ],
+            );
+            (machine, product, managed, path)
+        };
+        let refused = |path: &Path, named: &Path| {
+            let read = read_managed_secrets_at(path, true);
+            assert_eq!(read.status, ManagedSecretsStatus::InsecurePermissions);
+            assert!(read.secrets.is_none());
+            assert!(!read.detail.contains("123456"), "{}", read.detail);
+            let repair = format!("icacls \"{}\" /setowner", named.display());
+            assert!(read.detail.contains(&repair), "{}", read.detail);
+        };
+
+        // Read by every account: used, and said with the commands that
+        // change it, which do.
+        let (_kept, _, _, path) = deployed();
+        let read = read_managed_secrets_at(&path, true);
+        assert_eq!(read.status, ManagedSecretsStatus::Loaded, "{}", read.detail);
+        let repair = crate::machine_scope::repair_commands(&path, false);
+        assert!(read.detail.ends_with(&repair), "{}", read.detail);
+        assert!(!read.detail.contains("123456"), "{}", read.detail);
+        icacls(&path, &["/reset"]);
+        icacls(
+            &path,
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:F",
+                "*S-1-5-32-544:F",
+            ],
+        );
+        let read = read_managed_secrets_at(&path, true);
+        assert_eq!(read.status, ManagedSecretsStatus::Loaded, "{}", read.detail);
+        assert_eq!(read.detail, "");
+
+        let (_kept, _, _, path) = deployed();
+        icacls(&path, &["/setowner", USERS]);
+        refused(&path, &path);
+
+        let (_kept, _, _, path) = deployed();
+        icacls(&path, &["/grant", "*S-1-5-32-545:M"]);
+        refused(&path, &path);
+
+        let (_kept, _, managed, path) = deployed();
+        icacls(&managed, &["/setowner", USERS]);
+        refused(&path, &managed);
+
+        let (_kept, product, _, path) = deployed();
+        icacls(&product, &["/setowner", USERS]);
+        refused(&path, &product);
+
+        // A junction in the place of the folder leads to a file that would
+        // pass by itself.
+        let (_kept, product, managed, path) = deployed();
+        let elsewhere = product.join("Elsewhere");
+        std::fs::rename(&managed, &elsewhere).expect("moved");
+        let link = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&managed)
+            .arg(&elsewhere)
+            .output()
+            .expect("cmd runs");
+        assert!(link.status.success(), "{link:?}");
+        refused(&path, &managed);
     }
 
     #[test]

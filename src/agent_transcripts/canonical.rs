@@ -150,6 +150,11 @@ impl CanonicalLines {
         self.truncated = true;
     }
 
+    /// Whether anything was left out.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
     /// A turn of the human (or of the program that drives the session).
     pub fn human(&mut self, at: Option<DateTime<Utc>>, text: &str) {
         if text.trim().is_empty() {
@@ -356,7 +361,7 @@ impl CanonicalLines {
         }
     }
 
-    fn into_text(self) -> String {
+    pub fn into_text(self) -> String {
         let mut text = self.head;
         text.reserve(self.tail_bytes);
         for line in &self.tail {
@@ -590,26 +595,27 @@ pub(crate) fn is_absolute_directory(path: &str) -> bool {
 const MAX_FILES_WITHOUT_A_SESSION: usize = 512;
 
 /// The first `limit` sessions that `read` finds in `files`, in their order. A
-/// file without one (another file of the agent's, one of another project)
-/// takes no session's place.
+/// file without one (another file of the agent's, one of another project, one
+/// that cannot be read) takes no session's place.
 pub(crate) fn first_sessions<F, S>(
     files: Vec<F>,
     limit: usize,
     mut read: impl FnMut(&F) -> Option<S>,
 ) -> Vec<S> {
-    let limit = limit.max(1);
     let mut sessions = Vec::new();
-    let mut without = 0;
-    for file in &files {
-        match read(file) {
-            Some(session) => sessions.push(session),
-            None => without += 1,
-        }
-        if sessions.len() >= limit || without >= MAX_FILES_WITHOUT_A_SESSION {
+    for (looked_at, file) in files.iter().enumerate() {
+        if is_enough(limit, sessions.len(), looked_at) {
             break;
         }
+        sessions.extend(read(file));
     }
     sessions
+}
+
+/// Whether a collection that found `sessions` in the `looked_at` files it
+/// looked at ends there: it has its `limit`, or too many files gave none.
+pub(crate) fn is_enough(limit: usize, sessions: usize, looked_at: usize) -> bool {
+    sessions >= limit.max(1) || looked_at - sessions >= MAX_FILES_WITHOUT_A_SESSION
 }
 
 /// Reads a small JSON file (a settings or manifest file) of at most

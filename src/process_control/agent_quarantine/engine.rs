@@ -56,6 +56,7 @@ use super::{
     AGENT_QUARANTINE_UNCONFIRMED_MAX, QUARANTINE_ALSO_NAMED, QUARANTINE_AWAY, QUARANTINE_FAILED,
     QUARANTINE_GONE, QUARANTINE_LOCKED, QUARANTINE_LOCKED_AGAIN, QUARANTINE_LOCKED_NOW,
     QUARANTINE_MISSING, QUARANTINE_OPEN, QUARANTINE_REFUSED, QUARANTINE_RELEASED,
+    QUARANTINE_REPLACED,
 };
 use crate::agent_visibility_params::{
     AgentQuarantineEntryJSON, AgentQuarantinePlanJSON, DesktopPlatform,
@@ -78,6 +79,9 @@ const MAX_IMAGES: usize = 256;
 const CONFIRM_AGAIN: Duration = Duration::from_secs(600);
 /// A confirmation this far ahead of the clock was written under a wrong one.
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(3_600);
+/// How long the entry of a file that is no more is kept, where nothing else
+/// finds a copy of the file that is put back.
+const MAY_BE_PUT_BACK: Duration = Duration::from_secs(30 * 24 * 3_600);
 /// How often a file is read again that another account of this product is
 /// changing.
 const LOOKS: usize = 16;
@@ -90,10 +94,11 @@ pub(super) const ANOTHER_HOME: &str = "a program in the home of another user";
 pub(super) const NOT_FOR_EVERYBODY: &str =
     "it belongs to another account and is not where the plan names programs installed for every \
      user";
-const UNLOCKED_OUTSIDE: &str = "the lock was removed outside EDAMAME";
+/// Somebody removed the lock, or it was interrupted, or the record could not
+/// be changed since: which of them, nothing says.
+pub(super) const NOT_IN_FORCE: &str = "a lock is recorded for it, and is not in force";
 pub(super) const NOT_RUNNABLE: &str = "it is not runnable, and EDAMAME did not lock it";
 const IN_NO_FOLDER: &str = "in none of the folders programs are usually started from";
-const TOOK_THE_PLACE: &str = "another file took its place, without a lock";
 /// Of a file that does not say it itself, without a ledger that can be read.
 pub(super) const FOR_WHOM_IS_NOT_KNOWN: &str = "locked, for whom is not known";
 const RECORD_LOST: &str = "the record of the locks was lost";
@@ -136,6 +141,7 @@ pub(super) struct Context<'a> {
     pub now: u64,
     pub own_image: Option<String>,
     /// The homes of the machine's users, for a release without the ledger.
+    #[cfg(any(unix, test))]
     pub homes: &'a dyn Fn() -> Vec<PathBuf>,
     /// Lock only where the plan was measured (`validated_platforms`).
     pub only_validated: bool,
@@ -1391,6 +1397,21 @@ impl Order {
                     }
                     Ok(())
                 }
+                Whereabouts::Gone(None) if may_be_put_back(entry, context.now) => {
+                    self.tell(
+                        entry,
+                        &entry.path,
+                        QUARANTINE_MISSING,
+                        QUARANTINE_GONE,
+                        rows,
+                    );
+                    let noted = |ledger: &mut Ledger| {
+                        if !ledger.leave_to_the_others(entry.key, &entry.holders) {
+                            set_away(ledger, entry.key, context.now);
+                        }
+                    };
+                    context.change_ledger(noted).map(|_| ())
+                }
                 Whereabouts::Gone(another) => {
                     match another {
                         None => self.tell(
@@ -1492,6 +1513,20 @@ impl Order {
             holders: out,
             ..entry.clone()
         };
+        let others = self.held_by_another_entry(&entry, program, &seen.ledger);
+        if !others.is_empty() {
+            rows.note(stays_locked(&entry.agents().join(", "), &others));
+            // An entry goes once nothing is locked by it: the file it was made
+            // for may be away, with its lock.
+            if entry.is_the_file(program)
+                || matches!(whereabouts_of_itself(&entry), Whereabouts::Gone(_))
+            {
+                if let Err(error) = context.let_go(entry.key, &entry.holders) {
+                    rows.note(error);
+                }
+            }
+            return;
+        }
         match context.leave(program, &now, &entry.holders, rows) {
             Ok(stay) if !stay.is_empty() => {
                 rows.note(stays_locked(&entry.agents().join(", "), &stay));
@@ -1505,6 +1540,28 @@ impl Order {
             }
             Err(error) => self.tell(&entry, path, QUARANTINE_FAILED, &error, rows),
         }
+    }
+
+    /// Whom `program` is locked for by an entry of its own, where `entry` led to
+    /// it as the file that took the place of another (an update): the lock does
+    /// not say on every system which entry it is of. A release of everything is
+    /// for them too.
+    fn held_by_another_entry(
+        &self,
+        entry: &Entry,
+        program: &Program,
+        ledger: &Ledger,
+    ) -> Vec<String> {
+        if self.task == Task::ReleaseAll {
+            return Vec::new();
+        }
+        let is_its_own = |other: &&Entry| {
+            other.key != entry.key && other.is_named(&program.path) && other.is_the_file(program)
+        };
+        let entries = ledger.entries.iter().filter(is_its_own);
+        let mut agents: Vec<String> = entries.flat_map(|other| other.who_stays(&[])).collect();
+        agents.retain(|agent| entry.holder(agent).is_none());
+        agents
     }
 
     /// The file of `entry` is at another path by now. One that took its place
@@ -1593,13 +1650,16 @@ impl Order {
             Ok(begun) => begun,
             Err(error) => return self.tell(entry, path, QUARANTINE_FAILED, &error, rows),
         };
-        if self.leaves(&seen, context) && seen.recorded.is_none() {
+        if let Some(there) = &seen.recorded {
+            return rows.note(stays_locked(&entry.agents().join(", "), &there.agents()));
+        }
+        if self.leaves(&seen, context) {
             return self.tell(entry, path, QUARANTINE_MISSING, QUARANTINE_GONE, rows);
         }
-        if seen.recorded.is_some() || !seen.may_be_ours() {
+        if !seen.may_be_ours() {
             let detail = match seen.state.is_locked {
                 true => NOT_RUNNABLE,
-                false => TOOK_THE_PLACE,
+                false => QUARANTINE_REPLACED,
             };
             return self.tell(entry, path, QUARANTINE_OPEN, detail, rows);
         }
@@ -1646,11 +1706,14 @@ impl Order {
 
     /// Whether the lock on a file no entry holds is left as it is. The upkeep
     /// releases only what this account locked and lost, and what nobody asked
-    /// for since.
+    /// for since. A ledger that was lost while it is at work is the next one's
+    /// to wait for.
     fn leaves(&self, seen: &Seen, context: &Context) -> bool {
         let trace = seen.state.trace.as_ref();
         let is_ours = |trace: &Trace| trace.by.is_some() && trace.by == this_account();
-        self.task == Task::Upkeep && (self.waits_for_holders(context) || !trace.is_none_or(is_ours))
+        let is_lost_since = seen.ledger.loss.is_some() && seen.ledger.loss != self.loss;
+        self.task == Task::Upkeep
+            && (is_lost_since || self.waits_for_holders(context) || !trace.is_none_or(is_ours))
     }
 
     /// Releases a program no entry holds, in the step on it, on the word of
@@ -2166,6 +2229,9 @@ impl Turn<'_, '_> {
                         self.forget(entry);
                     }
                 }
+                Whereabouts::Gone(None) if may_be_put_back(entry, self.context.now) => {
+                    self.note_away(entry)
+                }
                 Whereabouts::Gone(another) => {
                     if let Some(program) = another {
                         self.tell(&program, Origin::Ledger, None);
@@ -2381,8 +2447,9 @@ impl Turn<'_, '_> {
             .iter()
             .any(|entry| entry.path == program.path && entry.holder(agent).is_some());
         match self.lock(program, &seen, &names) {
-            None if ours => with(QUARANTINE_OPEN, UNLOCKED_OUTSIDE),
+            None if ours => with(QUARANTINE_OPEN, NOT_IN_FORCE),
             None if is_locked => with(QUARANTINE_OPEN, NOT_RUNNABLE),
+            None if replaced => with(QUARANTINE_OPEN, QUARANTINE_REPLACED),
             None => with(QUARANTINE_OPEN, ""),
             Some(Ok(())) if ours || replaced => with(QUARANTINE_LOCKED, QUARANTINE_LOCKED_AGAIN),
             Some(Ok(())) => with(QUARANTINE_LOCKED, QUARANTINE_LOCKED_NOW),
@@ -2709,6 +2776,15 @@ fn set_away(ledger: &mut Ledger, key: u64, now: u64) {
     }
 }
 
+/// Whether a copy of the file of `entry`, which is no more, may come to its
+/// path with its lock (a home that is moved to another disk), and would be
+/// found by this entry alone: no place of a plan leads to it, or, on Windows,
+/// its lock does not say that it is ours.
+fn may_be_put_back(entry: &Entry, now: u64) -> bool {
+    let is_recent = |since: u64| now.saturating_sub(since) < seconds(MAY_BE_PUT_BACK);
+    (cfg!(windows) || !entry.at_a_place) && entry.away_since.is_none_or(is_recent)
+}
+
 /// The names an entry gives its file, without the one the open `program` has.
 fn names_beside(entry: &Entry, program: &Program) -> Vec<String> {
     let names = entry.other_names.iter();
@@ -2789,6 +2865,7 @@ fn whereabouts_of_itself(entry: &Entry) -> Whereabouts {
         // Its number is another file's now.
         ByNumber::Found(_) | ByNumber::Gone => return Whereabouts::Gone(another),
         ByNumber::Unknown => QUARANTINE_FAILED,
+        #[cfg(unix)]
         ByNumber::NotAllowed => QUARANTINE_MISSING,
     };
     #[cfg(unix)]

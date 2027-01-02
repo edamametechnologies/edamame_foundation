@@ -145,9 +145,18 @@ multiple-versions = "warn"
 # warning still surfaces real `foo = "*"` regressions.
 wildcards = "warn"
 allow-wildcard-paths = true
-# Highlight crates whose dep tree is unusually big or churns frequently.
-# Empty initially; populate as the workspace finds problem crates.
-deny = []
+# One TLS stack: rustls with the ring provider (threatmodels-rs/src/tls.rs
+# names it). With a second provider compiled in, rustls no longer picks a
+# default and a client that relies on one panics at run time. A feature of a
+# dependency is enough to bring one in (reqwest 0.13 defaults to aws-lc-rs).
+# Moving to another provider is a change made on purpose, here too. A lock file
+# can name such a crate without any build compiling it: this reads what is
+# compiled.
+deny = [
+    { crate = "aws-lc-rs", reason = "a second rustls crypto provider: turn the feature that brings it off" },
+    { crate = "native-tls", reason = "a second TLS stack: use the dependency's rustls feature" },
+    { crate = "openssl-sys", reason = "a second TLS stack: use the dependency's rustls feature" },
+]
 # Crates that are duplicated on purpose (e.g. async-lite has multiple major
 # versions during a transition window) go here, with a sunset comment.
 skip = []

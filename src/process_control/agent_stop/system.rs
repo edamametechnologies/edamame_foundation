@@ -1,13 +1,23 @@
 //! The running system, as the stop engine reads and signals it.
 
+#[cfg(any(test, target_os = "windows"))]
+use super::engine::Program;
+#[cfg(unix)]
+use super::engine::{image_tool_name, script_argument};
 use super::engine::{Detail, Host, Owner, Row, Sent, Signal};
 use super::homes::Homes;
 #[cfg(any(test, target_os = "windows"))]
 use super::services::ServiceManager;
+use crate::agent_folders::disks::Disks;
 use flodbadd::process_events::{process_start_ms, rundown_row_holds};
 use once_cell::sync::Lazy;
+use std::cell::OnceCell;
 use std::collections::HashMap;
+#[cfg(any(test, target_os = "windows"))]
+use std::collections::HashSet;
 use std::time::Duration;
+#[cfg(any(test, target_os = "windows"))]
+use std::time::Instant;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
 
 /// This machine's processes.
@@ -58,6 +68,23 @@ fn started_as(process: &sysinfo::Process) -> Option<String> {
         .filter(|path| !path.trim().is_empty())
 }
 
+/// Whether `pid` is still the process that started at `start_ms`, and not one
+/// that ended and waits to be collected. `None` when a process runs there and
+/// its start could not be read.
+fn is_still(pid: u32, start_ms: u64) -> Option<bool> {
+    let alive = || super::super::process_is_alive(pid);
+    if !alive() {
+        return Some(false);
+    }
+    match process_start_ms(pid) {
+        Some(now) => Some(now == start_ms),
+        // It may have ended since.
+        None => (!alive()).then_some(false),
+    }
+}
+
+const START_UNREADABLE: &str = "its start could not be read";
+
 /// A process's command line. On macOS it is read with flodbadd's exact
 /// parse of the kernel's argument area: a program that replaced its command
 /// line with a title (Node, Bun) leaves empty arguments behind the title,
@@ -79,6 +106,56 @@ fn command_line_of(pid: u32, process: &sysinfo::Process) -> Vec<String> {
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect()
     }
+}
+
+/// Where the script a runtime runs as `argv` leads, when it is a link: the
+/// command of a package is one (`/usr/local/bin/<command>`), and the runtime
+/// is given the link's own path. Only the link is read, never what it leads
+/// to, and only for a user's process: the link of a process of the system
+/// account can be in a folder a user may write to, and it is evidence there.
+/// A link on another machine is not read: the process says the path, and a
+/// machine that does not answer would hold every stop.
+#[cfg(unix)]
+pub(super) fn script_file_of(
+    image: Option<&str>,
+    argv: &[String],
+    owner: Owner,
+    disks: &OnceCell<Disks>,
+) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    /// The most links one command goes through.
+    const MOST_LINKS: usize = 4;
+    let tool = image.and_then(image_tool_name)?;
+    let stem = crate::vuln_detector_params::script_runtime_stem(&tool);
+    if owner != Owner::User || !crate::vuln_detector_params::is_script_runtime_basename(stem) {
+        return None;
+    }
+    let mut script = PathBuf::from(script_argument(argv)?);
+    if !script.is_absolute() {
+        return None;
+    }
+    let mut leads_to = None;
+    for _ in 0..MOST_LINKS {
+        let Some(target) = disks.get_or_init(Disks::read).link_at(&script) else {
+            break;
+        };
+        // A relative target starts in the folder of the link.
+        script = script.parent().unwrap_or(Path::new("/")).join(target);
+        leads_to = Some(script.to_string_lossy().into_owned());
+    }
+    leads_to
+}
+
+/// On Windows the command of a package is a script of its own, which gives
+/// the runtime the file's path: there is no link to read.
+#[cfg(target_os = "windows")]
+fn script_file_of(
+    _image: Option<&str>,
+    _argv: &[String],
+    _owner: Owner,
+    _disks: &OnceCell<Disks>,
+) -> Option<String> {
+    None
 }
 
 #[cfg(unix)]
@@ -136,7 +213,7 @@ impl Host for System {
     }
 
     fn table(&self) -> Option<Vec<Row>> {
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().ok()?;
         // Processes only: a thread is no process of its own.
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
@@ -169,7 +246,9 @@ impl Host for System {
         pids.dedup();
         let before: Vec<Option<u64>> = pids.iter().map(|pid| process_start_ms(*pid)).collect();
         let wanted: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
-        let mut system = sysinfo::System::new();
+        let Ok(mut system) = sysinfo::System::new() else {
+            return HashMap::new();
+        };
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&wanted),
             true,
@@ -180,6 +259,7 @@ impl Host for System {
                 .without_tasks(),
         );
         let mut details = HashMap::new();
+        let disks = OnceCell::new();
         for (pid, before) in pids.iter().zip(before) {
             let Some(process) = system
                 .process(Pid::from_u32(*pid))
@@ -188,14 +268,17 @@ impl Host for System {
                 continue;
             };
             let argv = command_line_of(*pid, process);
+            let image = image_of(*pid, process);
+            let owner = owner_of(process);
             let detail = Detail {
                 start_ms: before.unwrap_or(0),
-                image: image_of(*pid, process),
+                script_file: script_file_of(image.as_deref(), &argv, owner, &disks),
+                image,
                 started_as: started_as(process),
                 // An empty command line is one that was not read (rights, a
                 // process that is exiting).
                 argv: (!argv.is_empty()).then_some(argv),
-                owner: owner_of(process),
+                owner,
             };
             // The pid must still be the process that was read: one that
             // ended, or whose pid went to another process meanwhile, gives
@@ -211,8 +294,9 @@ impl Host for System {
         super::super::process_is_alive(pid)
     }
 
+    /// A process whose start cannot be read is not one that ended.
     fn running(&self, pid: u32, start_ms: u64) -> bool {
-        process_start_ms(pid) == Some(start_ms) && super::super::process_is_alive(pid)
+        is_still(pid, start_ms) != Some(false)
     }
 
     fn signal(&self, pid: u32, start_ms: u64, signal: Signal) -> Sent {
@@ -221,7 +305,9 @@ impl Host for System {
 
     fn homes_hold(&self, pids: &[u32], folders: &[String]) -> HashMap<u32, (u64, Option<bool>)> {
         let wanted: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
-        let mut system = sysinfo::System::new();
+        let Ok(mut system) = sysinfo::System::new() else {
+            return HashMap::new();
+        };
         // The account alone: a command line can be made to be waited for.
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&wanted),
@@ -247,6 +333,11 @@ impl Host for System {
     }
 
     #[cfg(any(test, target_os = "windows"))]
+    fn ask_to_close(&self, programs: &[Program], until: Instant) -> HashSet<u32> {
+        super::windows_asked::ask(programs, until, platform::close_program)
+    }
+
+    #[cfg(any(test, target_os = "windows"))]
     fn services(&self) -> Option<&dyn ServiceManager> {
         platform::SERVICES
     }
@@ -258,9 +349,15 @@ impl Host for System {
 
 #[cfg(unix)]
 mod platform {
-    use super::{process_start_ms, Sent, Signal};
+    use super::{is_still, Sent, Signal, START_UNREADABLE};
 
     pub const NO_QUIT_REQUEST: Option<&str> = None;
+
+    /// Not called: this platform has a request to quit.
+    #[cfg(test)]
+    pub fn close_program(_: &super::Program, _: super::Duration) -> bool {
+        false
+    }
     /// No agent brings a service here.
     #[cfg(test)]
     pub const SERVICES: Option<&dyn super::ServiceManager> = None;
@@ -284,10 +381,14 @@ mod platform {
         }
     }
 
-    /// Whether `pid` is still the process that started at `start_ms`, and
-    /// not one that ended and waits to be collected.
-    fn is_the_process(pid: u32, start_ms: u64) -> bool {
-        process_start_ms(pid) == Some(start_ms) && super::super::super::process_is_alive(pid)
+    /// Why nothing is sent: the process is gone, or it cannot be told to be
+    /// the one meant. `None` when it is.
+    fn withheld(pid: u32, start_ms: u64) -> Option<Sent> {
+        match is_still(pid, start_ms) {
+            Some(true) => None,
+            Some(false) => Some(Sent::Gone),
+            None => Some(Sent::Failed(START_UNREADABLE.to_string())),
+        }
     }
 
     /// Checks, then signals by pid: between the two, the process may end
@@ -295,8 +396,8 @@ mod platform {
     /// after every other one, so the window is the time of two system
     /// calls against the turn of the whole pid space.
     fn signal_by_pid(pid: u32, start_ms: u64, signal: Signal) -> Sent {
-        if !is_the_process(pid, start_ms) {
-            return Sent::Gone;
+        if let Some(why) = withheld(pid, start_ms) {
+            return why;
         }
         // SAFETY: plain kill(2).
         sent(unsafe { libc::kill(pid as libc::pid_t, number(signal)) } == 0)
@@ -319,7 +420,9 @@ mod platform {
             };
         }
         let descriptor = descriptor as libc::c_int;
-        let outcome = if is_the_process(pid, start_ms) {
+        let outcome = if let Some(why) = withheld(pid, start_ms) {
+            why
+        } else {
             // SAFETY: the descriptor is the one opened above; no signal
             // information is passed.
             let rc = unsafe {
@@ -332,8 +435,6 @@ mod platform {
                 )
             };
             sent(rc == 0)
-        } else {
-            Sent::Gone
         };
         // SAFETY: the descriptor was opened above and is not used again.
         unsafe { libc::close(descriptor) };
@@ -360,12 +461,13 @@ mod platform {
 
     pub const SERVICES: Option<&dyn ServiceManager> = Some(&Manager);
 
-    /// The helper is a service in session 0. A window message does not
-    /// cross sessions, a console event would reach every program that
-    /// shares the console, and neither is a request a program must honour:
-    /// the process is terminated.
+    /// A console event would reach every program that shares the console, so
+    /// a program without a window is terminated. One that has a window is
+    /// asked to close it (`close_program`).
     pub const NO_QUIT_REQUEST: Option<&str> =
-        Some("terminated: no request to quit reaches a program of a user session from a service");
+        Some("terminated: it has no window that could be asked to close");
+
+    pub use super::super::windows_asked::in_session::close_program;
 
     pub fn signal(pid: u32, start_ms: u64, signal: Signal) -> Sent {
         if signal == Signal::Quit {
@@ -390,10 +492,12 @@ mod platform {
             // While the handle is open the pid is not handed out again: the
             // start read by pid now is that of the process the handle names.
             let mut code: u32 = 0;
-            let outcome = if process_start_ms(pid) != Some(start_ms)
-                || (GetExitCodeProcess(handle, &mut code).is_ok() && code != STILL_ACTIVE)
-            {
+            let has_ended = GetExitCodeProcess(handle, &mut code).is_ok() && code != STILL_ACTIVE;
+            let start = process_start_ms(pid);
+            let outcome = if has_ended || start.is_some_and(|now| now != start_ms) {
                 Sent::Gone
+            } else if start.is_none() {
+                Sent::Failed(super::START_UNREADABLE.to_string())
             } else {
                 match TerminateProcess(handle, 137) {
                     Ok(()) => Sent::Delivered,

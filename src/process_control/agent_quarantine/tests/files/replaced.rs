@@ -105,3 +105,62 @@ fn a_new_file_with_the_lock_of_two_agents_is_released_with_the_last() {
         }
     }
 }
+
+/// An earlier entry of a path led to the file that is there now, which has an
+/// entry of its own: the release of an agent by the one leaves the file locked
+/// for whom the other names, and the last release opens it. A release of
+/// everything needs no order among them, nor a ledger that can be written.
+#[test]
+fn a_file_with_two_entries_stays_locked_for_whom_either_names() {
+    for second_first in [false, true] {
+        for way in ["revert", "upkeep", "revert all", "revert all, not written"] {
+            let about = format!("{way}, the second entry first: {second_first}");
+            let machine = Machine::new();
+            let program = machine.version("1.0.0");
+            machine.apply();
+            let changed = machine.ledger().change(|ledger| {
+                let mut second = ledger.entries[0].clone();
+                second.key = ledger.releases.next();
+                second.holders[0].agent = "other".to_string();
+                second.holders[0].confirmed_at += 100 * HOUR;
+                ledger.entries.insert(usize::from(!second_first), second);
+            });
+            changed.unwrap().written.unwrap();
+            let report = match way {
+                "revert" => machine.revert(),
+                "upkeep" => {
+                    machine.now.set(START + 100 * HOUR);
+                    machine.upkeep()
+                }
+                "revert all" => machine.revert_all(),
+                _ => {
+                    let mut setting = machine.setting();
+                    let is_full =
+                        |at: &str| (at == "write").then(|| std::io::ErrorKind::StorageFull.into());
+                    setting.ledger = setting.ledger.with(&Default::default(), is_full);
+                    setting.with(&AtomicBool::new(false), &|_| {}, |context| {
+                        run(&everything(), context)
+                    })
+                }
+            };
+            if way.starts_with("revert all") {
+                assert_eq!(mode(&program), 0o755, "{about}: {report:?}");
+                continue;
+            }
+            assert_eq!(start(&program), DENIED, "{about}: {report:?}");
+            assert!(report.files.is_empty(), "{about}: {report:?}");
+            assert_eq!(
+                report.detail, "a file of qtool stays locked for other, which was not released",
+                "{about}"
+            );
+            let left = machine.ledger().read().0.entries;
+            assert_eq!(left.len(), 1, "{about}: {left:?}");
+            assert_eq!(left[0].agents(), ["other"], "{about}");
+            let mut last = machine.request(AgentQuarantineAction::Revert);
+            last.agents = list(&["other"]);
+            let report = machine.with(|context| run(&last, context));
+            assert_eq!(mode(&program), 0o755, "{about}: {report:?}");
+            assert_eq!(machine.ledger().read().0.entries, [], "{about}");
+        }
+    }
+}

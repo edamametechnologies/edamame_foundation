@@ -14,7 +14,7 @@ use crate::runner_cli::run_cli;
 use anyhow::Result;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
-    any(feature = "packetcapture", feature = "fim")
+    feature = "fim"
 ))]
 use base64::{engine::general_purpose, Engine as _};
 use flodbadd::broadcast::scan_hosts_broadcast;
@@ -36,6 +36,11 @@ use flodbadd::fim::{FimMode, FimWatcher};
 use flodbadd::interface::*;
 use flodbadd::ip::*;
 use flodbadd::mdns::mdns_flush;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+use flodbadd::name_lookup::NameLookup;
 use flodbadd::neighbors::scan_neighbors;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -120,6 +125,25 @@ where
     .map_err(|e| join_error(order, e))
 }
 
+/// [`run_blocking`] for an order that reads or walks the user's files below
+/// `place` (empty for more than one), which may lie on a disk that does not
+/// answer: past [`HELPER_COLLECTION_LIMIT`](crate::agent_transcripts::time_limit::HELPER_COLLECTION_LIMIT)
+/// the order is answered with an error, before its caller stops waiting. The
+/// caller then knows nothing of these files; it is not told there are none.
+async fn run_reading<T, F>(order: &'static str, place: &str, work: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    use crate::agent_transcripts::time_limit::{within, HELPER_COLLECTION_LIMIT};
+    within(order, place, HELPER_COLLECTION_LIMIT, move || {
+        #[cfg(test)]
+        blocking_probe::enter(order);
+        work()
+    })
+    .await
+}
+
 /// The error of a blocking task (or of an order's own task) that did not
 /// return: `"<label> task panicked"` for a panic, without the panic's
 /// message (it can quote a path under the user's home; the panic hook
@@ -134,17 +158,37 @@ fn join_error(label: &str, error: tokio::task::JoinError) -> anyhow::Error {
 
 /// Test hook in [`run_blocking`] and at a few named points: an armed point
 /// counts its entries and sleeps on entry (stands in for an order's blocking
-/// work, so a test can tell whether that work holds an async worker), or
-/// panics (a failure at that point).
+/// work), waits until a timer task ticked (so a test can tell whether that
+/// work holds the async worker the timer runs on), or panics (a failure at
+/// that point).
 #[cfg(test)]
 pub(crate) mod blocking_probe {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use undeadlock::CustomDashMap;
 
     /// (sleep on entry, entries, panic on entry)
     type Probe = (Duration, Arc<AtomicU32>, bool);
+
+    /// The ticks of a timer task, and whether it ticked while the blocking
+    /// work ran.
+    #[derive(Clone, Default)]
+    pub(crate) struct Timer {
+        pub(crate) ticks: Arc<AtomicU64>,
+        pub(crate) ran: Arc<AtomicBool>,
+    }
+
+    static TIMERS: LazyLock<CustomDashMap<&'static str, (Timer, Duration)>> =
+        LazyLock::new(|| CustomDashMap::new("helper_blocking_probe_timers"));
+
+    /// The work of `order` ends once `timer` ticked three times, or after
+    /// `limit`: on another thread than the timer's worker it sees the ticks,
+    /// however slow the machine is; on that worker there are none to see.
+    pub(crate) fn arm_until_timer(order: &'static str, timer: Timer, limit: Duration) {
+        TIMERS.insert(order, (timer, limit));
+        arm(order, Duration::ZERO);
+    }
 
     static PROBES: LazyLock<CustomDashMap<&'static str, Probe>> =
         LazyLock::new(|| CustomDashMap::new("helper_blocking_probes"));
@@ -161,6 +205,7 @@ pub(crate) mod blocking_probe {
 
     pub(crate) fn disarm(order: &'static str) {
         PROBES.remove(order);
+        TIMERS.remove(order);
     }
 
     pub(crate) fn entered(order: &'static str) -> u32 {
@@ -180,16 +225,26 @@ pub(crate) mod blocking_probe {
                 panic!("blocking probe {} armed to panic", order);
             }
             std::thread::sleep(delay);
+            let timer = TIMERS.get(order).map(|entry| entry.value().clone());
+            if let Some((timer, limit)) = timer {
+                let (from, entered) = (timer.ticks.load(Ordering::SeqCst), Instant::now());
+                while timer.ticks.load(Ordering::SeqCst) < from + 3 {
+                    if entered.elapsed() > limit {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                timer.ran.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
 
-/// bincode, then base64: the envelope the session and file-event orders
-/// carry over the string-only channel. Returns the encoded text and the
-/// bincode length.
+/// bincode, then base64: the envelope the file-event order carries over the
+/// string-only channel. Returns the encoded text and the bincode length.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
-    any(feature = "packetcapture", feature = "fim")
+    feature = "fim"
 ))]
 fn encode_bincode_base64<T: serde::Serialize>(
     value: &T,
@@ -310,7 +365,7 @@ pub async fn utility_helper_flags() -> Result<String> {
 /// Which helper process is answering. `instance_id` is new in every process,
 /// so the core can tell a restarted helper from the one it configured even
 /// when the restart fell between two of its availability checks: the 2.0.7
-/// PKG upgrade on fmba-3 started the helper three times in 21 s, the app
+/// PKG upgrade on lab-mac started the helper three times in 21 s, the app
 /// never saw it unavailable, and the file monitor it had started was gone.
 /// State the core pushes (capture, its policy, the file monitor) lives in
 /// this process only; the core re-applies it when the id changes. Helpers
@@ -485,6 +540,18 @@ pub async fn utility_is_capturing() -> Result<String> {
     Ok(result)
 }
 
+/// What the capture runs on and what of it ended, with the cause and the time
+/// (`flodbadd::capture_end::CaptureRun`), as JSON. Answered from memory, as
+/// `is_capturing`.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+pub async fn utility_get_capture_run() -> Result<String> {
+    let run = CAPTURE.read().await.capture_run().await;
+    Ok(serde_json::to_string(&run)?)
+}
+
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
@@ -599,17 +666,24 @@ pub async fn utility_compare_custom_whitelists(
     Ok(diff_percentage)
 }
 
+/// The custom blacklists of the helper's capture; an empty text drops them.
+/// An error when they do not load. Helpers before 2.4.3 answered that they
+/// had taken them either way.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
 ))]
 pub async fn utility_set_custom_blacklists(blacklist_json: &str) -> Result<String> {
-    let _ = CAPTURE
+    let loaded = CAPTURE
         .write()
         .await
         .set_custom_blacklists(blacklist_json)
         .await;
-    Ok("".to_string())
+    match loaded {
+        Ok(()) => Ok("".to_string()),
+        // flodbadd logged why; it now matches the published lists.
+        Err(e) => logged_order_error(&format!("set_custom_blacklists: {}", e)),
+    }
 }
 
 #[cfg(all(
@@ -647,11 +721,47 @@ pub async fn utility_get_filter() -> Result<String> {
     Ok(json_filter)
 }
 
+/// Who the helper's capture asks for the names of network addresses
+/// (`flodbadd::name_lookup::NameLookup`: `public`, `system` or `none`), sent
+/// by the app's core before it starts the capture here and whenever the
+/// setting changes. In force at once, also while the capture runs, and kept
+/// until the helper restarts: the core keeps the setting. Anything else is
+/// refused and changes nothing. Helpers before 2.4.3 do not know this order:
+/// they ask the three public services.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
 ))]
-pub async fn utility_get_sessions(incremental: bool) -> Result<String> {
+pub async fn utility_set_name_lookup(lookup: &str) -> Result<String> {
+    let lookup = lookup
+        .parse::<NameLookup>()
+        .map_err(|e| anyhow::anyhow!("set_name_lookup: {}", e))?;
+    CAPTURE.read().await.set_name_lookup(lookup);
+    Ok("".to_string())
+}
+
+/// The setting the helper's capture holds and, for `system`, the computer's
+/// resolvers as they read now or why they cannot be read: a
+/// `flodbadd::name_lookup::NameLookupStatus` as JSON. Read outside the
+/// capture's lock: the system may take seconds to answer.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+pub async fn utility_get_name_lookup() -> Result<String> {
+    let lookup = CAPTURE.read().await.name_lookup();
+    let status = flodbadd::resolver::name_lookup_status(lookup).await;
+    serde_json::to_string(&status)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize the name lookup status: {}", e))
+}
+
+/// `reader`: the version tag the application asked with, empty from one before
+/// the tag ([`crate::session_payload`]).
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+pub async fn utility_get_sessions(incremental: bool, reader: &str) -> Result<String> {
     let start = Instant::now();
     info!("Starting get_sessions (incremental: {})", incremental);
     let sessions = CAPTURE.read().await.get_sessions(incremental).await;
@@ -660,21 +770,12 @@ pub async fn utility_get_sessions(incremental: bool) -> Result<String> {
     // Use bincode for efficient binary serialization (5-10x smaller/faster than JSON)
     // Then base64 encode for transport over the string-based protobuf channel.
     // Both passes over every returned session run on the blocking pool.
+    let reader = reader.to_string();
     let encoded = run_blocking("get_sessions", move || {
-        let bincode_sessions =
-            bincode::serde::encode_to_vec(&sessions, bincode::config::standard())?;
-        let bincode_len = bincode_sessions.len();
-        let bincode_elapsed_ms = start.elapsed().as_millis();
-        let encoded = general_purpose::STANDARD.encode(&bincode_sessions);
-        Ok::<_, bincode::error::EncodeError>((
-            encoded,
-            bincode_len,
-            bincode_elapsed_ms,
-            start.elapsed().as_millis(),
-        ))
+        crate::session_payload::encode_sessions(&sessions, &reader)
     })
     .await?;
-    let (encoded, bincode_len, bincode_elapsed_ms, base64_elapsed_ms) = match encoded {
+    let (encoded, bincode_len) = match encoded {
         Ok(encoded) => encoded,
         Err(e) => {
             error!("Error serializing sessions to bincode: {}", e);
@@ -685,14 +786,13 @@ pub async fn utility_get_sessions(incremental: bool) -> Result<String> {
         }
     };
     info!(
-        "Returning {} sessions, incremental: {}, size: {} bytes (bincode: {} bytes, fetch: {}ms, bincode: {}ms, base64: {}ms)",
+        "Returning {} sessions, incremental: {}, size: {} bytes (bincode: {} bytes, fetch: {}ms, encoded: {}ms)",
         session_count,
         incremental,
         encoded.len(),
         bincode_len,
         fetch_elapsed_ms,
-        bincode_elapsed_ms,
-        base64_elapsed_ms
+        start.elapsed().as_millis()
     );
     Ok(encoded)
 }
@@ -732,11 +832,12 @@ pub async fn utility_get_whitelist_conformance() -> Result<String> {
     Ok(conformance)
 }
 
+/// `reader`: as for [`utility_get_sessions`].
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
 ))]
-pub async fn utility_get_whitelist_exceptions(incremental: bool) -> Result<String> {
+pub async fn utility_get_whitelist_exceptions(incremental: bool, reader: &str) -> Result<String> {
     let exceptions = CAPTURE
         .read()
         .await
@@ -744,8 +845,9 @@ pub async fn utility_get_whitelist_exceptions(incremental: bool) -> Result<Strin
         .await;
     let exception_count = exceptions.len();
     // Use bincode for efficient binary serialization, on the blocking pool
+    let reader = reader.to_string();
     let encoded = match run_blocking("get_whitelist_exceptions", move || {
-        encode_bincode_base64(&exceptions)
+        crate::session_payload::encode_sessions(&exceptions, &reader)
     })
     .await?
     {
@@ -1111,6 +1213,36 @@ pub async fn utility_collect_agent_transcripts(
     .await
 }
 
+/// The folders one agent used, from its records under the user's home, for an
+/// application that may not read them. `arg1` is the agent type, `arg2` a
+/// JSON object with `home` (required, the user's real home). Answers with an
+/// `agent_folders::AgentFolderReading`. The first readings after a start may
+/// each stop before the end of the records (`complete` is false): the next
+/// order goes on from there.
+pub async fn utility_collect_agent_folders(agent_type: &str, args_json: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        home: String,
+    }
+
+    let args: Args = serde_json::from_str(args_json)
+        .map_err(|e| anyhow::anyhow!("Failed to parse collect_agent_folders args: {}", e))?;
+    let (agent, home) = (agent_type.to_string(), args.home.clone());
+    crate::agent_transcripts::time_limit::within(
+        // Apart from the collection of the same agent's transcripts.
+        &format!("{agent_type}/folders"),
+        &args.home,
+        crate::agent_transcripts::time_limit::HELPER_COLLECTION_LIMIT,
+        move || {
+            let home_path = require_caller_home(&home, "collect_agent_folders")?;
+            let reading = crate::agent_folders::read_agent_folders(&agent, &home_path)?;
+            serde_json::to_string(&reading)
+                .map_err(|e| anyhow::anyhow!("Failed to serialize the folders of an agent: {}", e))
+        },
+    )
+    .await
+}
+
 /// Which of the given agent types have a detected headless CLI on this host.
 /// `arg1` is a JSON array of agent types; `arg2` is a JSON object with `home`
 /// (the user's real home, so user-level install locations are probed even
@@ -1333,13 +1465,14 @@ pub async fn utility_collect_agent_visibility(_domain: &str, args_json: &str) ->
     let args: Args = serde_json::from_str(args_json)
         .map_err(|e| anyhow::anyhow!("Failed to parse collect_agent_visibility args: {}", e))?;
     // Configuration file reads and walks under the user's home.
-    run_blocking("collect_agent_visibility", move || {
+    let home = args.home.clone();
+    run_reading("collect_agent_visibility", &home, move || {
         let home_path = require_caller_home(&args.home, "collect_agent_visibility")?;
         let bundle = crate::agent_visibility::build_visibility_bundle(&home_path);
         serde_json::to_string(&bundle)
             .map_err(|e| anyhow::anyhow!("Failed to serialize visibility bundle: {}", e))
     })
-    .await?
+    .await
 }
 
 /// Read a single instruction artifact body (skill / command / rule) on demand,
@@ -1368,7 +1501,8 @@ pub async fn utility_read_instruction_content(tier: &str, args_json: &str) -> Re
 
     let tier = tier.to_string();
     // A file read under the user's home.
-    run_blocking("read_instruction_content", move || {
+    let path = args.path.clone();
+    run_reading("read_instruction_content", &path, move || {
         let home_path = require_caller_home(&args.home, "read_instruction_content")?;
         let result = crate::agent_visibility::read_instruction_content(
             std::path::Path::new(&args.path),
@@ -1378,7 +1512,54 @@ pub async fn utility_read_instruction_content(tier: &str, args_json: &str) -> Re
         serde_json::to_string(&result)
             .map_err(|e| anyhow::anyhow!("Failed to serialize instruction content result: {}", e))
     })
-    .await?
+    .await
+}
+
+/// The hosts the instruction files of a session's project name. `arg1` is
+/// `{"project": "...", "home": "...", "session_started_at": "..."}`; returns a
+/// `project_instructions::ProjectInstructionHosts` as JSON. The guards (inside
+/// the home, inside the project, unchanged since the session started) live in
+/// the shared function; no text of a file is returned.
+pub async fn utility_project_instruction_hosts(arg1: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        project: String,
+        home: String,
+        session_started_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let args: Args = serde_json::from_str(arg1)
+        .map_err(|e| anyhow::anyhow!("Failed to parse project_instruction_hosts args: {}", e))?;
+    // A walk of the project's instruction directories.
+    let project = args.project.clone();
+    run_reading("project_instruction_hosts", &project, move || {
+        let home_path = require_caller_home(&args.home, "project_instruction_hosts")?;
+        let found = crate::project_instructions::project_instruction_hosts(
+            std::path::Path::new(&args.project),
+            &home_path,
+            args.session_started_at,
+        );
+        serde_json::to_string(&found)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize project instruction hosts: {}", e))
+    })
+    .await
+}
+
+/// The user of an account quits the application: an update that is installed
+/// afterwards does not open it ([`crate::app_return`]). `home` is the
+/// account's home, required (`require_caller_home`: it says whose application
+/// it is). Helpers before 2.4.3 do not know this order, and open nothing.
+#[cfg(target_os = "macos")]
+pub async fn utility_note_user_quit(home: &str) -> Result<String> {
+    let home = home.to_string();
+    let home = run_blocking("note_user_quit", move || {
+        require_caller_home(&home, "note_user_quit")
+    })
+    .await??;
+    crate::app_return::note_user_quit(&home)
+        .await
+        .map_err(|e| anyhow::anyhow!("note_user_quit: {}", e))?;
+    Ok("".to_string())
 }
 
 /// Operator hard kill (L2 thin delegate). `arg1` is `{"pid": u32,
@@ -1498,13 +1679,13 @@ pub async fn utility_collect_workspace_inventory(
         .map_err(|e| anyhow::anyhow!("Failed to parse collect_workspace_inventory args: {}", e))?;
 
     // Walks of each workspace root's instruction directories.
-    run_blocking("collect_workspace_inventory", move || {
+    run_reading("collect_workspace_inventory", "", move || {
         let inventories =
             crate::agent_visibility::collect_workspace_inventories(&args.source_paths);
         serde_json::to_string(&inventories)
             .map_err(|e| anyhow::anyhow!("Failed to serialize workspace inventories: {}", e))
     })
-    .await?
+    .await
 }
 
 /// Confirm which observed instruction paths are absent on disk (a `NotFound`
@@ -1533,12 +1714,12 @@ pub async fn utility_confirm_absent_instruction_paths(
     })?;
 
     // A stat per candidate path (a drive or network folder can be slow).
-    run_blocking("confirm_absent_instruction_paths", move || {
+    run_reading("confirm_absent_instruction_paths", "", move || {
         let absent = crate::agent_visibility::confirm_absent_instruction_paths(&args.paths);
         serde_json::to_string(&absent)
             .map_err(|e| anyhow::anyhow!("Failed to serialize absent instruction paths: {}", e))
     })
-    .await?
+    .await
 }
 
 #[cfg(all(
@@ -2042,6 +2223,10 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
     // deferred lookups, the ETW access record's bound); a status without it
     // comes from an older helper. `writer_outcomes`: how the lookups of the
     // sensitive writes ended (`flodbadd::fim::FimWriterOutcomes`).
+    // `sensor_loss_reports`: how often the kernel sensor behind the writers
+    // reported lost events (`flodbadd::fim::sensor_loss_reports`), and
+    // `generic_opens_not_graded`: the process opens the Windows stream left
+    // out for their spelling (`flodbadd::l7_etw::generic_opens_not_graded`).
     // `own_check_files_excluded`: the probe
     // files of this product's own checks the store kept out
     // (`FimEventStore::exclude_own_check_files`). `own_check_adoption`:
@@ -2062,6 +2247,8 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "delivery": delivery,
                 "attribution": flodbadd::fim::attribution_counters(),
                 "writer_outcomes": flodbadd::fim::writer_outcomes(),
+                "sensor_loss_reports": flodbadd::fim::sensor_loss_reports(),
+                "generic_opens_not_graded": flodbadd::l7_etw::generic_opens_not_graded(),
                 "own_check_files_excluded": store.own_check_files_excluded(),
                 "own_check_adoption": own_check_adoption,
             }),
@@ -2073,6 +2260,8 @@ pub async fn utility_get_file_monitor_status() -> Result<String> {
                 "delivery": null,
                 "attribution": null,
                 "writer_outcomes": null,
+                "sensor_loss_reports": null,
+                "generic_opens_not_graded": null,
                 "own_check_files_excluded": null,
                 "own_check_adoption": own_check_adoption,
             }),
@@ -2121,6 +2310,20 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
 
+    /// `get_capture_run` answers what the core reads: here a capture that was
+    /// never started, with nothing running and nothing ended.
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux", target_os = "windows"),
+        feature = "packetcapture"
+    ))]
+    #[tokio::test]
+    async fn the_capture_run_is_answered_as_the_core_reads_it() {
+        let answer = utility_get_capture_run().await.expect("an answer");
+        let run: flodbadd::capture_end::CaptureRun =
+            serde_json::from_str(&answer).expect("the capture's own type");
+        assert_eq!(run, flodbadd::capture_end::CaptureRun::default());
+    }
+
     /// The error reports a capture order that failed makes: none when the
     /// capture logged the cause itself, one otherwise. The answer reads the
     /// same either way, as before the two were told apart.
@@ -2144,6 +2347,9 @@ mod tests {
             }
         }
 
+        // A second one alive: tracing then asks each subscriber about a line
+        // that another thread reaches first, not that thread alone.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let message = "Capture task(s) failed to start after 53ms (tasks=0).";
         for (error, reports) in [
             (
@@ -2379,6 +2585,23 @@ mod tests {
             refused_home(std::path::Path::new(&windows), "collect_agent_visibility");
             refused_home(std::path::Path::new(r"C:\"), "collect_agent_visibility");
         }
+    }
+
+    /// The reader sits behind the same check: no home, no reading.
+    #[tokio::test]
+    async fn the_folders_of_a_home_that_is_no_accounts_are_not_read() {
+        let made = tempfile::tempdir().unwrap();
+        let args = |home: &str| serde_json::json!({ "home": home }).to_string();
+        for home in ["", &made.path().to_string_lossy()] {
+            let refused = utility_collect_agent_folders("claude_code", &args(home))
+                .await
+                .expect_err("not an account's home")
+                .to_string();
+            assert!(refused.starts_with("collect_agent_folders"), "{refused}");
+        }
+        assert!(utility_collect_agent_folders("claude_code", "{}")
+            .await
+            .is_err());
     }
 
     /// The home of root or of a system account is refused.
@@ -2656,57 +2879,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The longest time a 10 ms timer task went without running, on a fresh
-    /// runtime with one async worker, while `handler` ran as a task on that
-    /// worker; and the handler's output.
-    fn longest_timer_gap_while<Fut>(handler: Fut) -> (Duration, Fut::Output)
+    /// Runs `handler` on a fresh runtime with one async worker, beside a
+    /// 10 ms timer task: whether the timer ran on while the probe of `order`
+    /// stood in for its blocking work, how often that probe was entered, and
+    /// the handler's output. The work waits for the timer, up to `limit`: no
+    /// bound on how long a busy machine leaves the worker without a turn.
+    fn timer_ran_during<Fut>(
+        order: &'static str,
+        limit: Duration,
+        handler: Fut,
+    ) -> (bool, u32, Fut::Output)
     where
         Fut: std::future::Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::Ordering;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .expect("runtime");
-        let base = std::time::Instant::now();
-        let ms = move || u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let last_tick = Arc::new(AtomicU64::new(ms()));
-        let longest_gap = Arc::new(AtomicU64::new(0));
-        let ticks = Arc::new(AtomicU64::new(0));
-        {
-            let (last_tick, longest_gap, ticks) =
-                (last_tick.clone(), longest_gap.clone(), ticks.clone());
-            rt.spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    let now = ms();
-                    let previous = last_tick.swap(now, Ordering::SeqCst);
-                    longest_gap.fetch_max(now.saturating_sub(previous), Ordering::SeqCst);
-                    ticks.fetch_add(1, Ordering::SeqCst);
-                }
-            });
-        }
-        // The timer runs before the handler starts.
-        let warm_up = std::time::Instant::now();
-        while ticks.load(Ordering::SeqCst) < 3 {
-            assert!(
-                warm_up.elapsed() < Duration::from_secs(10),
-                "the timer task never ran"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        longest_gap.store(0, Ordering::SeqCst);
+        let timer = blocking_probe::Timer::default();
+        let ticks = timer.ticks.clone();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        blocking_probe::arm_until_timer(order, timer.clone(), limit);
         // Spawned, so it runs on the worker: `block_on` polls its own future
         // on this thread.
         let output = rt.block_on(async move { tokio::spawn(handler).await.expect("handler task") });
-        // A gap still open when the handler ended counts too.
-        let open = ms().saturating_sub(last_tick.load(Ordering::SeqCst));
-        let longest = longest_gap.load(Ordering::SeqCst).max(open);
+        let entered = blocking_probe::entered(order);
+        blocking_probe::disarm(order);
         rt.shutdown_timeout(Duration::from_secs(5));
-        (Duration::from_millis(longest), output)
+        (timer.ran.load(Ordering::SeqCst), entered, output)
     }
+
+    /// Far more than a busy machine takes for three ticks.
+    const TIMER_LIMIT: Duration = Duration::from_secs(30);
 
     type BoxedOrder = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>;
 
@@ -2733,22 +2945,19 @@ mod tests {
 
     /// The polled orders and the agent-surface reads do their blocking work
     /// on the blocking pool. On a runtime with one async worker, each order
-    /// runs while a timer task ticks; the probe in `run_blocking` stands in
-    /// for the order's blocking work with a sleep. Work that held the worker
-    /// would hold the timer back by the whole sleep; the control shows the
+    /// runs beside a timer task; the probe in `run_blocking` stands in for
+    /// the order's blocking work and waits for the timer. Work that held the
+    /// worker would wait for a timer that cannot run; the control shows the
     /// measure sees that.
     #[test]
     #[serial_test::serial(fim_watcher, launch_read_slot)]
     fn orders_do_their_blocking_work_off_the_async_worker() {
-        const WORK: Duration = Duration::from_millis(600);
-        const BOUND: Duration = Duration::from_millis(300);
-
-        let (gap, ()) = longest_timer_gap_while(async { std::thread::sleep(WORK) });
-        assert!(
-            gap >= Duration::from_millis(500),
-            "the measure did not see a held worker: {:?}",
-            gap
-        );
+        const HELD: &str = "work_on_the_async_worker";
+        let (ran, entered, ()) = timer_ran_during(HELD, Duration::from_millis(500), async {
+            blocking_probe::enter(HELD)
+        });
+        assert_eq!(entered, 1);
+        assert!(!ran, "the measure did not see a held worker");
 
         let home =
             std::env::temp_dir().join(format!("edamame_blocking_orders_{}", std::process::id()));
@@ -2819,13 +3028,38 @@ mod tests {
             ),
         ];
         cases.extend(fim_order_cases());
+        let of_the_home = serde_json::json!({
+            "home": home_text,
+            "project": home_text,
+            "session_started_at": "2026-01-01T00:00:00Z",
+        })
+        .to_string();
+        let visibility = of_the_home.clone();
+        cases.push((
+            "collect_agent_visibility",
+            Box::pin(async move { utility_collect_agent_visibility("", &visibility).await }),
+        ));
+        cases.push((
+            "project_instruction_hosts",
+            Box::pin(async move { utility_project_instruction_hosts(&of_the_home).await }),
+        ));
+        cases.push((
+            "collect_workspace_inventory",
+            Box::pin(async {
+                utility_collect_workspace_inventory("", r#"{"source_paths":[]}"#).await
+            }),
+        ));
+        // They ask for the test's home, which is no account's.
+        let refused_orders = [
+            "agent_quarantine",
+            "read_instruction_content",
+            "collect_agent_visibility",
+            "project_instruction_hosts",
+        ];
 
         for (order, handler) in cases {
-            blocking_probe::arm(order, WORK);
-            let (gap, output) = longest_timer_gap_while(handler);
-            let entered = blocking_probe::entered(order);
-            blocking_probe::disarm(order);
-            if ["agent_quarantine", "read_instruction_content"].contains(&order) {
+            let (ran, entered, output) = timer_ran_during(order, TIMER_LIMIT, handler);
+            if refused_orders.contains(&order) {
                 // A directory a test makes is no account's home: the home
                 // check, which reads the user database, refuses it from the
                 // blocking pool.
@@ -2845,11 +3079,18 @@ mod tests {
                 "{} did not run its work through run_blocking",
                 order
             );
+            assert!(ran, "{} held the async worker", order);
+        }
+        for order in [
+            "collect_agent_visibility",
+            "collect_workspace_inventory",
+            "confirm_absent_instruction_paths",
+            "project_instruction_hosts",
+            "read_instruction_content",
+        ] {
             assert!(
-                gap < BOUND,
-                "{} held the async worker: the timer waited {:?}",
-                order,
-                gap
+                crate::agent_transcripts::time_limit::LIMITED.contains_key(order),
+                "{order} waits without a limit for the disk"
             );
         }
 
@@ -3005,6 +3246,8 @@ mod tests {
                 "delivery": null,
                 "attribution": null,
                 "writer_outcomes": null,
+                "sensor_loss_reports": null,
+                "generic_opens_not_graded": null,
                 "own_check_files_excluded": null,
             })
         );
@@ -3038,10 +3281,10 @@ mod tests {
             .map(|watcher| watcher.watch_paths().to_vec())
     }
 
-    /// Wait, up to 2 s, until the probe of `order` was entered `n` times.
+    /// Wait, up to 30 s, until the probe of `order` was entered `n` times.
     #[cfg(feature = "fim")]
     async fn wait_for_probe(order: &'static str, n: u32) -> bool {
-        for _ in 0..400 {
+        for _ in 0..6_000 {
             if blocking_probe::entered(order) >= n {
                 return true;
             }
@@ -3281,8 +3524,8 @@ mod tests {
 
     /// The attribution backfill, the call `get_file_events` spends its time
     /// in, runs off the async worker: with a watcher stored, the order runs
-    /// while a timer task ticks, and the probe in the backfill seam stands
-    /// in for the backfill's probes.
+    /// beside a timer task, and the probe in the backfill seam stands in for
+    /// the backfill's probes.
     #[cfg(feature = "fim")]
     #[test]
     #[serial_test::serial(fim_watcher)]
@@ -3296,21 +3539,16 @@ mod tests {
         .expect("watcher on a temp dir");
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async { *FIM_WATCHER.write().await = Some(watcher) });
-        blocking_probe::arm(SEAM, Duration::from_millis(600));
-        let (gap, out) = longest_timer_gap_while(async { utility_get_file_events(true).await });
-        let entered = blocking_probe::entered(SEAM);
-        blocking_probe::disarm(SEAM);
+        let (ran, entered, out) = timer_ran_during(SEAM, TIMER_LIMIT, async {
+            utility_get_file_events(true).await
+        });
         if let Some(watcher) = rt.block_on(async { FIM_WATCHER.write().await.take() }) {
             watcher.stop();
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(out.is_ok(), "{:?}", out.err());
         assert_eq!(entered, 1, "the backfill did not run");
-        assert!(
-            gap < Duration::from_millis(300),
-            "the backfill held the async worker: {:?}",
-            gap
-        );
+        assert!(ran, "the backfill held the async worker");
     }
 
     /// The status read holds no FIM_WATCHER guard while its work runs on the
@@ -3338,6 +3576,45 @@ mod tests {
 
     /// A panic in an order's blocking work answers that the task panicked,
     /// without the panic's message (it can quote a path under a home).
+    /// The helper's capture asks who the core said, and what is not one of
+    /// the three values changes nothing.
+    #[cfg(feature = "packetcapture")]
+    #[tokio::test]
+    async fn the_name_lookup_order_is_kept_and_read_back() {
+        use flodbadd::name_lookup::NameLookupStatus;
+        let read = || async {
+            let answer = utility_get_name_lookup().await.expect("a status");
+            serde_json::from_str::<NameLookupStatus>(&answer)
+                .expect("the shared shape")
+                .lookup
+        };
+        assert_eq!(read().await, NameLookup::Public, "the default");
+        for lookup in [NameLookup::None, NameLookup::System] {
+            utility_set_name_lookup(lookup.as_str()).await.unwrap();
+            assert_eq!(read().await, lookup);
+            for wrong in ["", "off"] {
+                assert!(utility_set_name_lookup(wrong).await.is_err(), "{wrong:?}");
+                assert_eq!(read().await, lookup, "nothing changed");
+            }
+        }
+        utility_set_name_lookup("public").await.unwrap();
+        assert_eq!(read().await, NameLookup::Public);
+    }
+
+    /// Custom blacklists that do not load are an error of the order: the
+    /// application keeps what it was told was taken.
+    #[cfg(feature = "packetcapture")]
+    #[tokio::test]
+    async fn blacklists_that_do_not_load_are_an_error_of_the_order() {
+        let lists = r#"{"date":"d","signature":"s","blacklists":[]}"#;
+        assert!(utility_set_custom_blacklists(lists).await.is_ok());
+        for wrong in ["not json", "{}"] {
+            let refused = utility_set_custom_blacklists(wrong).await;
+            assert!(refused.is_err(), "{wrong:?}");
+        }
+        assert!(utility_set_custom_blacklists("").await.is_ok());
+    }
+
     #[tokio::test]
     async fn a_panic_in_the_blocking_work_does_not_reach_the_reply() {
         let err = run_blocking("panicking_order", || -> () {
@@ -3359,13 +3636,10 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let args =
             serde_json::json!({"prompt": "unused", "home": home.to_string_lossy()}).to_string();
-        blocking_probe::arm(ORDER, Duration::from_millis(600));
         // An agent type with no CLI: nothing is run.
-        let (gap, out) = longest_timer_gap_while(async move {
+        let (ran, entered, out) = timer_ran_during(ORDER, TIMER_LIMIT, async move {
             utility_run_agent_cli_insight("no_such_agent", &args).await
         });
-        let entered = blocking_probe::entered(ORDER);
-        blocking_probe::disarm(ORDER);
         let refused = block_on_fresh_runtime(utility_run_agent_cli_insight(
             "no_such_agent",
             r#"{"prompt": "unused", "home": ""}"#,
@@ -3382,7 +3656,7 @@ mod tests {
             out
         );
         assert_eq!(entered, 1);
-        assert!(gap < Duration::from_millis(300), "{:?}", gap);
+        assert!(ran, "the order held the async worker");
         let refused = refused.unwrap_err().to_string();
         assert!(
             refused.starts_with("run_agent_cli_insight: caller supplied no home directory"),

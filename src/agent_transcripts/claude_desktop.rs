@@ -96,7 +96,10 @@ pub fn collect(home: &Path, options: &CollectOptions) -> anyhow::Result<CollectR
     // data (`agent_visibility_params::agent_llm_hosts`).
     let llm_hosts = crate::agent_visibility_params::agent_llm_hosts("claude_desktop");
 
-    for candidate in candidates.into_iter().take(options.limit.max(1)) {
+    for (looked_at, candidate) in candidates.into_iter().enumerate() {
+        if super::canonical::is_enough(options.limit, sessions.len(), looked_at) {
+            break;
+        }
         // Cached by (path, mtime, size): unchanged transcripts skip the whole
         // parse+extract build, and a session built under one window is reused
         // verbatim when the window widens (see cursor.rs for the full rationale).

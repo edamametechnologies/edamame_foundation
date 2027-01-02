@@ -5,7 +5,9 @@
 //! manager is busy. Each is made on a thread of its own and waited for a
 //! short time only, so that a request stays within its budget.
 
-use super::services::{program_of, Asked, Service, ServiceManager, ServiceReading, ServiceState};
+use super::services::{
+    program_of, Asked, Service, ServiceManager, ServiceReading, ServiceState, Starts,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -18,9 +20,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
     QueryServiceStatusEx, StartServiceW, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT,
-    SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_QUERY_CONFIG,
-    SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_DISABLED,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
     SERVICE_WIN32_OWN_PROCESS, SERVICE_WIN32_SHARE_PROCESS,
 };
 
@@ -149,7 +151,11 @@ fn read(name: &str) -> Result<Service, Error> {
         pid: (status.dwProcessId != 0).then_some(status.dwProcessId),
         alone: kind.0 & SERVICE_WIN32_OWN_PROCESS.0 != 0
             && kind.0 & SERVICE_WIN32_SHARE_PROCESS.0 == 0,
-        automatic: start == SERVICE_AUTO_START,
+        starts: match start {
+            SERVICE_AUTO_START => Starts::WithTheMachine,
+            SERVICE_DISABLED => Starts::Never,
+            _ => Starts::OnDemand,
+        },
         program: program_of(&command).and_then(real_path),
     })
 }

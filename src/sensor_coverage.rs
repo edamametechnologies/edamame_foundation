@@ -13,13 +13,16 @@
 //! attestation, the file monitor and the capture read it), refreshed on its
 //! own cycle, so its skips are its own to report.
 //!
+//! And the log lines it lost (`lost_log_lines`): on the app path the helper
+//! writes a log of its own.
+//!
 //! And, on macOS, the state of the Endpoint Security clients that feed the
 //! three kernel rows (`endpoint_security`), so that a client the system
-//! refused (no Full Disk Access) is named. The Linux and Windows sensors
-//! (eBPF and fanotify, ETW) keep measures of their own (the fanotify sensor
-//! whether it is active and its refused marks with the last errno,
-//! `flodbadd::fim_fanotify::creation_mark_failures`; ETW logs a refused
-//! `StartTrace`).
+//! refused (no Full Disk Access) is named. On Windows, the state of the two
+//! trace sessions (`windows_trace`), so that one that ended is told from a
+//! quiet host. The Linux sensors (eBPF and fanotify) keep measures of their
+//! own (the fanotify sensor whether it is active and its refused marks with
+//! the last errno, `flodbadd::fim_fanotify::creation_mark_failures`).
 use serde::{Deserialize, Serialize};
 use threatmodels_rs::tolerant::ListSkipCount;
 
@@ -53,6 +56,29 @@ pub struct SensorCoverageSnapshot {
     /// (2.3.5 and earlier): the counts are then read alone, as before. A
     /// missing `Option` field reads as `None` without a serde default.
     pub endpoint_security: Option<flodbadd::l7_es::EsClientStates>,
+    /// Events of the Windows kernel session whose time read implausibly far
+    /// from the present clock
+    /// ([`flodbadd::l7_etw::clock_conversion_anomalies`]): the times of its
+    /// events may not match the file monitor's. `None` on another platform,
+    /// and from a process older than the count (2.4.2 and earlier). A
+    /// missing `Option` field reads as `None` without a serde default.
+    pub kernel_clock_anomalies: Option<u64>,
+    /// The log lines this process lost since it started
+    /// ([`crate::logger::lost_log_lines`]). `None` from a process older than
+    /// the count (2.4.2 and earlier): unmeasured, never "none lost". A
+    /// missing `Option` field reads as `None` without a serde default.
+    pub lost_log_lines: Option<crate::logger::LostLogLines>,
+    /// The Windows trace sessions of this process
+    /// ([`flodbadd::l7_etw::session_states`]): the kernel session feeds
+    /// `kernel_process_events_delivered` and the file monitor's writers, the
+    /// audit session the opens of one process by another. The counts keep
+    /// their last values when a session ends; this says that it did, and
+    /// whether this process ended it. `None` on another platform, in a build
+    /// without the sessions, before something asked for them, and from a
+    /// process older than the field (2.4.2 and earlier): the counts are then
+    /// read alone, as before. A missing `Option` field reads as `None`
+    /// without a serde default.
+    pub windows_trace: Option<flodbadd::l7_etw::EtwSessionStates>,
 }
 
 /// Read the sensors of this process.
@@ -67,7 +93,20 @@ pub fn collect_sensor_coverage() -> SensorCoverageSnapshot {
         credential_opens_dropped: credential_dropped,
         params_skipped_entries: Some(crate::vuln_detector_params::published_params_skip_counts()),
         endpoint_security: flodbadd::l7_es::client_states(),
+        kernel_clock_anomalies: kernel_clock_anomalies(),
+        lost_log_lines: Some(crate::logger::lost_log_lines()),
+        windows_trace: flodbadd::l7_etw::session_states(),
     }
+}
+
+#[cfg(target_os = "windows")]
+fn kernel_clock_anomalies() -> Option<u64> {
+    Some(flodbadd::l7_etw::clock_conversion_anomalies())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn kernel_clock_anomalies() -> Option<u64> {
+    None
 }
 
 #[cfg(all(target_os = "macos", feature = "fim"))]
@@ -156,6 +195,66 @@ mod tests {
         assert_ne!(collect_sensor_coverage().endpoint_security, Some(states));
     }
 
+    /// The snapshot carries the state of the Windows trace sessions, every
+    /// state by its name, through the sessions' test hook.
+    #[test]
+    fn the_snapshot_carries_the_windows_sessions_state() {
+        use flodbadd::l7_etw::{EtwSessionState, EtwSessionStates};
+        let states = EtwSessionStates {
+            kernel: EtwSessionState::EndedElsewhere,
+            process_opens: EtwSessionState::Running,
+        };
+        let guard = flodbadd::l7_etw::session_states_for_tests(states);
+        let snapshot = collect_sensor_coverage();
+        drop(guard);
+        assert_eq!(snapshot.windows_trace, Some(states));
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(
+            json["windows_trace"],
+            serde_json::json!({"kernel": "ended_elsewhere", "process_opens": "running"})
+        );
+        let back: SensorCoverageSnapshot = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back, snapshot);
+
+        // A helper older than the field sends none; a state a newer one sends
+        // reads as unknown and fails nothing.
+        let mut older = json.clone();
+        older.as_object_mut().unwrap().remove("windows_trace");
+        let back: SensorCoverageSnapshot = serde_json::from_value(older).unwrap();
+        assert_eq!(back.windows_trace, None);
+        assert_eq!(
+            back.kernel_process_events_delivered,
+            snapshot.kernel_process_events_delivered
+        );
+        let mut newer = json;
+        newer["windows_trace"]["kernel"] = serde_json::json!("ended_for_a_later_reason");
+        let back: SensorCoverageSnapshot = serde_json::from_value(newer).unwrap();
+        assert_eq!(
+            back.windows_trace,
+            Some(EtwSessionStates {
+                kernel: EtwSessionState::Unknown,
+                process_opens: EtwSessionState::Running,
+            })
+        );
+    }
+
+    /// An older core reads a newer helper's snapshot: a field it does not
+    /// know is passed over (no `deny_unknown_fields` on this type).
+    #[test]
+    fn a_field_this_build_does_not_know_fails_nothing() {
+        let mut json = serde_json::to_value(SensorCoverageSnapshot::default()).unwrap();
+        json["a_later_field"] = serde_json::json!({"state": "running"});
+        let back: SensorCoverageSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back, SensorCoverageSnapshot::default());
+    }
+
+    /// No Windows trace session exists off Windows.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn no_windows_trace_state_off_windows() {
+        assert_eq!(collect_sensor_coverage().windows_trace, None);
+    }
+
     /// No Endpoint Security client exists off macOS: the field is `None`
     /// there (on macOS it depends on whether the clients were started).
     #[cfg(not(target_os = "macos"))]
@@ -182,6 +281,8 @@ mod tests {
         let back: SensorCoverageSnapshot = serde_json::from_value(older).unwrap();
         assert_eq!(back.params_skipped_entries, None);
         assert_eq!(back.endpoint_security, None);
+        assert_eq!(back.lost_log_lines, None);
+        assert!(collect_sensor_coverage().lost_log_lines.is_some());
     }
 
     /// A helper older than the Endpoint Security state (2.3.5) sends none,

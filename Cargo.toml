@@ -43,7 +43,12 @@ crash-reports = [ "dep:sentry", "dep:sentry-tracing" ]
 # agent-plugin downloads and the supported-agent registry fetch. No-op on Android.
 platform_certs = ["threatmodels_rs/platform_certs", "flodbadd?/platform_certs"]
 tokio-console = []
-packetcapture = [ "monitoring", "flodbadd/packetcapture" ]
+packetcapture = [ "monitoring", "caller-lookup", "flodbadd/packetcapture" ]
+# How the helper knows which process calls it (`rpc_peer`, `helper_peer_rule`):
+# flodbadd's `caller-lookup`, which needs no packet capture. A helper without it
+# cannot tell its callers apart, so the helper names it. `monitoring` does not:
+# it must never go with `appstore`.
+caller-lookup = [ "monitoring", "flodbadd/caller-lookup" ]
 fim = [ "monitoring", "flodbadd/fim" ]
 # App Store eligibility ONLY -- forwards to flodbadd's `appstore` feature so the
 # macOS/iOS app build restricts sysinfo to stay App Store eligible. NEVER enable
@@ -90,13 +95,17 @@ flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "
 threatmodels_rs = { git = "https://github.com/edamametechnologies/threatmodels-rs", branch = "main", default-features = false, features = ["blocking"] }
 
 # Sentry (`crash-reports`)
-# Beware it will use reqwest with native-tls by default, not rustls
-# Use rustls for sentry (reqwest 0.12 uses ring)
+# No HTTP feature: the library's own transport brings another reqwest, rustls
+# with aws-lc-rs and (on Android) a verifier that needs JNI. report_transport.rs
+# sends with the client of every other request. `httpdate` is its reading of
+# Sentry's rate limits.
+# Never `logs`, `metrics` or `release-health` (all on by default): reports are
+# errors and sampled transactions, and nothing else leaves.
 # backtrace, panic, debug-images: a panic reaches Sentry as one event with its
 # stack trace and the list of loaded images, which the uploaded debug files
 # symbolicate (logger.rs keeps the panic hook's own log line out of Sentry).
-sentry = { version = "0.46.0", default-features = false, features = ["reqwest", "rustls", "backtrace", "panic", "debug-images"], optional = true }
-sentry-tracing = { version = "0.46.0", optional = true }
+sentry = { version = "0.49.6", default-features = false, features = ["httpdate", "backtrace", "panic", "debug-images"], optional = true }
+sentry-tracing = { version = "0.49.6", default-features = false, optional = true }
 
 # Real OS hostname (agent observer instance ids). Env vars alone are not a
 # reliable source: a macOS/Linux daemon has no $HOSTNAME in its environment.
@@ -241,7 +250,7 @@ network-interface = { version = "2.0.3", optional = true }
 rusqlite = { version = "0.41.0", features = ["bundled"], optional = true }
 # Other processes' environment names (process_credential_signals), read in
 # the helper and in standalone core.
-sysinfo = { version = "0.37.2", default-features = false, features = ["system"], optional = true }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 uzers = "0.12.2"
@@ -250,7 +259,7 @@ arp-toolkit = { version = "0.3.2", optional = true }
 
 # Windows
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.0", features = [ "Data_Xml_Dom", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Com" ] }
+windows = { version = "0.62.0", features = [ "Data_Xml_Dom", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_RemoteDesktop", "Win32_System_Environment", "Win32_System_EventLog", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Com" ] }
 
 [dev-dependencies]
 serial_test = "3.2.0"

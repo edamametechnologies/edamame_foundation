@@ -2,8 +2,7 @@ use crate::log_retention;
 use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Utc};
 use fmt::MakeWriter;
-use serde::Serialize;
-#[cfg(any(feature = "crash-reports", test))]
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::{
     env::{current_exe, var},
@@ -12,14 +11,14 @@ use std::{
     mem::forget,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Once, OnceLock,
     },
     time::SystemTime,
 };
 #[cfg(target_os = "android")]
 use tracing_android;
-use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt;
@@ -27,8 +26,8 @@ use tracing_subscriber::prelude::*;
 // What only the Sentry half uses.
 #[cfg(feature = "crash-reports")]
 use {
-    arc_swap::ArcSwap, lazy_static::lazy_static, regex::Regex, sentry_tracing::EventFilter,
-    std::collections::HashMap, tracing::Level,
+    arc_swap::ArcSwap, lazy_static::lazy_static, regex::Regex, std::collections::HashMap,
+    tracing::Level,
 };
 
 const MAX_LOG_LINES: usize = 20000;
@@ -119,6 +118,13 @@ static PANIC_HOOK_INIT: Once = Once::new();
 /// the panic itself, with its stack trace and loaded images; the Sentry layer
 /// ignores this target so a panic is one event, not two.
 const PANIC_LOG_TARGET: &str = "edamame_panic";
+
+/// The tracing target of undeadlock's lines: how long a lock is waited for
+/// and held, measured in debug builds (and its `diagnostics` feature) only.
+/// They stay in the log: a developer's machine sent thousands a week, which
+/// buried the reports of the released builds.
+#[cfg(feature = "crash-reports")]
+const LOCK_DIAGNOSTICS_TARGET: &str = "undeadlock";
 static EXECUTABLE_TYPE: OnceLock<String> = OnceLock::new();
 
 /// One line of the in-memory log ring: one tracing event.
@@ -579,17 +585,137 @@ impl<'writer> fmt::FormatFields<'writer> for RedactingFields {
 /// half of that with the writing stopped.
 const LOG_WRITER_QUEUE_LINES: usize = 16_384;
 
+/// The lines a file or console writer lost since the process started.
+struct WriterLosses {
+    /// The writer's own count of the lines logged while its queue was full;
+    /// set once the writer exists.
+    queue: OnceLock<ErrorCounter>,
+    /// The lines the file or the console refused (a full disk).
+    refused: AtomicU64,
+}
+
+static FILE_LOG_LOSSES: WriterLosses = WriterLosses::new();
+static CONSOLE_LOG_LOSSES: WriterLosses = WriterLosses::new();
+
+impl WriterLosses {
+    const fn new() -> Self {
+        Self {
+            queue: OnceLock::new(),
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    fn lines(&self) -> u64 {
+        let queue = self.queue.get().map_or(0, |count| count.dropped_lines());
+        queue as u64 + self.refused.load(Ordering::Relaxed)
+    }
+}
+
+/// The log lines this process lost since it started, per writer. The
+/// in-memory log and the error reports do not go through these writers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostLogLines {
+    pub file: u64,
+    pub console: u64,
+}
+
+/// What the log writers of this process lost so far.
+pub fn lost_log_lines() -> LostLogLines {
+    LostLogLines {
+        file: FILE_LOG_LOSSES.lines(),
+        console: CONSOLE_LOG_LOSSES.lines(),
+    }
+}
+
+/// How often at most a log says that it lost lines.
+const LOST_LINES_NOTE_EVERY: Duration = Duration::from_secs(10);
+
+/// A log's output, which says in the log itself how many lines it lost: a
+/// hole in a log otherwise reads as "nothing happened". It runs on the
+/// writer's own thread and writes the note itself: through `tracing` it
+/// would join the queue that is losing lines.
+struct NotingLosses<T: Write> {
+    inner: T,
+    losses: &'static WriterLosses,
+    /// The count the log gave last.
+    noted: u64,
+    /// When the last note was tried.
+    tried: Option<Instant>,
+}
+
+impl<T: Write> NotingLosses<T> {
+    fn note_losses(&mut self) {
+        let lost = self.losses.lines();
+        if lost == self.noted
+            || self
+                .tried
+                .is_some_and(|tried| tried.elapsed() < LOST_LINES_NOTE_EVERY)
+        {
+            return;
+        }
+        self.tried = Some(Instant::now());
+        let note = LogEntry {
+            ts: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            level: "WARN".to_string(),
+            target: module_path!().to_string(),
+            message: format!(
+                "{} log line(s) were lost before this one was written, {} since the start: \
+                 they came faster than this log is written, or could not be written",
+                lost - self.noted,
+                lost
+            ),
+        };
+        if self
+            .inner
+            .write_all(format!("{}\n", note.to_line()).as_bytes())
+            .is_ok()
+        {
+            self.noted = lost;
+        }
+    }
+}
+
+impl<T: Write> Write for NotingLosses<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    /// One log line: the writer's thread hands each over whole.
+    fn write_all(&mut self, line: &[u8]) -> io::Result<()> {
+        self.note_losses();
+        let written = self.inner.write_all(line);
+        if written.is_err() {
+            self.losses.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        written
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// The non-blocking writer of a file or console layer, and the guard of its
 /// thread. A line logged while the queue is full is dropped from this writer
 /// and counted by it (`lossy`, tracing-appender's default, stated here so
 /// that a change of it is a decision): the thread that logs is never made to
-/// wait. The in-memory ring and the error reports do not go through the
-/// queue.
-fn log_writer<T: Write + Send + 'static>(writer: T) -> (NonBlocking, WorkerGuard) {
-    NonBlockingBuilder::default()
+/// wait. `losses` keeps the count, and the log says it ([`NotingLosses`]).
+/// The in-memory ring and the error reports do not go through the queue.
+fn log_writer<T: Write + Send + 'static>(
+    writer: T,
+    losses: &'static WriterLosses,
+) -> (NonBlocking, WorkerGuard) {
+    let (writer, guard) = NonBlockingBuilder::default()
         .buffered_lines_limit(LOG_WRITER_QUEUE_LINES)
         .lossy(true)
-        .finish(writer)
+        .finish(NotingLosses {
+            inner: writer,
+            losses,
+            noted: 0,
+            tried: None,
+        });
+    let _ = losses.queue.set(writer.error_counter());
+    (writer, guard)
 }
 
 /// A file or console layer: no colours, every field redacted
@@ -790,6 +916,12 @@ pub fn set_error_reporting_enabled(enabled: bool) {
             if enabled { "enabled" } else { "disabled" }
         );
     }
+    // Off is said again at every start that finds reports off: no run stays
+    // noted then.
+    #[cfg(all(feature = "monitoring", target_os = "windows"))]
+    if previous != enabled || !enabled {
+        crate::native_crash::reports_turned(enabled);
+    }
 }
 
 /// Whether this process sends its error reports to Sentry now.
@@ -902,18 +1034,12 @@ fn sentry_event_fingerprint(event: &sentry::protocol::Event) -> u64 {
 
 #[cfg(feature = "crash-reports")]
 fn scrub_sentry_value(value: &mut serde_json::Value) {
-    use crate::redaction::{is_secret_field_name, redact_log_line, REDACTED};
+    use crate::redaction::{is_secret_field_name, REDACTED};
     match value {
-        serde_json::Value::String(text) => {
-            let scrubbed = redact_log_line(text);
-            if scrubbed != *text {
-                *text = scrubbed;
-            }
-            // Tracing fields (an error's cause), the tracing location (the
-            // source path of a crate built from a checkout under a home),
-            // extra and parameters: a home's account name goes too.
-            scrub_home_account_in_text(text);
-        }
+        // Tracing fields (an error's cause), the tracing location (the
+        // source path of a crate built from a checkout under a home), extra
+        // and parameters.
+        serde_json::Value::String(text) => *text = redact_report_text(text),
         serde_json::Value::Object(map) => {
             for (name, field) in map.iter_mut() {
                 if is_secret_field_name(name) && !field.is_null() {
@@ -940,6 +1066,60 @@ fn scrub_sentry_map(map: &mut sentry::protocol::Map<String, serde_json::Value>) 
     }
 }
 
+/// The contexts this crate's reports carry: the fields of a log line, and
+/// where in a trace it was logged (a span's name and fields).
+#[cfg(feature = "crash-reports")]
+fn scrub_sentry_contexts(contexts: &mut sentry::protocol::Map<String, sentry::protocol::Context>) {
+    use sentry::protocol::Context;
+    for context in contexts.values_mut() {
+        match context {
+            Context::Other(map) => scrub_sentry_map(map),
+            Context::Trace(trace) => {
+                scrub_sentry_text(&mut trace.op);
+                scrub_sentry_text(&mut trace.description);
+                scrub_sentry_map(&mut trace.data);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "crash-reports")]
+fn scrub_sentry_text(text: &mut Option<String>) {
+    if let Some(text) = text {
+        *text = redact_report_text(text);
+    }
+}
+
+/// [`scrub_sentry_event`] for a sampled transaction: its name, and the names
+/// and fields of the spans in it.
+#[cfg(feature = "crash-reports")]
+pub(crate) fn scrub_sentry_transaction(transaction: &mut sentry::protocol::Transaction<'static>) {
+    let scrub = |text: &mut String| *text = redact_report_text(text);
+    scrub_sentry_text(&mut transaction.name);
+    transaction.tags.values_mut().for_each(scrub);
+    scrub_sentry_map(&mut transaction.extra);
+    scrub_sentry_contexts(&mut transaction.contexts);
+    for span in &mut transaction.spans {
+        scrub_sentry_text(&mut span.op);
+        scrub_sentry_text(&mut span.description);
+        span.tags.values_mut().for_each(scrub);
+        scrub_sentry_map(&mut span.data);
+    }
+}
+
+/// A text as an error report may carry it: [`crate::redaction::redact_log_line`],
+/// then `<user>` in place of the account name of every home directory quoted
+/// in it. The one masking of a report's texts: [`scrub_sentry_event`] uses it
+/// for what this process reports, and an interface that sends reports of its
+/// own asks for it instead of keeping a copy of the rules.
+#[cfg(feature = "crash-reports")]
+pub fn redact_report_text(text: &str) -> String {
+    let mut masked = crate::redaction::redact_log_line(text);
+    scrub_home_account_in_text(&mut masked);
+    masked
+}
+
 /// Defence in depth for the Sentry path: every free-text and structured field
 /// of an event goes through the shared redaction module before it leaves the
 /// process. The log writers already scrub what they write, but the
@@ -948,28 +1128,19 @@ fn scrub_sentry_map(map: &mut sentry::protocol::Map<String, serde_json::Value>) 
 pub(crate) fn scrub_sentry_event(
     mut event: sentry::protocol::Event<'static>,
 ) -> sentry::protocol::Event<'static> {
-    use crate::redaction::redact_log_line;
-    let scrub = |text: &mut String| {
-        let scrubbed = redact_log_line(text);
-        if scrubbed != *text {
-            *text = scrubbed;
-        }
-    };
+    let scrub = |text: &mut String| *text = redact_report_text(text);
     // The message, the culprit and the exception values can quote a path
     // (a check command's error, a build machine's source path): the account
     // name of a home directory in them becomes <user> too.
     if let Some(message) = event.message.as_mut() {
         scrub(message);
-        scrub_home_account_in_text(message);
     }
     if let Some(logentry) = event.logentry.as_mut() {
         scrub(&mut logentry.message);
-        scrub_home_account_in_text(&mut logentry.message);
         logentry.params.iter_mut().for_each(scrub_sentry_value);
     }
     if let Some(culprit) = event.culprit.as_mut() {
         scrub(culprit);
-        scrub_home_account_in_text(culprit);
     }
     if let Some(transaction) = event.transaction.as_mut() {
         scrub(transaction);
@@ -977,26 +1148,19 @@ pub(crate) fn scrub_sentry_event(
     for exception in event.exception.values.iter_mut() {
         if let Some(value) = exception.value.as_mut() {
             scrub(value);
-            scrub_home_account_in_text(value);
         }
     }
     for breadcrumb in event.breadcrumbs.values.iter_mut() {
         if let Some(message) = breadcrumb.message.as_mut() {
             scrub(message);
-            scrub_home_account_in_text(message);
         }
         scrub_sentry_map(&mut breadcrumb.data);
     }
     scrub_sentry_map(&mut event.extra);
     for value in event.tags.values_mut() {
         scrub(value);
-        scrub_home_account_in_text(value);
     }
-    for context in event.contexts.values_mut() {
-        if let sentry::protocol::Context::Other(map) = context {
-            scrub_sentry_map(map);
-        }
-    }
+    scrub_sentry_contexts(&mut event.contexts);
     // Native stack frames (a panic's, `backtrace` feature) and the loaded
     // images (`debug-images`) carry file paths; one under an account's home
     // names the account. Symbolication matches images by debug id, not path.
@@ -1055,8 +1219,10 @@ lazy_static! {
 #[cfg(feature = "crash-reports")]
 lazy_static! {
     /// Where a home directory starts in free text: `/Users/`, `/home/`, or
-    /// `\Users\` (either slash), at the start or after a separator.
-    static ref HOME_IN_TEXT: Regex = Regex::new(r"(?i)(?:^|[\\/])(?:Users|home)[\\/]").unwrap();
+    /// `\Users\` (either slash, doubled as in escaped JSON too), at the start
+    /// or after a separator.
+    static ref HOME_IN_TEXT: Regex =
+        Regex::new(r"(?i)(?:^|[\\/])(?:Users|home)[\\/]+").unwrap();
 }
 
 /// Profile folders that name no account.
@@ -1125,10 +1291,11 @@ fn scrub_home_account_in_text(text: &mut String) {
         if prefix.start() < copied {
             continue;
         }
-        let bytes = text.as_bytes();
-        let after_drive = prefix.start() >= 2
-            && bytes[prefix.start() - 1] == b':'
-            && bytes[prefix.start() - 2].is_ascii_alphabetic();
+        // A drive letter before the prefix, over any further separators.
+        let after_drive = text[..prefix.start()]
+            .trim_end_matches(['\\', '/'])
+            .strip_suffix(':')
+            .is_some_and(|drive| drive.ends_with(|c: char| c.is_ascii_alphabetic()));
         let name_end = account_name_end(text, prefix.end(), after_drive);
         let name = &text[prefix.end()..name_end];
         out.push_str(&text[copied..prefix.end()]);
@@ -1176,40 +1343,59 @@ fn sentry_event_has_stacktrace(event: &sentry::protocol::Event<'_>) -> bool {
             .any(|t| t.stacktrace.is_some() || t.raw_stacktrace.is_some())
 }
 
+/// The environment every event names, so that the released builds' reports
+/// are read apart: `development` for a debug build, `ci` for a released
+/// build in a CI job, `production` for the others. No host name: it names a
+/// person's machine; the `exe`, `os` and `arch` tags tell the builds apart.
+#[cfg(feature = "crash-reports")]
+fn sentry_environment(debug_build: bool, ci_job: bool) -> &'static str {
+    match (debug_build, ci_job) {
+        (true, _) => "development",
+        (false, true) => "ci",
+        (false, false) => "production",
+    }
+}
+
+/// Whether a build reports at all: a debug build in a CI job does not. Its
+/// job shows the error, and nobody but the job's author can act on it.
+#[cfg(feature = "crash-reports")]
+fn sentry_reports_from(debug_build: bool, ci_job: bool) -> bool {
+    !(debug_build && ci_job)
+}
+
 #[cfg(feature = "crash-reports")]
 fn init_sentry(url: &str, release: &str) {
-    let release = release.to_string();
-    let sentry_guard = sentry::init((
-        url,
-        sentry::ClientOptions {
-            release: if release.is_empty() {
-                sentry::release_name!()
-            } else {
-                Some(release.into())
-            },
-            traces_sample_rate: SENTRY_TRACES_SAMPLE_RATE,
-            // The sampler, when set, decides alone: none while error
-            // reporting is off.
-            traces_sampler: Some(Arc::new(|_| sentry_traces_sample_rate())),
-            before_send: Some(Arc::new(sentry_event_to_send)),
-            // The default integrations of the enabled features, but the list
-            // of loaded images only on an event that carries a stack trace
-            // (a panic): an error! event has none, the list is most of its
-            // size, and it names every module of the process (on mobile, the
-            // installation's container path).
-            default_integrations: false,
-            integrations: vec![
-                Arc::new(sentry::integrations::backtrace::AttachStacktraceIntegration),
-                Arc::new(
-                    sentry::integrations::debug_images::DebugImagesIntegration::new()
-                        .filter(sentry_event_has_stacktrace),
-                ),
-                Arc::new(sentry::integrations::panic::PanicIntegration::new()),
-                Arc::new(sentry::integrations::backtrace::ProcessStacktraceIntegration),
-            ],
-            ..Default::default()
-        },
-    ));
+    let debug_build = cfg!(debug_assertions);
+    let ci_job = crate::ci_environment::is_ci_environment();
+    if !sentry_reports_from(debug_build, ci_job) {
+        return;
+    }
+    let options = sentry::ClientOptions::new()
+        .maybe_release(if release.is_empty() {
+            sentry::release_name!()
+        } else {
+            Some(release.to_string().into())
+        })
+        .environment(sentry_environment(debug_build, ci_job))
+        // Asked for each transaction: none while error reporting is off.
+        .traces_sampler(|_| sentry_traces_sample_rate())
+        .before_send(sentry_event_to_send)
+        // What may leave at all, and over which TLS stack.
+        .transport(crate::report_transport::ReportTransportFactory)
+        // The default integrations of the enabled features, but the list
+        // of loaded images only on an event that carries a stack trace
+        // (a panic): an error! event has none, the list is most of its
+        // size, and it names every module of the process (on mobile, the
+        // installation's container path).
+        .default_integrations(false)
+        .add_integration(sentry::integrations::backtrace::AttachStacktraceIntegration)
+        .add_integration(
+            sentry::integrations::debug_images::DebugImagesIntegration::new()
+                .filter(sentry_event_has_stacktrace),
+        )
+        .add_integration(sentry::integrations::panic::PanicIntegration::new())
+        .add_integration(sentry::integrations::backtrace::ProcessStacktraceIntegration);
+    let sentry_guard = sentry::init((url, options));
 
     if !sentry_guard.is_enabled() {
         eprintln!("Sentry initialization failed");
@@ -1495,13 +1681,16 @@ fn init_logger_once(
         {
             Ok(file_appender) => {
                 retention_report = Some(retention_pass(&log_dir, basename, pid));
-                Some(log_writer(RetainingAppender {
-                    inner: file_appender,
-                    dir: log_dir.clone(),
-                    stem: basename,
-                    pid,
-                    hour: current_hour(),
-                }))
+                Some(log_writer(
+                    RetainingAppender {
+                        inner: file_appender,
+                        dir: log_dir.clone(),
+                        stem: basename,
+                        pid,
+                        hour: current_hour(),
+                    },
+                    &FILE_LOG_LOSSES,
+                ))
             }
             Err(e) => {
                 eprintln!(
@@ -1522,7 +1711,7 @@ fn init_logger_once(
     let stdout_writer = if matches!(executable_type, "cli" | "helper" | "posture") {
         None
     } else {
-        Some(log_writer(io::stdout()))
+        Some(log_writer(io::stdout(), &CONSOLE_LOG_LOSSES))
     };
 
     let (file_make_writer, file_guard) = file_writer.unzip();
@@ -1533,10 +1722,15 @@ fn init_logger_once(
         #[cfg(feature = "crash-reports")]
         let filter_strings: Vec<String> =
             sentry_error_filter.iter().map(|&s| s.to_string()).collect();
+        // The combined layer, not the library's newer one per kind of item: it
+        // needs no per-layer filter in the registries below.
         #[cfg(feature = "crash-reports")]
+        #[expect(deprecated)]
         let sentry_layer = sentry_tracing::layer().event_filter(move |md| {
-            if md.target() == PANIC_LOG_TARGET {
-                // Reported by Sentry's panic integration (init_sentry).
+            use sentry_tracing::EventFilter;
+            if md.target() == PANIC_LOG_TARGET || md.target() == LOCK_DIAGNOSTICS_TARGET {
+                // The first is reported by Sentry's panic integration
+                // (init_sentry).
                 EventFilter::Ignore
             } else if let &Level::ERROR = md.level() {
                 if filter_strings
@@ -2385,13 +2579,16 @@ mod tests {
         let (reached, at_the_writer) = std::sync::mpsc::channel();
         let (let_through, gate) = std::sync::mpsc::channel();
         let written = Arc::new(AtomicUsize::new(0));
-        let (writer, guard) = log_writer(Gated {
-            reached,
-            let_through: gate,
-            written: written.clone(),
-            open: false,
-        });
-        let dropped = writer.error_counter();
+        let losses: &'static WriterLosses = Box::leak(Box::new(WriterLosses::new()));
+        let (writer, guard) = log_writer(
+            Gated {
+                reached,
+                let_through: gate,
+                written: written.clone(),
+                open: false,
+            },
+            losses,
+        );
 
         // The writing thread holds the first line and does not return.
         writer.make_writer().write_all(b"first\n").unwrap();
@@ -2406,16 +2603,16 @@ mod tests {
             writer.make_writer().write_all(b"line\n").unwrap();
         }
         let logged_in = started.elapsed();
-        assert_eq!(dropped.dropped_lines(), beyond);
+        assert_eq!(losses.lines(), beyond as u64);
         assert!(
             logged_in < Duration::from_secs(5),
             "logging waited for the writer: {logged_in:?}"
         );
 
-        // Writing resumes: everything the queue took is written, and
-        // nothing else.
+        // Writing resumes: everything the queue took is written, and one
+        // note of what it lost.
         let_through.send(()).unwrap();
-        let taken = 1 + LOG_WRITER_QUEUE_LINES;
+        let taken = 1 + LOG_WRITER_QUEUE_LINES + 1;
         let deadline = Instant::now() + Duration::from_secs(20);
         while written.load(Ordering::Relaxed) < taken && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -2423,6 +2620,75 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(written.load(Ordering::Relaxed), taken);
         drop(guard);
+    }
+
+    /// An output that keeps what it is given and refuses it while told to.
+    struct Kept {
+        text: Vec<u8>,
+        full: bool,
+    }
+
+    impl Write for Kept {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.full {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            self.text.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A log that lost lines says so where they are missing, with their
+    /// count, and once: a full disk is told when the log can be written
+    /// again.
+    #[test]
+    fn a_log_says_how_many_lines_it_lost() {
+        let losses: &'static WriterLosses = Box::leak(Box::new(WriterLosses::new()));
+        let mut log = NotingLosses {
+            inner: Kept {
+                text: Vec::new(),
+                full: false,
+            },
+            losses,
+            noted: 0,
+            tried: None,
+        };
+        log.write_all(b"one\n").unwrap();
+        log.inner.full = true;
+        assert!(log.write_all(b"two\n").is_err());
+        assert!(log.write_all(b"three\n").is_err());
+        assert_eq!(losses.lines(), 2);
+
+        log.inner.full = false;
+        // The note was tried while the disk was full: it is due again later.
+        log.tried = None;
+        log.write_all(b"four\n").unwrap();
+        log.write_all(b"five\n").unwrap();
+        let text = String::from_utf8(log.inner.text.clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!((lines[0], lines[2], lines[3]), ("one", "four", "five"));
+        assert!(
+            lines[1].contains(" WARN ") && lines[1].contains(": 2 log line(s) were lost"),
+            "{text}"
+        );
+
+        // More are lost within the interval: told after it, with the total.
+        losses.refused.fetch_add(3, Ordering::Relaxed);
+        log.write_all(b"six\n").unwrap();
+        log.tried = None;
+        log.write_all(b"seven\n").unwrap();
+        let text = String::from_utf8(log.inner.text.clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 7, "{text}");
+        assert!(
+            lines[5].contains(": 3 log line(s) were lost")
+                && lines[5].contains("5 since the start"),
+            "{text}"
+        );
     }
 
     /// The layer of a writer the executable does not have.
@@ -2913,6 +3179,38 @@ mod tests {
         );
     }
 
+    /// A path inside a JSON text writes each backslash twice.
+    #[cfg(feature = "crash-reports")]
+    #[test]
+    fn a_home_directory_with_doubled_separators_is_read() {
+        assert_eq!(
+            redact_report_text(r#"{"path":"C:\\Users\\John Smith\\x.json"}"#),
+            r#"{"path":"C:\\Users\\<user>\\x.json"}"#
+        );
+        assert_eq!(
+            redact_report_text("open //home//alice//x"),
+            "open //home//<user>//x"
+        );
+    }
+
+    /// Every text of an event is masked by the function an interface asks for.
+    #[cfg(feature = "crash-reports")]
+    #[test]
+    fn an_event_and_a_report_text_are_masked_alike() {
+        for text in [
+            "account alice@example.com for /Users/alice/x",
+            "ran `mysql -phunter2 shop` as /home/bob/app",
+            "accountUuid: 0b6f2f6e-0f0e-4c57-9a0f-5f5ec0a1b2c3",
+            "PGPASSWORD=hunter2 psql",
+        ] {
+            let expected = redact_report_text(text);
+            assert_ne!(expected, text);
+            for field in ["message", "exception"] {
+                assert_eq!(scrubbed_text(field, text), expected, "{field}");
+            }
+        }
+    }
+
     #[cfg(feature = "crash-reports")]
     #[test]
     fn loaded_images_only_for_events_with_a_stack_trace() {
@@ -2943,6 +3241,22 @@ mod tests {
         let expected =
             crate::redaction::redact_log_line("account alice@example.com for ") + "/Users/<user>/x";
         assert_eq!(scrubbed_text("message", text), expected);
+    }
+
+    /// The released builds' reports are told from the others, and a debug
+    /// build in a CI job sends none.
+    #[cfg(feature = "crash-reports")]
+    #[test]
+    fn a_report_names_the_kind_of_build_that_sent_it() {
+        for (debug_build, ci_job, environment, reports) in [
+            (false, false, "production", true),
+            (false, true, "ci", true),
+            (true, false, "development", true),
+            (true, true, "development", false),
+        ] {
+            assert_eq!(sentry_environment(debug_build, ci_job), environment);
+            assert_eq!(sentry_reports_from(debug_build, ci_job), reports);
+        }
     }
 
     /// The panic hook logs under its own target, which the Sentry layer

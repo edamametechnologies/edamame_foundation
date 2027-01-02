@@ -2,7 +2,7 @@
 //! here is only shown: nothing in this file stops a process, and the stop
 //! reads none of it.
 
-use super::engine::{image_tool_name, Host, Table, MAX_AGENTS};
+use super::engine::{image_tool_name, normalize_path, Host, Table, MAX_AGENTS};
 use super::{AgentProcessOutcome, OUTCOME_LEFT_OPEN, ROLE_EMBEDDED};
 use crate::agent_visibility_params::AgentEmbeddedHostJSON;
 use std::collections::{BTreeMap, HashSet};
@@ -19,6 +19,17 @@ const MAX_PROCESSES: usize = 64;
 /// The editors of one platform the agents asked for can run inside of.
 #[derive(Default)]
 pub(super) struct Editors(Vec<(String, AgentEmbeddedHostJSON)>);
+
+/// The name of the application whose main program is the image at `path`
+/// (`<name>.app/Contents/MacOS/<file>`). On macOS an application is known by
+/// that name, and its file can have another: an editor made with Electron can
+/// leave it the name `Electron`.
+fn application_name(path: &str) -> Option<String> {
+    let path = normalize_path(path);
+    let (application, file) = path.rsplit_once("/contents/macos/")?;
+    let name = application.rsplit('/').next()?.strip_suffix(".app")?;
+    (!file.contains('/') && !name.is_empty()).then(|| name.to_string())
+}
 
 impl Editors {
     /// Those of `agents` and `platform` among `editors`, which are by agent.
@@ -57,11 +68,13 @@ impl Editors {
         let mut untold = false;
         for (agent, editor) in &self.0 {
             let is_one = |pid: &u32| {
-                table.rows[pid]
-                    .image
-                    .as_deref()
-                    .and_then(image_tool_name)
-                    .is_some_and(|tool| editor.names.contains(&tool))
+                let Some(image) = table.rows[pid].image.as_deref() else {
+                    return false;
+                };
+                [image_tool_name(image), application_name(image)]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| editor.names.contains(&name))
             };
             let mut pids: Vec<u32> = table
                 .rows

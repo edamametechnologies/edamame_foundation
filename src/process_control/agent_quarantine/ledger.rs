@@ -4,10 +4,15 @@
 //! (root, SYSTEM; a posture run by a user keeps its own), in a directory no
 //! other account can write in (`model_copies::prepared_shared_private_dir`),
 //! shared by every process of this product that runs as that account.
+//!
+//! It is in two files of one text, which ends with its sum: where the one is
+//! damaged or gone, the other says all of it. On Windows the ledger alone
+//! says that a lock is ours.
 
 use super::program::{Change, Known, Program, Trace, Volume, A_NUMBER_IS_ONE_FILES};
 use super::steps::{Patience, Step};
 use crate::owner_only_fs::{open_own_file_for_read, open_private_file};
+use crate::secret_store::fnv1a64;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,6 +27,10 @@ const NEW_LEDGER_FILE: &str = "ledger.json.new";
 /// A copy of a ledger that could not be parsed; the next ones have a number
 /// after it.
 const UNREADABLE_LEDGER_FILE: &str = "ledger.json.unreadable";
+/// The second file of the ledger. An earlier version takes it, by its name,
+/// for a copy it kept, all of which can be read: it does nothing with it, and
+/// removes it with the last lock.
+const SECOND_LEDGER_FILE: &str = "ledger.json.unreadable.second";
 const LOCK_FILE: &str = "ledger.lock";
 /// Since when the upkeep waits after a loss, in seconds since the Unix epoch.
 /// It is beside the ledger, which may be lost again meanwhile.
@@ -29,6 +38,10 @@ const LOSS_FILE: &str = "ledger.lost";
 /// Where the orders that change one file wait for each other.
 const STEPS_FILE: &str = "steps.lock";
 const LEDGER_VERSION: u32 = 1;
+/// The end of the text of a ledger, around the sum of what is before it. An
+/// earlier version wrote none, and does not look at it.
+const SUM: (&str, &str) = (",\n  \"sum\": \"", "\"\n}");
+const SUM_LENGTH: usize = 16;
 /// What is read back, and so the most that is written.
 const LEDGER_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// The most the entries of one home take: a user who has many long names
@@ -422,13 +435,35 @@ impl Ledger {
         }
     }
 
-    fn parsed(bytes: &[u8]) -> Result<Ledger, String> {
+    pub(super) fn parsed(bytes: &[u8]) -> Result<Ledger, String> {
+        if has_its_sum(bytes) == Some(false) {
+            return Err("it is not what was written".to_string());
+        }
         let ledger: Ledger = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         if ledger.version != LEDGER_VERSION {
             return Err(format!("version {} is not known", ledger.version));
         }
         Ok(ledger)
     }
+}
+
+/// The text of a ledger, with its sum.
+pub(super) fn text_of(ledger: &Ledger) -> serde_json::Result<Vec<u8>> {
+    let mut text = serde_json::to_vec_pretty(ledger)?;
+    // The sum is one more field, before the end of the object.
+    text.truncate(text.len() - "\n}".len());
+    let sum = fnv1a64(&text);
+    let (start, end) = SUM;
+    text.extend_from_slice(format!("{start}{sum:0SUM_LENGTH$x}{end}").as_bytes());
+    Ok(text)
+}
+
+/// Whether the text is the one its sum was made of. `None`: it has none.
+fn has_its_sum(text: &[u8]) -> Option<bool> {
+    let text = text.strip_suffix(SUM.1.as_bytes())?;
+    let (text, sum) = text.split_at_checked(text.len().checked_sub(SUM_LENGTH)?)?;
+    let text = text.strip_suffix(SUM.0.as_bytes())?;
+    Some(format!("{:0SUM_LENGTH$x}", fnv1a64(text)).as_bytes() == sum)
 }
 
 /// The entries that can be read of a ledger that cannot be as a whole, one by
@@ -449,7 +484,8 @@ fn saved(bytes: &[u8]) -> (Vec<Entry>, bool) {
     }
     let said = serde_json::from_slice::<serde_json::Value>(bytes).ok();
     let is_all = said.is_some_and(|said| {
-        said["version"] == LEDGER_VERSION
+        has_its_sum(bytes) != Some(false)
+            && said["version"] == LEDGER_VERSION
             && said["entries"].as_array().map(Vec::len) == Some(entries.len())
     });
     (entries, is_all)
@@ -611,7 +647,7 @@ impl LedgerPlace {
     /// could not be read, when it is there and could not: what is left of it
     /// is in the first.
     pub(super) fn read(&self) -> (Ledger, Option<String>) {
-        self.understood(&self.read_file())
+        self.understood(&self.read_file(None))
     }
 
     /// What the bytes of the ledger say, or the error of reading them.
@@ -646,7 +682,7 @@ impl LedgerPlace {
         let mut last = last.0.borrow_mut();
         let mut again = if last.has_failed { 0 } else { READ_AGAIN };
         let (read, ledger, unread) = loop {
-            let read = self.read_file();
+            let read = self.read_file(last.known.as_ref().map(|(bytes, _)| bytes.as_slice()));
             if let (Ok(bytes), Some((known, ledger))) = (&read, &last.known) {
                 if bytes == known {
                     let ledger = ledger.clone();
@@ -677,13 +713,39 @@ impl LedgerPlace {
         }
     }
 
-    /// What is in a folder that is not this account's alone is not believed.
-    fn read_file(&self) -> io::Result<Vec<u8>> {
+    /// The text of the ledger, from its second file where the first is damaged
+    /// or cannot be read. Where neither is whole, what the first is, or, where
+    /// that is gone, the second. `known` was found whole before. What is in a
+    /// folder that is not this account's alone is not believed.
+    fn read_file(&self, known: Option<&[u8]>) -> io::Result<Vec<u8>> {
         if self.exists() {
             self.be_private()?;
         }
-        let file = open_own_file_for_read(&self.file()).map_err(in_its_place)?;
+        let is_whole = |text: &Vec<u8>| {
+            known == Some(text.as_slice())
+                || has_its_sum(text).unwrap_or_else(|| Ledger::parsed(text).is_ok())
+        };
+        let first = self.read_one(LEDGER_FILE);
+        if first.as_ref().is_ok_and(is_whole) {
+            return first;
+        }
+        let is_missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+        match self.read_one(SECOND_LEDGER_FILE) {
+            Ok(second) if is_whole(&second) || first.as_ref().is_err_and(is_missing) => Ok(second),
+            _ => first,
+        }
+    }
+
+    fn read_one(&self, name: &str) -> io::Result<Vec<u8>> {
+        let file = open_own_file_for_read(&self.directory.join(name)).map_err(in_its_place)?;
         crate::regular_file::read_open(file, LEDGER_MAX_BYTES)
+    }
+
+    /// Whether both files hold this text.
+    fn is_in_both(&self, text: &[u8]) -> bool {
+        [LEDGER_FILE, SECOND_LEDGER_FILE]
+            .iter()
+            .all(|name| self.read_one(name).is_ok_and(|there| there == text))
     }
 
     /// Makes the folder ready, once for a part of an order.
@@ -729,9 +791,12 @@ impl LedgerPlace {
                 "the record of the locks could not be read and was put aside: {error}"
             ))
         };
-        let (mut ledger, on_disk, note) = match self.read_file() {
+        let (mut ledger, on_disk, note) = match self.read_file(None) {
             Ok(bytes) => match Ledger::parsed(&bytes) {
-                Ok(ledger) => (ledger.clone(), Some(ledger), None),
+                Ok(ledger) => {
+                    let is_kept = self.is_in_both(&bytes);
+                    (ledger.clone(), is_kept.then_some(ledger), None)
+                }
                 Err(error) => {
                     self.keep_a_copy(&bytes)?;
                     let ledger = Ledger::after_a_loss(saved(&bytes).0);
@@ -771,7 +836,8 @@ impl LedgerPlace {
         for entry in std::fs::read_dir(&self.directory)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with(UNREADABLE_LEDGER_FILE) {
+            let name = name.to_string_lossy();
+            if name.starts_with(UNREADABLE_LEDGER_FILE) && name != SECOND_LEDGER_FILE {
                 copies.push(entry.path());
             }
         }
@@ -835,10 +901,11 @@ impl LedgerPlace {
         }
     }
 
-    /// Writes the ledger: a new file, on the disk before it takes the place
-    /// of the old one. One that could not be read back is not written.
+    /// Writes the ledger, the second file last: it never says what the first
+    /// could not be made to say, and nobody acts on that. One that could not
+    /// be read back is not written.
     fn write(&self, ledger: &Ledger) -> io::Result<()> {
-        let text = serde_json::to_vec_pretty(ledger)?;
+        let text = text_of(ledger)?;
         if text.len() as u64 > LEDGER_MAX_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
@@ -849,16 +916,29 @@ impl LedgerPlace {
         if let Some(error) = (self.fault)("write") {
             return Err(error);
         }
-        let new = self.directory.join(NEW_LEDGER_FILE);
-        removed(&new)?;
-        let mut file = self.open(NEW_LEDGER_FILE, true)?;
-        file.write_all(&text)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&new, self.file())?;
+        self.write_one(LEDGER_FILE, &text)?;
+        if self.write_one(SECOND_LEDGER_FILE, &text).is_err() {
+            // It says less than the first by now.
+            let _ = removed(&self.directory.join(SECOND_LEDGER_FILE));
+        }
         sync_directory(&self.directory);
         self.told.0.clear();
         Ok(())
+    }
+
+    /// Writes a new file, on the disk before it takes the place of the old one.
+    fn write_one(&self, name: &str, text: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(error) = (self.fault)(name) {
+            return Err(error);
+        }
+        let new = self.directory.join(NEW_LEDGER_FILE);
+        removed(&new)?;
+        let mut file = self.open(NEW_LEDGER_FILE, true)?;
+        file.write_all(text)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&new, self.directory.join(name))
     }
 
     /// Since when the upkeep waits after a loss, whatever was lost since.
@@ -888,7 +968,7 @@ impl LedgerPlace {
     /// execute it was not made so by us.
     pub(super) fn remove_if_empty(&self) -> io::Result<()> {
         let _lock = self.lock()?;
-        let ledger = match self.read_file() {
+        let ledger = match self.read_file(None) {
             Ok(bytes) => Ledger::parsed(&bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ledger::default(),
@@ -911,8 +991,33 @@ impl LedgerPlace {
                 ..Ledger::default()
             })
         } else {
+            // The first says that nothing is locked until it goes too.
+            removed(&self.directory.join(SECOND_LEDGER_FILE))?;
             removed(&self.file())
         }
+    }
+
+    /// Loses both files, or puts `damage` in each.
+    #[cfg(test)]
+    pub(super) fn lose(&self, damage: Option<&str>) {
+        for file in self.files() {
+            match damage {
+                Some(damage) => std::fs::write(file, damage).expect("damaged"),
+                None => removed(&file).expect("removed"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn files(&self) -> [PathBuf; 2] {
+        [LEDGER_FILE, SECOND_LEDGER_FILE].map(|name| self.directory.join(name))
+    }
+
+    /// Whether neither file is whole.
+    #[cfg(test)]
+    pub(super) fn is_lost(&self) -> bool {
+        let read = self.read_file(None);
+        !read.is_ok_and(|text| Ledger::parsed(&text).is_ok())
     }
 
     #[cfg(not(test))]

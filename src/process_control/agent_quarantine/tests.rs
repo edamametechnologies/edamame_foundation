@@ -2,6 +2,7 @@
 //! name, and, on macOS and Linux, the lock itself, of files each test
 //! creates in a temporary directory of its own.
 
+#[cfg(unix)]
 use super::engine::{run, Context};
 use super::ledger::LedgerPlace;
 use super::places::{
@@ -9,9 +10,10 @@ use super::places::{
     is_system_place, own_names, program_name, refusal,
 };
 use super::*;
-use crate::agent_visibility_params::{
-    AgentQuarantineEntryJSON, AgentQuarantinePlanJSON, DesktopPlatform,
-};
+#[cfg(unix)]
+use crate::agent_visibility_params::AgentQuarantinePlanJSON;
+use crate::agent_visibility_params::{AgentQuarantineEntryJSON, DesktopPlatform};
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -617,7 +619,7 @@ fn every_embedded_plan_is_sound_and_none_is_marked_measured() {
     let embedded: crate::agent_visibility_params::AgentVisibilityParamsJSON =
         serde_json::from_str(&crate::agent_visibility_params_db::AGENT_VISIBILITY_PARAMS_DB)
             .expect("the embedded params");
-    assert_eq!(embedded.agent_quarantine_plans.len(), 9);
+    assert_eq!(embedded.agent_quarantine_plans.len(), 10);
     for (agent, plan) in &embedded.agent_quarantine_plans {
         for entry in &plan.entries {
             assert!(entry_is_sound(entry), "{agent}: {entry:?}");
@@ -964,7 +966,7 @@ fn a_ledger_that_was_lost_says_so() {
     assert!(!read(), "there was none");
     assert!(!changed(), "the first one is made");
     assert!(!read());
-    std::fs::remove_file(place.file()).unwrap();
+    place.lose(None);
     assert!(read(), "it was removed");
     assert!(changed());
     assert!(read(), "it was made anew");
@@ -972,7 +974,7 @@ fn a_ledger_that_was_lost_says_so() {
     let place = LedgerPlace::at(&temporary.path().join("another"));
     let changed = || place.change(|ledger| ledger.lost_one).unwrap();
     assert!(!changed().value);
-    std::fs::write(place.file(), "{").unwrap();
+    place.lose(Some("{"));
     assert!(place.read().0.lost_one, "it cannot be read");
     assert!(changed().value);
     assert!(place.read().0.lost_one, "it was put aside and made anew");
@@ -1110,7 +1112,7 @@ fn work_that_does_not_end_keeps_no_other_waiting() {
 mod files {
     use super::*;
     use crate::process_control::agent_quarantine::engine::{
-        release_unconfirmed, HOME_UNREADABLE, NO_HOME,
+        release_unconfirmed, HOME_UNREADABLE, NOT_IN_FORCE, NO_HOME,
     };
     use crate::process_control::agent_quarantine::places::NOT_THE_AGENTS;
     use crate::process_control::agent_quarantine::program::{self, NotOpened};
@@ -1421,7 +1423,7 @@ mod files {
         assert_eq!(start(&machine.command()), Ok(Some(7)));
         assert_eq!(
             only(&machine.verify(), &program),
-            is(QUARANTINE_OPEN, "the lock was removed outside EDAMAME")
+            is(QUARANTINE_OPEN, NOT_IN_FORCE)
         );
         assert_eq!(
             only(&machine.apply(), &program),
@@ -1586,7 +1588,7 @@ mod files {
         attribute_removed(&program);
         assert_eq!(only(&machine.apply(), &program), is(QUARANTINE_LOCKED, ""));
         assert_eq!(mark(&program), marked);
-        std::fs::remove_file(machine.ledger().file()).unwrap();
+        machine.ledger().lose(None);
         assert_eq!(only(&machine.apply(), &program), is(QUARANTINE_LOCKED, ""));
         assert!(machine.ledger_text().contains("qtool/versions/1.0.0"));
         assert_eq!(mode(&program), 0o644);
@@ -2286,7 +2288,7 @@ mod files {
             let applied = request.clone();
             request.action = AgentQuarantineAction::Revert;
             if without_ledger {
-                let _ = std::fs::remove_file(machine.ledger().file());
+                machine.ledger().lose(None);
             }
             let report = machine.with(|context| run(&request, context));
             assert!(report.files.is_empty(), "{report:?}");
@@ -2385,7 +2387,7 @@ mod files {
         let machine = Machine::new();
         let program = machine.version("1.0.0");
         machine.apply();
-        std::fs::remove_file(machine.ledger().file()).unwrap();
+        machine.ledger().lose(None);
         for hours in [1, 72] {
             machine.now.set(START + hours * HOUR);
             assert!(machine.upkeep().files.is_empty());
@@ -2489,7 +2491,7 @@ mod files {
         // Without the ledger, by the mark.
         let (machine, one, two) = with_two_names();
         machine.apply();
-        std::fs::remove_file(machine.ledger().file()).unwrap();
+        machine.ledger().lose(None);
         assert_eq!(
             only(&machine.revert(), &one),
             is(QUARANTINE_OPEN, QUARANTINE_RELEASED)
@@ -2758,7 +2760,7 @@ mod files {
         let machine = Machine::new();
         let program = machine.version("1.0.0");
         machine.apply();
-        std::fs::write(machine.ledger().file(), "{ not json").unwrap();
+        machine.ledger().lose(Some("{ not json"));
         let report = machine.verify();
         assert_eq!(only(&report, &program), is(QUARANTINE_LOCKED, ""));
         assert!(report

@@ -1,0 +1,641 @@
+{
+ "about": "What redact_log_line of edamame_foundation masks, for its own test and for the test of the app's Dart port: the tables and token shapes of the rules, and one example or more of each. The file is the same in both repositories. In a text, {fake:P:N} is P and N characters, {upper:P:N} the same in capitals, {dashes} five dashes.",
+ "rules": ["redact_account_identifiers", "redact_email_addresses", "redact_client_credentials_in_prose", "redact_secret_tokens"],
+ "shapes": ["pem", "bearer", "authz", "edamame", "anthropic", "openai", "github", "aws", "slack", "google", "jwt", "gitlab", "npm", "huggingface", "stripe", "telegram_url", "telegram", "userinfo", "urltoken"],
+ "tables": {
+  "secret_exact_fields": ["pin", "key", "psk", "password", "passwd", "pwd", "pgpassword", "secret", "token", "authorization", "credential", "credentials", "cookie"],
+  "secret_field_suffixes": ["api_key", "apikey", "access_key", "secret_key", "private_key", "psk", "secret", "token", "password", "passwd", "pwd", "pin", "credential", "credentials", "pem", "cookie"],
+  "log_privacy_fields": ["id", "uuid", "device", "Device ID", "device_id", "code"],
+  "strong_secret_suffixes": ["password", "passwd", "pwd", "psk", "pin", "secret", "token", "apikey", "accesskey", "secretkey", "privatekey"],
+  "prose_after_secret_name": ["a", "an", "the", "this", "that", "these", "those", "it", "its", "and", "or", "nor", "but", "not", "no", "never", "yet", "so", "if", "as", "at", "by", "for", "from", "in", "into", "of", "on", "per", "than", "then", "to", "via", "with", "without", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did", "will", "would", "can", "cannot", "could", "may", "might", "must", "should", "still", "already", "also", "only", "now", "again", "here", "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "doesn't", "don't", "didn't", "won't", "can't", "couldn't", "shouldn't", "wouldn't", "accepted", "access", "auth", "authentication", "available", "budget", "called", "changed", "configured", "content", "data", "disabled", "empty", "enabled", "endpoint", "exchange", "expired", "expires", "exposure", "failed", "file", "flag", "found", "hint", "hints", "insufficient", "invalid", "length", "loaded", "manager", "material", "missing", "permissions", "prompt", "refresh", "refreshed", "rejected", "removed", "required", "reset", "rotated", "rotation", "saved", "scan", "set", "signal", "stats", "store", "stored", "strengths", "success", "successfully", "type", "unavailable", "unset", "updated", "url", "usage", "valid", "validated", "validation", "verified", "waste"],
+  "client_credential_options": [
+   {
+    "programs": ["curl"],
+    "value": [],
+    "attached_only": false,
+    "user_password": ["-u", "--user", "-U", "--proxy-user"],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": []
+   },
+   {
+    "programs": ["http", "https", "httpie"],
+    "value": [],
+    "attached_only": false,
+    "user_password": ["-a", "--auth"],
+    "auth_type": ["-A", "--auth-type"],
+    "token_auth_types": ["bearer"],
+    "subcommands": []
+   },
+   {
+    "programs": ["mysql", "mysqldump", "mysqladmin", "mysqlimport", "mysqlcheck", "mysqlshow", "mysqlslap", "mysqlpump", "mysqlbinlog", "mysqlsh", "mariadb", "mariadb-dump", "mariadb-admin", "mariadb-import", "mariadb-check", "mariadb-show", "mariadb-slap", "mariadb-binlog"],
+    "value": ["-p"],
+    "attached_only": true,
+    "user_password": [],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": []
+   },
+   {
+    "programs": ["mycli"],
+    "value": ["-p"],
+    "attached_only": false,
+    "user_password": [],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": []
+   },
+   {
+    "programs": ["redis-cli"],
+    "value": ["-a", "--pass"],
+    "attached_only": false,
+    "user_password": [],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": []
+   },
+   {
+    "programs": ["mongosh", "mongo", "mongodump", "mongorestore", "mongoexport", "mongoimport", "mongostat", "mongotop", "mongofiles"],
+    "value": ["-p"],
+    "attached_only": false,
+    "user_password": [],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": []
+   },
+   {
+    "programs": ["zip", "unzip"],
+    "value": ["-P"],
+    "attached_only": false,
+    "user_password": [],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": []
+   },
+   {
+    "programs": ["docker", "podman", "nerdctl", "buildah", "skopeo"],
+    "value": ["-p", "--password"],
+    "attached_only": false,
+    "user_password": [],
+    "auth_type": [],
+    "token_auth_types": [],
+    "subcommands": ["login"]
+   }
+  ],
+  "command_wrappers": [
+   {
+    "names": ["sudo"],
+    "options_with_value": ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group", "--host", "--prompt", "--chdir", "--chroot", "--other-user", "--role", "--type", "--close-from", "--command-timeout"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["doas"],
+    "options_with_value": ["-u", "-C"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["env"],
+    "options_with_value": ["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+    "positionals": 0,
+    "assignments": true,
+    "credential": []
+   },
+   {
+    "names": ["nohup", "setsid", "command"],
+    "options_with_value": [],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["exec"],
+    "options_with_value": ["-a"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["time"],
+    "options_with_value": ["-f", "-o", "--format", "--output"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["nice"],
+    "options_with_value": ["-n", "--adjustment"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["ionice"],
+    "options_with_value": ["-c", "-n", "--class", "--classdata"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["timeout"],
+    "options_with_value": ["-s", "-k", "--signal", "--kill-after"],
+    "positionals": 1,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["xargs"],
+    "options_with_value": ["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--replace", "--max-lines", "--eof", "--max-chars"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["stdbuf"],
+    "options_with_value": ["-i", "-o", "-e", "--input", "--output", "--error"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["caffeinate"],
+    "options_with_value": ["-t", "-w"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": []
+   },
+   {
+    "names": ["sshpass"],
+    "options_with_value": ["-f", "-d", "-P"],
+    "positionals": 0,
+    "assignments": false,
+    "credential": ["-p"]
+   }
+  ],
+  "command_prefix_words": ["!", "{", "if", "then", "else", "elif", "do", "while", "until"],
+  "command_separator_words": [";", "&", "&&", "|", "||", "|&", "(", ")"],
+  "prose_command_max_words": 64,
+  "prose_value_mentions_read_on": 2,
+  "prose_command_starters": "|;&→",
+  "prose_word_lead": "\"'`([{<",
+  "prose_word_trail": "\"'`)]}>.,;!?"
+ },
+ "examples": [
+  {
+   "shape": "pem",
+   "text": "read {dashes}BEGIN PRIVATE KEY{dashes}\nAAAA\n{dashes}END PRIVATE KEY{dashes} now",
+   "log_line": "read [REDACTED] now"
+  },
+  {
+   "shape": "bearer",
+   "text": "Authorization: Bearer {fake::20}",
+   "log_line": "Authorization: Bearer [REDACTED]"
+  },
+  {
+   "shape": "authz",
+   "text": "Proxy-Authorization: Basic {fake::24}",
+   "log_line": "Proxy-Authorization: Basic [REDACTED]"
+  },
+  {
+   "shape": "edamame",
+   "text": "sent {fake:edm_:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "edamame",
+   "text": "sent {fake:edak_:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "anthropic",
+   "text": "sent {fake:sk-ant-:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "openai",
+   "text": "sent {fake:sk-proj-:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "github",
+   "text": "sent {fake:ghp_:36} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "github",
+   "text": "sent {fake:github_pat_:30} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "aws",
+   "text": "sent {upper:AKIA:16} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "slack",
+   "text": "sent {fake:xoxb-:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "google",
+   "text": "sent {fake:AIza:35} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "jwt",
+   "text": "sent {fake:eyJ:20}.{fake:eyJ:30}.{fake::20} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "gitlab",
+   "text": "sent {fake:glpat-:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "npm",
+   "text": "sent {fake:npm_:36} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "huggingface",
+   "text": "sent {fake:hf_:34} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "stripe",
+   "text": "sent {fake:sk_live_:24} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "telegram",
+   "text": "sent 1234567890:{fake:AA:33} on",
+   "log_line": "sent [REDACTED] on"
+  },
+  {
+   "shape": "telegram_url",
+   "text": "POST https://api.telegram.org/bot1234567890:{fake:AA:33}/sendMessage",
+   "log_line": "POST https://api.telegram.org/bot[REDACTED]/sendMessage"
+  },
+  {
+   "shape": "userinfo",
+   "text": "cloned https://dev:S3CRET-FAKE@github.com/acme/app",
+   "log_line": "cloned https://dev:[REDACTED]@github.com/acme/app"
+  },
+  {
+   "shape": "urltoken",
+   "text": "cloned https://{fake::24}@github.com/acme/app",
+   "log_line": "cloned https://[REDACTED]@github.com/acme/app"
+  },
+  {
+   "text": "{\"api_key\":\"S3CRET-FAKE\",\"n\":1}",
+   "log_line": "{\"api_key\":\"***********\",\"n\":1}"
+  },
+  {
+   "text": "PGPASSWORD=S3CRET-FAKE psql -h db",
+   "log_line": "PGPASSWORD=*********** psql -h db"
+  },
+  {
+   "text": "pgpassword: S3CRET-FAKE",
+   "log_line": "pgpassword: ***********"
+  },
+  {
+   "text": "--password S3CRET-FAKE now",
+   "log_line": "--password *********** now"
+  },
+  {
+   "text": "uuid 3f2504e0-4f89 seen",
+   "log_line": "uuid ************* seen"
+  },
+  {
+   "text": "mail jane.doe@example.com now",
+   "log_line": "mail [REDACTED]@example.com now"
+  },
+  {
+   "text": "token required, password is too weak, code: Unavailable",
+   "log_line": "token required, password is too weak, code: Unavailable"
+  },
+  {
+   "text": "{\"accountUuid\":\"11111111-2222-4333-8444-555555555555\",\"org_id\": \"66666666-7777-4888-9999-000000000000\",\"owner_organization_uuid\":\"66666666-7777-4888-9999-000000000000\"}",
+   "log_line": "{\"accountUuid\":\"************************************\",\"org_id\": \"************************************\",\"owner_organization_uuid\":\"************************************\"}"
+  },
+  {
+   "text": "--user-id 11111111-2222-4333-8444-555555555555 account-id=11111111-2222-4333-8444-555555555555 ownerAccountId: 11111111-2222-4333-8444-555555555555",
+   "log_line": "--user-id ************************************ account-id=************************************ ownerAccountId: ************************************"
+  },
+  {
+   "text": "{\"p\":\"{\\\"organizationUuid\\\":\\\"66666666-7777-4888-9999-000000000000\\\",\\\"type\\\":\\\"owner\\\"}\"}",
+   "log_line": "{\"p\":\"{\\\"organizationUuid\\\":\\\"************************************\\\",\\\"type\\\":\\\"owner\\\"}\"}"
+  },
+  {
+   "text": "{\"p\":\"{\\\"t\\\":\\\"{\\\\\\\"accountUuid\\\\\\\":\\\\\\\"11111111-2222-4333-8444-555555555555\\\\\\\",\\\\\\\"ownerOrganizationUuid\\\\\\\" : \\\\\\\"66666666-7777-4888-9999-000000000000\\\\\\\",\\\\\\\"record\\\\\\\":\\\\\\\"one\\\\\\\",\\\\\\\"userId\\\\\\\":null}\\\"}\"}",
+   "log_line": "{\"p\":\"{\\\"t\\\":\\\"{\\\\\\\"accountUuid\\\\\\\":\\\\\\\"************************************\\\\\\\",\\\\\\\"ownerOrganizationUuid\\\\\\\" : \\\\\\\"************************************\\\\\\\",\\\\\\\"record\\\\\\\":\\\\\\\"one\\\\\\\",\\\\\\\"userId\\\\\\\":null}\\\"}\"}"
+  },
+  {
+   "text": "x \\\\\\\\\\\\\\\"org_id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"66666666-7777-4888-9999-000000000000\\\\\\\\\\\\\\\"} y",
+   "log_line": "x \\\\\\\\\\\\\\\"org_id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"************************************\\\\\\\\\\\\\\\"} y"
+  },
+  {
+   "text": "\\\\\\\"userId\\\\\\\":\\\\\\\"a\\\\\\\\b\\\\\\\" \\\\\\\"userId\\\\\\\":\\\\\\\"\\\\\\\"",
+   "log_line": "\\\\\\\"userId\\\\\\\":\\\\\\\"******\\\\\\\" \\\\\\\"userId\\\\\\\":\\\\\\\"\\\\\\\""
+  },
+  {
+   "text": "\\\\\\\"userId\\\\\\\":\\\\\\\"a\\\\\\b\\\\\\\", \\\\\\\"other_name\\\\\\\":\\\\\\\"one\\\\\\\"",
+   "log_line": "\\\\\\\"userId\\\\\\\":\\\\\\\"a\\\\\\b\\\\\\\", \\\\\\\"other_name\\\\\\\":\\\\\\\"one\\\\\\\""
+  },
+  {
+   "text": "{\"accountUuid\":null,\"userId\":false}",
+   "log_line": "{\"accountUuid\":null,\"userId\":false}"
+  },
+  {
+   "text": "the account id is not known",
+   "log_line": "the account id is not known"
+  },
+  {
+   "text": "ran curl -u admin:S3CRET-FAKE https://x.example",
+   "log_line": "ran curl -u admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran curl -uadmin:S3CRET-FAKE https://x.example",
+   "log_line": "ran curl -uadmin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran curl --user=admin:S3CRET-FAKE https://x.example",
+   "log_line": "ran curl --user=admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran curl -sSu admin:S3CRET-FAKE https://x.example",
+   "log_line": "ran curl -sSu admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran curl -sSuadmin:S3CRET-FAKE https://x.example",
+   "log_line": "ran curl -sSuadmin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran curl --proxy-user a:S3CRET-FAKE https://x.example",
+   "log_line": "ran curl --proxy-user a:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran curl.exe -u a:S3CRET-FAKE https://x",
+   "log_line": "ran curl.exe -u a:[REDACTED] https://x"
+  },
+  {
+   "text": "ran http -a me:S3CRET-FAKE https://x.example",
+   "log_line": "ran http -a me:[REDACTED] https://x.example"
+  },
+  {
+   "text": "ran http -A bearer -a S3CRET-FAKE https://x.example",
+   "log_line": "ran http -A bearer -a [REDACTED] https://x.example"
+  },
+  {
+   "text": "ran mysql -uroot -pS3CRET-FAKE prod",
+   "log_line": "ran mysql -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "ran MYSQL -uroot -pS3CRET-FAKE prod",
+   "log_line": "ran MYSQL -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "ran mariadb-dump -pS3CRET-FAKE prod",
+   "log_line": "ran mariadb-dump -p[REDACTED] prod"
+  },
+  {
+   "text": "ran mycli -p S3CRET-FAKE prod",
+   "log_line": "ran mycli -p [REDACTED] prod"
+  },
+  {
+   "text": "ran redis-cli -a S3CRET-FAKE ping",
+   "log_line": "ran redis-cli -a [REDACTED] ping"
+  },
+  {
+   "text": "ran redis-cli --pass S3CRET-FAKE ping",
+   "log_line": "ran redis-cli --pass [REDACTED] ping"
+  },
+  {
+   "text": "ran mongosh -u root -p S3CRET-FAKE --port 27017",
+   "log_line": "ran mongosh -u root -p [REDACTED] --port 27017"
+  },
+  {
+   "text": "ran unzip -P S3CRET-FAKE a.zip",
+   "log_line": "ran unzip -P [REDACTED] a.zip"
+  },
+  {
+   "text": "ran docker login -u me -p S3CRET-FAKE reg",
+   "log_line": "ran docker login -u me -p [REDACTED] reg"
+  },
+  {
+   "text": "ran podman login --password=S3CRET-FAKE reg",
+   "log_line": "ran podman login --password=[REDACTED] reg"
+  },
+  {
+   "text": "ran sshpass -p S3CRET-FAKE ssh host",
+   "log_line": "ran sshpass -p [REDACTED] ssh host"
+  },
+  {
+   "text": "ran sshpass -pS3CRET-FAKE ssh host",
+   "log_line": "ran sshpass -p[REDACTED] ssh host"
+  },
+  {
+   "text": "ran sshpass -p S3CRET-FAKE mysql -pS3CRET-FAKE db",
+   "log_line": "ran sshpass -p [REDACTED] mysql -p[REDACTED] db"
+  },
+  {
+   "text": "it ran \"sshpass -p S3CRET-FAKE ssh host\" twice",
+   "log_line": "it ran \"sshpass -p [REDACTED] ssh host\" twice"
+  },
+  {
+   "text": "(it ran mysql -pS3CRET-FAKE) then [mysql -pS3CRET-FAKE] and {mysql -pS3CRET-FAKE}",
+   "log_line": "(it ran mysql -p[REDACTED]) then [mysql -p[REDACTED]] and {mysql -p[REDACTED]}"
+  },
+  {
+   "text": "denied `mysql -h db -uadmin -pS3CRET-FAKE prod`, then ran `curl -u admin:S3CRET-FAKE https://x.example/api`",
+   "log_line": "denied `mysql -h db -uadmin -p[REDACTED] prod`, then ran `curl -u admin:[REDACTED] https://x.example/api`"
+  },
+  {
+   "text": "mysql -h db \\\n  -pS3CRET-FAKE prod",
+   "log_line": "mysql -h db \\\n  -p[REDACTED] prod"
+  },
+  {
+   "text": "ran mysql -h docker -u root -pS3CRET-FAKE prod now",
+   "log_line": "ran mysql -h docker -u root -p[REDACTED] prod now"
+  },
+  {
+   "text": "mysql -h docker -P docker -u root -pS3CRET-FAKE prod",
+   "log_line": "mysql -h docker -P docker -u root -p[REDACTED] prod"
+  },
+  {
+   "text": "docker run -it mysql -h docker -uroot -pS3CRET-FAKE prod",
+   "log_line": "docker run -it mysql -h docker -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "docker exec db mysql -uroot -pS3CRET-FAKE prod",
+   "log_line": "docker exec db mysql -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "ran curl -s mysql -pS3CRET-FAKE db",
+   "log_line": "ran curl -s mysql -p[REDACTED] db"
+  },
+  {
+   "text": "mysql --protocol=tcp docker -u root -pS3CRET-FAKE prod",
+   "log_line": "mysql --protocol=tcp docker -u root -p[REDACTED] prod"
+  },
+  {
+   "text": "sshpass -f curl -p S3CRET-FAKE ssh host",
+   "log_line": "sshpass -f curl -p [REDACTED] ssh host"
+  },
+  {
+   "text": "curl -X GET localhost:8080/api/v1/mysql -u admin:S3CRET-FAKE now",
+   "log_line": "curl -X GET localhost:8080/api/v1/mysql -u admin:[REDACTED] now"
+  },
+  {
+   "text": "curl example.com/download/zip -u user:S3CRET-FAKE",
+   "log_line": "curl example.com/download/zip -u user:[REDACTED]"
+  },
+  {
+   "text": "../bin/mysql -u root -pS3CRET-FAKE prod",
+   "log_line": "../bin/mysql -u root -p[REDACTED] prod"
+  },
+  {
+   "text": "/usr/bin/mysql -uroot -pS3CRET-FAKE prod",
+   "log_line": "/usr/bin/mysql -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "backup.tar/mysql -uroot -pS3CRET-FAKE prod",
+   "log_line": "backup.tar/mysql -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "OUT=$(curl -u admin:S3CRET-FAKE https://x.example)",
+   "log_line": "OUT=$(curl -u admin:[REDACTED] https://x.example)"
+  },
+  {
+   "text": "x|curl -u admin:S3CRET-FAKE https://x.example",
+   "log_line": "x|curl -u admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "a;curl -u admin:S3CRET-FAKE https://x.example",
+   "log_line": "a;curl -u admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "true&&curl -u admin:S3CRET-FAKE https://x.example",
+   "log_line": "true&&curl -u admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "→curl -u admin:S3CRET-FAKE https://x.example",
+   "log_line": "→curl -u admin:[REDACTED] https://x.example"
+  },
+  {
+   "text": "été : mysql -uroot -pS3CRET-FAKE prod",
+   "log_line": "été : mysql -uroot -p[REDACTED] prod"
+  },
+  {
+   "text": "curl a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a -u x:S3CRET-FAKE",
+   "log_line": "curl a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a -u x:[REDACTED]"
+  },
+  {
+   "text": "TOKEN=$(curl -u admin:S3CRET-FAKE https://x.example)",
+   "log_line": "TOKEN=****** -u admin:[REDACTED] https://x.example)"
+  },
+  {
+   "text": "curl -u KEY: https://x.example",
+   "log_line": "curl -u [REDACTED]: https://x.example"
+  },
+  {
+   "text": "ran redis-cli -a docker ping and mysql -u mysql -pS3CRET-FAKE db",
+   "log_line": "ran redis-cli -a [REDACTED] ping and mysql -u mysql -p[REDACTED] db"
+  },
+  {
+   "text": "unzip --overwrite=all mysql -P 3306 db",
+   "log_line": "unzip --overwrite=all mysql -P [REDACTED] db"
+  },
+  {
+   "text": "(it ran mysql -p[REDACTED]) then [mysql -p[REDACTED]]",
+   "log_line": "(it ran mysql -p[REDACTED]) then [mysql -p[REDACTED]]"
+  },
+  {
+   "text": "curl a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a -u x:S3CRET-FAKE",
+   "log_line": "curl a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a -u x:S3CRET-FAKE"
+  },
+  {
+   "text": "ran curl -u admin https://x.example",
+   "log_line": "ran curl -u admin https://x.example"
+  },
+  {
+   "text": "mysql -p S3CRET-FAKE prod",
+   "log_line": "mysql -p S3CRET-FAKE prod"
+  },
+  {
+   "text": "curl https://x.example, -u a:S3CRET-FAKE",
+   "log_line": "curl https://x.example, -u a:S3CRET-FAKE"
+  },
+  {
+   "text": "mysql -h db\n-pS3CRET-FAKE prod",
+   "log_line": "mysql -h db\n-pS3CRET-FAKE prod"
+  },
+  {
+   "text": "git-remote-https -u a:S3CRET-FAKE",
+   "log_line": "git-remote-https -u a:S3CRET-FAKE"
+  },
+  {
+   "text": "Some(\"https\") -a a:S3CRET-FAKE",
+   "log_line": "Some(\"https\") -a a:S3CRET-FAKE"
+  },
+  {
+   "text": "foo.curl -u a:S3CRET-FAKE",
+   "log_line": "foo.curl -u a:S3CRET-FAKE"
+  },
+  {
+   "text": "unzip a.zip then mysql -P 3306 db",
+   "log_line": "unzip a.zip then mysql -P 3306 db"
+  },
+  {
+   "text": "unzip a.zip ../bin/mysql -P 3306 db",
+   "log_line": "unzip a.zip ../bin/mysql -P 3306 db"
+  },
+  {
+   "text": "unzip -d out;mysql -P 3306 db",
+   "log_line": "unzip -d out;mysql -P 3306 db"
+  },
+  {
+   "text": "unzip -d docker -o docker -x mysql -P 3306 db",
+   "log_line": "unzip -d docker -o docker -x mysql -P 3306 db"
+  },
+  {
+   "text": "docker run -p 8080:80 nginx",
+   "log_line": "docker run -p 8080:80 nginx"
+  },
+  {
+   "text": "redis-cli -p 6379 ping",
+   "log_line": "redis-cli -p 6379 ping"
+  },
+  {
+   "text": "mysql -P 3306 -h db",
+   "log_line": "mysql -P 3306 -h db"
+  },
+  {
+   "text": "zip -r out.zip dir",
+   "log_line": "zip -r out.zip dir"
+  },
+  {
+   "text": "curl -o out.bin https://example.com/f",
+   "log_line": "curl -o out.bin https://example.com/f"
+  },
+  {
+   "text": "mongosh --port 27017",
+   "log_line": "mongosh --port 27017"
+  },
+  {
+   "text": "the http client sent it",
+   "log_line": "the http client sent it"
+  },
+  {
+   "text": "GET https://example.com/api/v1/items 200",
+   "log_line": "GET https://example.com/api/v1/items 200"
+  },
+  {
+   "text": "",
+   "log_line": ""
+  }
+ ]
+}

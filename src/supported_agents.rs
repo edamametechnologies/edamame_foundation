@@ -1,18 +1,13 @@
-use arc_swap::ArcSwapOption;
+//! The agents this build supports.
+//!
+//! The list is code: an agent is watched by what this build knows of it.
+//! `supported_agents/index.json` of this repository is the same list for the
+//! clients that download it. What adds an agent without a new version is the
+//! signed agent-visibility params ([`crate::published_agents`]).
+
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use tracing::warn;
-
-const CACHE_TTL: Duration = Duration::from_secs(60);
-const EXPECTED_SCHEMA_VERSION: u32 = 1;
-/// Largest registry file read.
-const MAX_REGISTRY_FILE_BYTES: u64 = 16 * 1024 * 1024;
-// This crate owns the canonical registry; agent_security is frozen and no
-// longer receives registry updates.
-const DEFAULT_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/edamametechnologies/edamame_foundation/main/supported_agents/index.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupportedAgentsIndex {
@@ -136,23 +131,8 @@ pub struct AgentE2eConfig {
     pub intent_timeout_seconds: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct LoadedSupportedAgents {
-    pub index: SupportedAgentsIndex,
-    pub registry_dir: Option<PathBuf>,
-    pub source: String,
-}
-
-#[derive(Debug, Clone)]
-struct CachedRegistry {
-    loaded_at: Instant,
-    registry: LoadedSupportedAgents,
-}
-
-/// The last loaded registry, replaced whole on reload: readers take a
-/// lock-free snapshot (no lock is held while a reload reads disk or the
-/// network, as before).
-static REGISTRY_CACHE: Lazy<ArcSwapOption<CachedRegistry>> = Lazy::new(ArcSwapOption::empty);
+/// The agents of this build, in display order.
+static BUILT_IN: Lazy<SupportedAgentsIndex> = Lazy::new(|| builtin_index().for_this_build());
 
 /// An agent home override (`CODEX_HOME`, `HERMES_HOME`), or `None` when it
 /// is unset, empty or blank: `CODEX_HOME=""` must fall back to `~/.codex`,
@@ -427,25 +407,6 @@ impl SupportedAgentDefinition {
     }
 }
 
-pub fn load_supported_agents() -> LoadedSupportedAgents {
-    if let Some(cached) = REGISTRY_CACHE.load_full() {
-        if cached.loaded_at.elapsed() < CACHE_TTL {
-            return cached.registry.clone();
-        }
-    }
-
-    let loaded = try_load_local_registry()
-        .or_else(|| try_load_remote_registry())
-        .unwrap_or_else(builtin_supported_agents);
-
-    REGISTRY_CACHE.store(Some(std::sync::Arc::new(CachedRegistry {
-        loaded_at: Instant::now(),
-        registry: loaded.clone(),
-    })));
-
-    loaded
-}
-
 pub fn supported_agent_types() -> Vec<String> {
     ordered_supported_agents()
         .iter()
@@ -453,8 +414,7 @@ pub fn supported_agent_types() -> Vec<String> {
         .collect()
 }
 
-/// `agents` of the registry and those the published files name, each once:
-/// the registry file may list one this build has no code for.
+/// `agents` and those the published files name, each once.
 fn with_published(
     mut agents: Vec<SupportedAgentDefinition>,
     published: Vec<SupportedAgentDefinition>,
@@ -470,11 +430,11 @@ fn with_published(
     agents
 }
 
-/// The agents of the registry, then those the published files name
+/// The agents of this build, then those the published files name
 /// ([`crate::published_agents`]).
 pub fn ordered_supported_agents() -> Vec<SupportedAgentDefinition> {
     let mut agents = with_published(
-        load_supported_agents().index.agents,
+        BUILT_IN.agents.clone(),
         crate::published_agents::definitions(),
     );
     agents.sort_by(|a, b| {
@@ -490,7 +450,7 @@ pub fn supported_agent_types_display() -> String {
 }
 
 pub fn default_agent_type() -> String {
-    load_supported_agents().index.default_agent_type
+    BUILT_IN.default_agent_type.clone()
 }
 
 pub fn find_supported_agent(agent_type: &str) -> Option<SupportedAgentDefinition> {
@@ -566,131 +526,13 @@ pub fn fleet_workspace_seed_source_entry(root: &Path) -> String {
     format!("\t{}", root.to_string_lossy())
 }
 
+/// The directory of this repository's `supported_agents` on a developer's
+/// machine, for the icons in it. Nothing else is read from there.
 pub fn registry_dir() -> Option<PathBuf> {
-    load_supported_agents().registry_dir
-}
-
-fn try_load_local_registry() -> Option<LoadedSupportedAgents> {
-    for candidate in local_registry_candidates() {
-        if !candidate.exists() {
-            continue;
-        }
-        match read_registry_from_path(&candidate) {
-            Ok(loaded) => return Some(loaded),
-            Err(error) => warn!(
-                "Failed to parse supported-agent registry at {}: {}",
-                candidate.display(),
-                error
-            ),
-        }
-    }
-    None
-}
-
-fn try_load_remote_registry() -> Option<LoadedSupportedAgents> {
-    let url = std::env::var("EDAMAME_SUPPORTED_AGENTS_URL")
-        .unwrap_or_else(|_| DEFAULT_REGISTRY_URL.to_string());
-
-    // reqwest::blocking spawns its own tokio runtime internally. When called
-    // from within an existing tokio async context (e.g. helper gRPC handler),
-    // the nested runtime panics on drop with "Cannot drop a runtime in a
-    // context where blocking is not allowed". Run the blocking HTTP fetch on a
-    // dedicated OS thread to avoid the conflict.
-    let url_clone = url.clone();
-    let result = std::thread::spawn(move || fetch_remote_registry(&url_clone))
-        .join()
-        .unwrap_or_else(|_| {
-            warn!("Supported-agent registry fetch thread panicked");
-            None
-        });
-
-    result
-}
-
-fn fetch_remote_registry(url: &str) -> Option<LoadedSupportedAgents> {
-    let client = match threatmodels_rs::tls::blocking_client_builder()
-        .user_agent("edamame-foundation-supported-agents/1.0")
-        .build()
-    {
-        Ok(client) => client,
-        Err(error) => {
-            warn!(
-                "Failed to build supported-agent registry HTTP client: {}",
-                error
-            );
-            return None;
-        }
-    };
-
-    let response = match client.get(url).send() {
-        Ok(response) => response,
-        Err(error) => {
-            warn!(
-                "Failed to fetch supported-agent registry from {}: {}",
-                url, error
-            );
-            return None;
-        }
-    };
-
-    if !response.status().is_success() {
-        warn!(
-            "Supported-agent registry fetch from {} returned {}",
-            url,
-            response.status()
-        );
-        return None;
-    }
-
-    let body = match response.text() {
-        Ok(body) => body,
-        Err(error) => {
-            warn!(
-                "Failed to read supported-agent registry response body from {}: {}",
-                url, error
-            );
-            return None;
-        }
-    };
-
-    match serde_json::from_str::<SupportedAgentsIndex>(&body) {
-        Ok(index) => {
-            if index.schema_version != EXPECTED_SCHEMA_VERSION {
-                warn!(
-                    "Supported-agent registry from {} has schema_version {} (expected {}); fields may be misinterpreted",
-                    url, index.schema_version, EXPECTED_SCHEMA_VERSION
-                );
-            }
-            Some(LoadedSupportedAgents {
-                index: index.for_this_build(),
-                registry_dir: None,
-                source: url.to_string(),
-            })
-        }
-        Err(error) => {
-            warn!(
-                "Failed to deserialize supported-agent registry from {}: {}",
-                url, error
-            );
-            None
-        }
-    }
-}
-
-fn read_registry_from_path(path: &Path) -> anyhow::Result<LoadedSupportedAgents> {
-    let content = crate::regular_file::read_to_string(path, MAX_REGISTRY_FILE_BYTES)?;
-    let index: SupportedAgentsIndex = serde_json::from_str(&content)?;
-    if index.schema_version != EXPECTED_SCHEMA_VERSION {
-        warn!(
-            "Supported-agent registry from {} has schema_version {} (expected {}); fields may be misinterpreted",
-            path.display(), index.schema_version, EXPECTED_SCHEMA_VERSION
-        );
-    }
-    Ok(LoadedSupportedAgents {
-        index: index.for_this_build(),
-        registry_dir: path.parent().map(Path::to_path_buf),
-        source: path.display().to_string(),
-    })
+    local_registry_candidates()
+        .into_iter()
+        .find(|index| index.is_file())
+        .and_then(|index| index.parent().map(Path::to_path_buf))
 }
 
 fn local_registry_candidates() -> Vec<PathBuf> {
@@ -707,11 +549,7 @@ fn local_registry_candidates() -> Vec<PathBuf> {
     if let Ok(current_dir) = std::env::current_dir() {
         for ancestor in current_dir.ancestors() {
             candidates.push(ancestor.join("supported_agents/index.json"));
-            // This crate now owns the canonical registry. The agent_security
-            // probe stays for the deprecation window: released daemons still
-            // resolve from there.
             candidates.push(ancestor.join("edamame_foundation/supported_agents/index.json"));
-            candidates.push(ancestor.join("agent_security/supported_agents/index.json"));
         }
     }
 
@@ -726,14 +564,6 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     unique
-}
-
-fn builtin_supported_agents() -> LoadedSupportedAgents {
-    LoadedSupportedAgents {
-        index: builtin_index().for_this_build(),
-        registry_dir: None,
-        source: "builtin".to_string(),
-    }
 }
 
 /// The registry as published, built into this client.
@@ -1049,8 +879,8 @@ fn platform_state_dir_for_slug(home: &Path, slug: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// An agent the registry file lists and this build has no code for, that
-    /// the published files name too, is one agent: the registry's.
+    /// An agent of the list that the published files name too is one agent:
+    /// the list's.
     #[test]
     fn a_published_agent_the_registry_lists_is_listed_once() {
         let agent = |agent_type: &str, name: &str| {
@@ -1127,7 +957,7 @@ mod tests {
         assert!(!instruction_root_is_fleet_workspace("cursor"));
     }
 
-    /// The file every client downloads and the copy built into this one are
+    /// The file released clients download and the list built into this one are
     /// the same registry, but for the plugin scripts of the first six: the
     /// file has carried none since plugins are no longer installed from the
     /// app.
@@ -1289,7 +1119,7 @@ mod tests {
                 .map(|metric| (metric["name"].as_str().unwrap_or(""), metric))
                 .collect();
             let sibling = checks["unsecured_cursor"];
-            for agent in builtin_supported_agents().index.agents {
+            for agent in &BUILT_IN.agents {
                 let name = format!("unsecured_{}", agent.agent_type);
                 let check = checks
                     .get(name.as_str())
@@ -1309,23 +1139,47 @@ mod tests {
                 .keys()
                 .filter(|name| name.starts_with("unsecured_"))
                 .count();
-            assert_eq!(
-                checked,
-                builtin_supported_agents().index.agents.len(),
-                "{os}"
-            );
+            assert_eq!(checked, BUILT_IN.agents.len(), "{os}");
         }
     }
 
-    #[cfg(unix)]
+    /// A list on the disk, where a program is started or where a variable
+    /// says, takes no agent off the device and changes none: it says where
+    /// icons are.
     #[test]
-    fn what_is_no_regular_file_is_no_registry() {
-        use crate::regular_file::testing::{answers, put_a_pipe_at};
+    #[serial_test::serial]
+    fn a_list_on_the_disk_leaves_the_agents_as_they_are() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("index.json");
-        put_a_pipe_at(&path);
-        assert!(answers("a registry", move || {
-            read_registry_from_path(&path).is_err()
-        }));
+        let mut index = builtin_index();
+        index.agents.truncate(1);
+        index.agents[0].display_name = "Another name".to_string();
+        index.agents_since_2_4_0.clear();
+        std::fs::write(&path, serde_json::to_string(&index).unwrap()).unwrap();
+        let before = supported_agent_types();
+        let saved = std::env::var("EDAMAME_SUPPORTED_AGENTS_INDEX").ok();
+        std::env::set_var("EDAMAME_SUPPORTED_AGENTS_INDEX", &path);
+        let (types, dir) = (supported_agent_types(), registry_dir());
+        let cursor = find_supported_agent("cursor").map(|agent| agent.display_name);
+        match saved {
+            Some(value) => std::env::set_var("EDAMAME_SUPPORTED_AGENTS_INDEX", value),
+            None => std::env::remove_var("EDAMAME_SUPPORTED_AGENTS_INDEX"),
+        }
+        assert_eq!(types, before);
+        assert_eq!(cursor.as_deref(), Some("EDAMAME for Cursor"));
+        assert_eq!(dir.as_deref(), Some(temp.path()));
+        for coded in [
+            "cursor",
+            "claude_code",
+            "claude_desktop",
+            "codex",
+            "hermes",
+            "openclaw",
+            "cline",
+            "paseo",
+            "pi",
+        ] {
+            assert!(types.iter().any(|agent| agent == coded), "{coded}");
+        }
     }
 }

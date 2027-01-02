@@ -2,11 +2,12 @@
 //! process table, and on Linux the stop itself, of processes each test
 //! starts under names of its own (copies of `sleep` and `sh`).
 
+use super::browsers::Browsers;
 use super::editors::Editors;
 use super::engine::{
-    entry_is_sound, entry_verdict, image_tool_name, is_own_program, run, Detail, Host, Owner, Row,
-    Rules, Sent, Signal, Verdict, ARGV_UNREADABLE, IMAGE_UNREADABLE, PROCESS_UNREADABLE,
-    TABLE_UNREADABLE,
+    entry_is_sound, entry_verdict, image_tool_name, is_own_program, run, Detail, Host, Owner,
+    Program, Row, Rules, Sent, Signal, Verdict, ARGV_UNREADABLE, IMAGE_UNREADABLE,
+    PROCESS_UNREADABLE, TABLE_UNREADABLE,
 };
 use super::services::ServiceManager;
 use super::*;
@@ -14,10 +15,13 @@ use crate::agent_visibility_params::{
     AgentEmbeddedHostJSON, AgentStopEntryJSON, AgentStopPlanJSON,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 /// The services an agent brings.
 mod brought_services;
+/// What runs as the system account.
+mod system_account;
 
 #[test]
 fn the_wire_names_are_lowercase() {
@@ -182,6 +186,7 @@ fn process(pid: u32, ppid: u32, image: &str) -> Process {
             image: Some(image.to_string()),
             started_as: None,
             argv: Some(vec![image.to_string()]),
+            script_file: None,
             owner: Owner::User,
         }),
         on_quit: Reaction::Ends,
@@ -193,6 +198,10 @@ fn process(pid: u32, ppid: u32, image: &str) -> Process {
 impl Process {
     fn argv(mut self, argv: &[&str]) -> Self {
         self.detail.as_mut().unwrap().argv = Some(list(argv));
+        self
+    }
+    fn script_leads_to(mut self, file: &str) -> Self {
+        self.detail.as_mut().unwrap().script_file = Some(file.to_string());
         self
     }
     fn no_argv(mut self) -> Self {
@@ -242,6 +251,8 @@ struct Machine {
     table_reads: Cell<u32>,
     self_pid: u32,
     no_quit_request: Option<&'static str>,
+    /// The processes with a window that can be asked to close.
+    windows: HashSet<u32>,
     /// What happens on the machine right after a signal to this pid.
     after_signal: RefCell<Vec<(u32, Change)>>,
     /// What happens on the machine right before this read of the table.
@@ -269,6 +280,7 @@ impl Machine {
             table_reads: Cell::new(0),
             self_pid: SELF_PID,
             no_quit_request: None,
+            windows: HashSet::new(),
             after_signal: RefCell::new(Vec::new()),
             before_table_read: RefCell::new(Vec::new()),
             homes: HashMap::new(),
@@ -388,6 +400,18 @@ impl Host for Machine {
     }
     fn no_quit_request(&self) -> Option<&'static str> {
         self.no_quit_request
+    }
+    /// The window of a program that is asked closes, or does not, as its
+    /// process takes a request to quit.
+    fn ask_to_close(&self, programs: &[Program], _until: Instant) -> HashSet<u32> {
+        programs
+            .iter()
+            .filter(|program| self.windows.contains(&program.pid))
+            .filter(|program| {
+                self.signal(program.pid, program.start_ms, Signal::Quit) == Sent::Delivered
+            })
+            .map(|program| program.pid)
+            .collect()
     }
     fn services(&self) -> Option<&dyn ServiceManager> {
         self.services
@@ -948,6 +972,137 @@ fn a_platform_without_a_request_to_quit_terminates_and_says_so() {
     );
 }
 
+/// On Windows, a desktop application under a menu, with what it started, and
+/// a command line agent in a terminal.
+fn application_and_command_line() -> Vec<Process> {
+    let editor = "C:\\Users\\u\\Programs\\agent-editor.exe";
+    vec![
+        process(5_000_300, 5_000_200, editor),
+        process(5_000_310, 5_000_300, editor),
+        process(5_000_320, 5_000_300, "C:\\Windows\\System32\\cmd.exe"),
+        process(5_000_400, 5_000_200, "C:\\Users\\u\\bin\\other-cli.exe"),
+    ]
+}
+
+/// An agent that is a whole application, and one that is a command.
+fn application_and_command_plans() -> Vec<(&'static str, AgentStopPlanJSON)> {
+    vec![
+        ("app", plan(vec![], vec![entry(&["agent-editor"])])),
+        ("cli", plan(vec![entry(&["other-cli"])], vec![])),
+    ]
+}
+
+/// The application is asked to close its window and quits, with what it
+/// started; the command, which has no window, is ended at once and is not
+/// waited for.
+#[test]
+fn an_application_is_asked_to_close_and_a_command_is_ended_at_once() {
+    let mut machine = Machine::new(application_and_command_line());
+    machine.no_quit_request = Some("terminated: no window");
+    machine.windows = HashSet::from([5_000_300]);
+    machine.after_signal.borrow_mut().push((
+        5_000_300,
+        Box::new(|processes: &mut Vec<Process>| {
+            for process in processes.iter_mut() {
+                if [5_000_310, 5_000_320].contains(&process.row.pid) {
+                    process.running = false;
+                }
+            }
+        }),
+    ));
+    let mut stop = request(&["app", "cli"], AgentStopAction::Stop);
+    stop.grace_ms = 5_000;
+    let started = Instant::now();
+    let report = run(
+        &stop,
+        &rules_on("windows", &["app", "cli"], &application_and_command_plans()),
+        &machine,
+    );
+    assert!(started.elapsed() < Duration::from_millis(2_000));
+    assert_eq!(
+        rows(&report),
+        vec![
+            (5_000_300, ROLE_HOST, OUTCOME_STOPPED),
+            (5_000_400, ROLE_SEPARABLE, OUTCOME_FORCED),
+            (5_000_310, ROLE_HOST, OUTCOME_STOPPED),
+            (5_000_320, ROLE_DESCENDANT, OUTCOME_STOPPED),
+        ],
+        "{report:?}"
+    );
+    assert_eq!(row_of(&report, 5_000_300).detail, "quit when asked");
+    assert_eq!(
+        row_of(&report, 5_000_310).detail,
+        "ended with the process that started it"
+    );
+    assert_eq!(row_of(&report, 5_000_400).detail, "terminated: no window");
+    // The window is asked before anything is ended, and only what was not
+    // asked is ended by force.
+    assert_eq!(
+        machine.delivered(),
+        vec![(5_000_300, Signal::Quit), (5_000_400, Signal::Force)]
+    );
+}
+
+/// An application that does not close is ended as before, within the grace:
+/// its refusal changes nothing, and the command beside it did not wait.
+#[test]
+fn an_application_that_does_not_close_is_ended_all_the_same() {
+    let mut machine = Machine::new(application_and_command_line());
+    machine.no_quit_request = Some("terminated: no window");
+    machine.windows = HashSet::from([5_000_300]);
+    for process in machine.processes.borrow_mut().iter_mut() {
+        process.on_quit = Reaction::Ignores;
+    }
+    let mut stop = request(&["app", "cli"], AgentStopAction::Stop);
+    stop.grace_ms = 200;
+    let started = Instant::now();
+    let report = run(
+        &stop,
+        &rules_on("windows", &["app", "cli"], &application_and_command_plans()),
+        &machine,
+    );
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < agent_stop_call_budget(200), "{took:?}");
+    assert!(report
+        .processes
+        .iter()
+        .all(|row| row.outcome == OUTCOME_FORCED));
+    assert_eq!(
+        row_of(&report, 5_000_300).detail,
+        "did not quit within 200 ms"
+    );
+    assert_eq!(
+        row_of(&report, 5_000_310).detail,
+        "still running 200 ms after the request to quit"
+    );
+    assert_eq!(
+        machine.delivered(),
+        vec![
+            (5_000_300, Signal::Quit),
+            (5_000_400, Signal::Force),
+            (5_000_300, Signal::Force),
+            (5_000_310, Signal::Force),
+            (5_000_320, Signal::Force),
+        ]
+    );
+
+    // A caller that gives no grace asks nothing.
+    let mut machine = Machine::new(application_and_command_line());
+    machine.no_quit_request = Some("terminated: no window");
+    machine.windows = HashSet::from([5_000_300]);
+    stop.grace_ms = 0;
+    run(
+        &stop,
+        &rules_on("windows", &["app", "cli"], &application_and_command_plans()),
+        &machine,
+    );
+    assert!(machine
+        .delivered()
+        .iter()
+        .all(|(_, signal)| *signal == Signal::Force));
+}
+
 /// What still runs after the grace is forced from the top down. A process
 /// that starts again what ends under it is ended before it can: forced
 /// after its worker, it would leave a new worker that no row names.
@@ -1072,14 +1227,14 @@ fn this_process_its_ancestors_and_our_programs_are_never_stopped() {
 }
 
 #[test]
-fn a_process_of_the_system_account_is_stopped_only_when_the_plan_says_so() {
+fn a_process_of_the_system_account_is_not_stopped_for_its_name_unless_the_plan_says_so() {
     let processes = || {
         vec![
             process(5_000_300, 1, "/usr/local/bin/agent-cli").owned_by(Owner::Privileged),
             process(5_000_400, 1, "/usr/local/bin/agent-cli").owned_by(Owner::Unknown),
             process(5_000_500, 5_000_200, "/home/u/bin/agent-cli"),
             // Started by the user's agent as the system account.
-            process(5_000_510, 5_000_500, "/usr/bin/apt").owned_by(Owner::Privileged),
+            process(5_000_510, 5_000_500, "/usr/bin/curl").owned_by(Owner::Privileged),
         ]
     };
     let machine = Machine::new(processes());
@@ -1099,11 +1254,15 @@ fn a_process_of_the_system_account_is_stopped_only_when_the_plan_says_so() {
     );
     assert_eq!(
         row_of(&report, 5_000_300).detail,
-        "runs as the system account"
+        "runs as the system account, and only its name says it is this agent"
     );
     assert_eq!(
         row_of(&report, 5_000_400).detail,
         "its owner could not be read"
+    );
+    assert_eq!(
+        row_of(&report, 5_000_510).detail,
+        "runs as the system account"
     );
     assert_eq!(machine.delivered(), vec![(5_000_500, Signal::Quit)]);
 
@@ -1115,14 +1274,16 @@ fn a_process_of_the_system_account_is_stopped_only_when_the_plan_says_so() {
         &rules(&["ag"], &privileged),
         &machine,
     );
-    assert!(
-        report
-            .processes
-            .iter()
-            .all(|row| row.outcome == OUTCOME_STOPPED),
-        "{report:?}"
+    // An owner that could not be read stays a reason to leave it alone.
+    assert_eq!(
+        rows(&report),
+        vec![
+            (5_000_300, ROLE_SEPARABLE, OUTCOME_STOPPED),
+            (5_000_400, ROLE_SEPARABLE, OUTCOME_REFUSED),
+            (5_000_500, ROLE_SEPARABLE, OUTCOME_STOPPED),
+            (5_000_510, ROLE_DESCENDANT, OUTCOME_STOPPED),
+        ]
     );
-    assert_eq!(report.processes.len(), 4);
 }
 
 fn root_of(pid: u32, image: &str) -> Option<ProcessRef> {
@@ -1460,6 +1621,13 @@ fn an_image_names_its_tool() {
     for (image, tool) in [
         ("/usr/local/bin/claude", Some("claude")),
         ("C:\\Users\\u\\AppData\\Local\\Programs\\cursor\\Cursor.exe", Some("cursor")),
+        // Renamed by the update that took its place, while it runs.
+        ("C:\\Users\\u\\.grok\\bin\\grok.exe.old", Some("grok")),
+        (
+            "C:\\Users\\u\\.local\\bin\\claude.exe.old.1767225600000",
+            Some("claude"),
+        ),
+        ("C:\\tools\\.exe.old", Some(".exe.old")),
         // A release installed under its version number.
         ("/home/u/.local/share/claude/versions/2.1.251", Some("claude")),
         ("/opt/tool/current/1.4.0-beta.2", Some("tool")),
@@ -1520,7 +1688,12 @@ fn a_name_matches_whole_and_an_excluded_place_never() {
 fn a_script_runtime_is_an_agents_by_its_script_or_its_title_only() {
     // A runtime's name alone is every program that runs on it.
     let bare = entry(&["node", "python"]);
-    for image in ["/usr/bin/node", "/usr/bin/python3.12", "/usr/bin/node22"] {
+    for image in [
+        "/usr/bin/node",
+        "/usr/bin/python3.12",
+        "/usr/bin/node22",
+        "/usr/bin/node-22",
+    ] {
         assert_eq!(
             verdict(&bare, &process(7, 1, image)),
             Verdict::No,
@@ -1565,10 +1738,35 @@ fn a_script_runtime_is_an_agents_by_its_script_or_its_title_only() {
         ),
         Verdict::No
     );
+    // The package's command is a link: where it leads is the script.
+    let command = node(&["node", "/usr/local/bin/agent-cli"]);
+    assert_eq!(verdict(&package, &command), Verdict::No);
+    assert_eq!(
+        verdict(
+            &package,
+            &command
+                .clone()
+                .script_leads_to("/usr/local/bin/../lib/node_modules/@Vendor/Agent/cli.js")
+        ),
+        Verdict::Yes
+    );
+    assert_eq!(
+        verdict(
+            &package,
+            &command.script_leads_to("/usr/local/bin/../lib/node_modules/other/cli.js")
+        ),
+        Verdict::No
+    );
     // The title the program gave itself, whole.
     assert_eq!(verdict(&package, &node(&["agent"])), Verdict::Yes);
     assert_eq!(verdict(&package, &node(&["agent", "serve"])), Verdict::No);
     assert_eq!(verdict(&package, &node(&["node", "agent"])), Verdict::No);
+    // Fedora calls the runtime after its version.
+    let fedora = |argv: &[&str]| process(7, 1, "/usr/bin/node-22").argv(argv);
+    assert_eq!(verdict(&package, &fedora(&["agent"])), Verdict::Yes);
+    let cli = "/usr/local/lib/node_modules/@vendor/agent/cli.js";
+    assert_eq!(verdict(&package, &fedora(&["node", cli])), Verdict::Yes);
+    assert_eq!(verdict(&package, &fedora(&["node", "agent"])), Verdict::No);
     // A title is a runtime's of `title_runtimes` only.
     let mut python = entry(&["python"]);
     python.titles = list(&["agent"]);
@@ -1586,6 +1784,94 @@ fn a_script_runtime_is_an_agents_by_its_script_or_its_title_only() {
         ),
         Verdict::Yes
     );
+}
+
+/// A file named after its release is the tool's where the entry says the
+/// place of its program, and there only.
+#[test]
+fn a_release_in_the_name_of_a_file_is_the_tools_at_its_place() {
+    let mut tool = entry(&["tool"]);
+    let release = process(7, 1, "/home/u/.tool/bin/tool-1.0.122");
+    assert_eq!(verdict(&tool, &release), Verdict::No);
+    tool.path_needles = list(&["/.tool/bin/"]);
+    assert_eq!(verdict(&tool, &release), Verdict::Yes);
+    for (image, expected) in [
+        ("/home/u/.tool/bin/tool-1.0.122-beta.1", Verdict::Yes),
+        ("/home/u/.tool/bin/tool-helper", Verdict::No),
+        ("/home/u/.tool/bin/tool-7", Verdict::No),
+        ("/home/u/.tool/bin/other-1.0.122", Verdict::No),
+        ("/usr/bin/tool-1.0.122", Verdict::No),
+    ] {
+        assert_eq!(verdict(&tool, &process(7, 1, image)), expected, "{image}");
+    }
+}
+
+/// Grok, known from the published files alone, is recognised where its
+/// installers put it, and nothing of it is acted on before it was measured.
+#[test]
+fn grok_is_recognised_where_its_installers_put_it() {
+    let published = crate::agent_visibility_params::agent_stop_plan("grok").expect("a plan");
+    assert!(published.validated_platforms.is_empty());
+    assert!(crate::published_agents::known_only_from_published_files(
+        "grok"
+    ));
+    let package = "/usr/lib/node_modules/@xai-official/grok/bin";
+    for (platform, ours, others) in [
+        (
+            "linux",
+            vec![
+                "/home/u/.grok/downloads/grok-linux-x86_64".to_string(),
+                "/home/u/.grok/bin/grok-1.0.122".to_string(),
+                format!("{package}/grok-native"),
+            ],
+            vec!["/usr/bin/grok", "/usr/bin/ngrok", "/home/u/.grok/bin/rg"],
+        ),
+        (
+            "macos",
+            vec![
+                "/Users/u/.grok/downloads/grok-macos-aarch64".to_string(),
+                "/Users/u/.grok/bin/grok-1.0.122".to_string(),
+            ],
+            vec!["/opt/homebrew/bin/grok", "/Users/u/bin/agent"],
+        ),
+        (
+            "windows",
+            vec![
+                r"C:\Users\u\.grok\bin\grok.exe".to_string(),
+                r"C:\Users\u\.grok\bin\agent.exe".to_string(),
+                r"C:\Users\u\.grok\bin\gork.exe".to_string(),
+                // It updated itself while it ran.
+                r"C:\Users\u\.grok\bin\grok.exe.old".to_string(),
+            ],
+            vec![r"C:\tools\agent.exe", r"C:\tools\grok.exe"],
+        ),
+    ] {
+        let rules = rules_for(platform, &["grok"], &[("grok", published.clone())], true);
+        assert!(rules.with_unsound_entry.is_empty(), "{platform}");
+        let mut processes: Vec<Process> = (0..)
+            .zip(&ours)
+            .map(|(n, image)| process(5_000_600 + n, 1, image))
+            .collect();
+        processes.extend(
+            (0..)
+                .zip(&others)
+                .map(|(n, image)| process(5_000_650 + n, 1, image)),
+        );
+        processes.push(
+            process(5_000_700, 1, "/usr/bin/node").argv(&["node", &format!("{package}/grok")]),
+        );
+        let machine = Machine::new(processes);
+        let report = run(
+            &request(&["grok"], AgentStopAction::Probe),
+            &rules,
+            &machine,
+        );
+        let mut found: Vec<u32> = report.processes.iter().map(|row| row.pid).collect();
+        found.sort_unstable();
+        let mut expected: Vec<u32> = (5_000_600..).take(ours.len()).collect();
+        expected.push(5_000_700);
+        assert_eq!(found, expected, "{platform}: {report:?}");
+    }
 }
 
 #[test]
@@ -2232,8 +2518,9 @@ fn a_plan_never_claims_what_cannot_be_an_agents() {
 }
 
 /// An agent this build has no code for is stopped on evidence only, and never
-/// as the system account; the same plan of an agent the code knows is used as
-/// it is written.
+/// as the system account, whatever knows it; the same plan of an agent the
+/// code knows is used as it is written, and its evidence counts for the
+/// system account too.
 #[test]
 fn an_agent_known_from_the_published_files_only_is_held_to_evidence() {
     let machine_of = || {
@@ -2275,7 +2562,7 @@ fn an_agent_known_from_the_published_files_only_is_held_to_evidence() {
         (
             "evidence of its own",
             plan(vec![evidenced.clone()], Vec::new()),
-            (vec![5_000_300], false),
+            (vec![5_000_300, 5_000_320], false),
             (vec![5_000_300], false),
         ),
         (
@@ -2308,7 +2595,7 @@ fn an_agent_known_from_the_published_files_only_is_held_to_evidence() {
         (
             "an entry that counts beside one that does not",
             plan(vec![entry(&["chrome"]), evidenced], Vec::new()),
-            (vec![5_000_300, 5_000_330], false),
+            (vec![5_000_300, 5_000_320, 5_000_330], false),
             (vec![5_000_300], true),
         ),
         (
@@ -2355,6 +2642,75 @@ fn every_published_entry_is_sound() {
 const EXTENSION: &str = "~/.editor/extensions/tool-*";
 
 /// The rules of `tool`, which can run on its own or inside `editor`.
+/// Calls the system holds do not pile up: one too many is refused, and the
+/// next one runs once another has ended.
+#[test]
+fn a_call_too_many_is_refused() {
+    let calls = AtomicUsize::new(0);
+    let mut held: Vec<Call> = (0..MOST_AT_ONCE)
+        .map(|_| Call::start(&calls).expect("there is room"))
+        .collect();
+    assert!(Call::start(&calls).is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), MOST_AT_ONCE);
+    held.pop();
+    assert!(Call::start(&calls).is_some());
+    held.clear();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+/// An agent that opened a page started its user's browser with it: the
+/// browser and its own processes are left alone and not named. One the agent
+/// drives ends with the agent, as everything else it started.
+#[test]
+fn a_browser_the_agent_opened_on_a_page_is_left_open() {
+    const BROWSER: &str = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    let page = [BROWSER, "--single-argument", "https://example.com/device"];
+    let machine = || {
+        Machine::new(vec![
+            process(5_000_300, 1, "C:\\Users\\dev\\tool\\tool.exe"),
+            process(5_000_301, 5_000_300, BROWSER).argv(&page),
+            process(5_000_302, 5_000_301, BROWSER).argv(&[BROWSER, "--type=renderer"]),
+            process(5_000_303, 5_000_300, BROWSER).argv(&[BROWSER, "--remote-debugging-pipe"]),
+            process(5_000_304, 5_000_303, BROWSER).argv(&[BROWSER, "--type=renderer"]),
+            process(5_000_305, 5_000_300, "C:\\Windows\\System32\\where.exe"),
+        ])
+    };
+    let mut rules = rules_on(
+        "windows",
+        &["tool"],
+        &[("tool", plan(vec![entry(&["tool"])], vec![]))],
+    );
+    rules.browsers = Browsers::of(
+        crate::agent_visibility_params::agent_opened_browsers().as_ref(),
+        "windows",
+    );
+    let named = |report: &AgentStopReport| -> Vec<u32> {
+        let mut pids: Vec<u32> = report.processes.iter().map(|row| row.pid).collect();
+        pids.sort_unstable();
+        pids
+    };
+    let the_agents = [5_000_300, 5_000_303, 5_000_304, 5_000_305];
+
+    let host = machine();
+    let probe = run(&request(&["tool"], AgentStopAction::Probe), &rules, &host);
+    assert_eq!(named(&probe), the_agents, "{probe:?}");
+    let stop = run(&request(&["tool"], AgentStopAction::Stop), &rules, &host);
+    assert_eq!(named(&stop), the_agents, "{stop:?}");
+    assert!(the_agents.iter().all(|pid| !host.is_running(*pid)));
+    assert!([5_000_301, 5_000_302]
+        .iter()
+        .all(|pid| host.is_running(*pid)));
+
+    // Without the published browsers, all of it is below the agent.
+    rules.browsers = Browsers::default();
+    let stop = run(
+        &request(&["tool"], AgentStopAction::Stop),
+        &rules,
+        &machine(),
+    );
+    assert_eq!(stop.processes.len(), 6, "{stop:?}");
+}
+
 fn rules_with_editor(agents: &[&str]) -> Rules {
     let editors = BTreeMap::from([(
         "tool".to_string(),
@@ -2523,6 +2879,55 @@ fn an_editor_is_shown_only_when_it_holds_the_extension() {
     let report = run(&probe, &rules, &unknown);
     assert!(report.measured && report.processes.is_empty());
     assert!(report.detail.contains("inside an editor"), "{report:?}");
+}
+
+/// On a Mac an editor can run from a file that has the name of the kit it is
+/// made with. It is told by the name of its application, once: neither its
+/// helper programs nor another application made with that kit are.
+#[test]
+fn an_editor_on_a_mac_is_told_by_the_name_of_its_application() {
+    use crate::agent_visibility_params::agent_embedded_hosts;
+    let published = agent_embedded_hosts();
+    for (application, folder) in [
+        ("Visual Studio Code", "~/.vscode/"),
+        ("Visual Studio Code - Insiders", "~/.vscode-insiders/"),
+        ("VSCodium", "~/.vscode-oss/"),
+        ("Windsurf", "~/.windsurf/"),
+    ] {
+        let bundle = format!("/Applications/{application}.app/Contents");
+        let mut machine = Machine::new(vec![
+            process(5_000_500, 1, &format!("{bundle}/MacOS/Electron")),
+            process(
+                5_000_501,
+                5_000_500,
+                &format!("{bundle}/Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
+            ),
+            process(
+                5_000_510,
+                1,
+                "/Applications/Chat.app/Contents/MacOS/Electron",
+            ),
+        ]);
+        let folders: Vec<String> = published["cline"]
+            .iter()
+            .flat_map(|editor| editor.folders.clone())
+            .filter(|held| held.starts_with(folder))
+            .collect();
+        assert!(!folders.is_empty(), "{folder}");
+        machine.homes = [5_000_500, 5_000_501, 5_000_510]
+            .map(|pid| (pid, folders.clone()))
+            .into();
+        let rules = Rules {
+            editors: Editors::of(&list(&["cline"]), &published, "macos"),
+            ..rules_on("macos", &["cline"], &[("cline", plan(vec![], vec![]))])
+        };
+        let probe = request(&["cline"], AgentStopAction::Probe);
+        assert_eq!(
+            rows(&run(&probe, &rules, &machine)),
+            [(5_000_500, ROLE_EMBEDDED, OUTCOME_LEFT_OPEN)],
+            "{application}"
+        );
+    }
 }
 
 /// The home of a process is its account's, and a folder is looked for there.
@@ -2809,7 +3214,7 @@ mod homes {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod real_processes {
     use super::super::engine::{run, Detail, Host, Row, Rules, Sent, Signal};
-    use super::super::system::System;
+    use super::super::system::{script_file_of, System};
     use super::*;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -2892,8 +3297,8 @@ mod real_processes {
     impl Stage {
         /// Why this machine cannot run a test of this module, when it
         /// cannot. `stops` is for a test that asks the engine to stop what
-        /// it started: a process of the system account is refused by design
-        /// ("runs as the system account"), so such a test needs an ordinary
+        /// it started: a process of the system account that is known by its
+        /// name only is refused by design, so such a test needs an ordinary
         /// account.
         fn unfit(stops: bool) -> Option<&'static str> {
             static COPIES_RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2911,7 +3316,7 @@ mod real_processes {
             // SAFETY: takes no argument and cannot fail.
             if stops && unsafe { libc::geteuid() } == 0 {
                 return Some(
-                    "the tests run as the system account, whose processes are never stopped",
+                    "the tests run as the system account, whose processes are not stopped for a name",
                 );
             }
             None
@@ -3141,6 +3546,9 @@ mod real_processes {
         }
         fn no_quit_request(&self) -> Option<&'static str> {
             System.no_quit_request()
+        }
+        fn ask_to_close(&self, programs: &[Program], until: Instant) -> HashSet<u32> {
+            System.ask_to_close(programs, until)
         }
         fn services(&self) -> Option<&dyn ServiceManager> {
             None
@@ -3534,6 +3942,46 @@ mod real_processes {
         }
     }
 
+    /// Run as root, the agent's program at the agent's place is stopped with
+    /// what it started, and the same program elsewhere is refused. Only the
+    /// system account can start one: said and not run for any other.
+    #[test]
+    fn an_agent_of_the_system_account_is_stopped_at_its_place_only() {
+        // SAFETY: takes no argument and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("real_processes: not run: the tests do not run as the system account");
+            return;
+        }
+        let Some(mut stage) = Stage::for_any_account() else {
+            return;
+        };
+        let name = stage.name("agent");
+        let agent = stage.root.join(format!("{}-home", stage.label)).join(&name);
+        stage.copy_to(SHELL, &agent);
+        let elsewhere = stage.root.join("elsewhere").join(&name);
+        stage.copy_to(SHELL, &elsewhere);
+        let tool = stage.sleeper("tool");
+        let script = format!("{} 300 & wait", tool.display());
+        let agent_pid = stage.start(&agent, &["-c", &script], false);
+        let its_tool = stage.child_of(agent_pid, &tool);
+        let elsewhere_pid = stage.start(&elsewhere, &["-c", &script], false);
+        let its_own_tool = stage.child_of(elsewhere_pid, &tool);
+
+        let rules = Rules {
+            places: HashMap::from([("ag".to_string(), vec![format!("/{}-home/", stage.label)])]),
+            ..stage.rules(plan(vec![stage.entry(&["agent"])], Vec::new()))
+        };
+        let host = Watched::new();
+        let report = run(&stop(3_000), &rules, &host);
+        assert_eq!(
+            row_of(&report, elsewhere_pid).detail,
+            super::super::engine::KNOWN_BY_NAME_ONLY
+        );
+        assert_eq!(row_of(&report, its_tool).outcome, OUTCOME_STOPPED);
+        assert!(!alive(agent_pid) && !alive(its_tool), "{report:?}");
+        assert!(alive(elsewhere_pid) && alive(its_own_tool), "{report:?}");
+    }
+
     /// A program is known by the file it runs, not by the link that started
     /// it: the agent's program started through a link of another name is the
     /// agent, and another program started through a link that has the
@@ -3637,60 +4085,124 @@ mod real_processes {
         assert!(!alive(removed_pid) && !alive(replaced_pid));
     }
 
-    /// A runtime is the agent's by the script it runs. Another script on
-    /// the same runtime is not; nor, as the plans stand, is the agent's
-    /// script started through a link in another directory: its command
-    /// line holds the link's path, not where the link leads.
+    /// A runtime is the agent's by the script it runs, also when it was
+    /// started through a link in another directory, as the command of a
+    /// package is. Another script on the same runtime is not, through a link
+    /// or without one.
     #[test]
-    fn a_runtime_is_the_agents_by_the_script_path_on_its_command_line() {
+    fn a_runtime_is_the_agents_by_the_script_it_runs_and_through_its_link() {
         let Some(mut stage) = Stage::new() else {
             return;
         };
-        let runtime = stage.program("rt", SHELL);
+        let runtime = stage.root.join("rt/node");
+        stage.copy_to(SHELL, &runtime);
         let tool = stage.sleeper("tool");
         let package = stage
             .root
             .join("lib/node_modules")
             .join(format!("{}-pkg", stage.label));
-        std::fs::create_dir_all(&package).expect("the directory");
-        std::fs::create_dir_all(stage.root.join("bin")).expect("the directory");
-        std::fs::create_dir_all(stage.root.join("work")).expect("the directory");
+        for directory in [&package, &stage.root.join("bin"), &stage.root.join("work")] {
+            std::fs::create_dir_all(directory).expect("the directory");
+        }
         let body = format!("{} 300 & wait\n", tool.display());
         let script = package.join("cli.sh");
         std::fs::write(&script, &body).expect("the script");
         let unrelated = stage.root.join("work/job.sh");
         std::fs::write(&unrelated, &body).expect("the script");
-        let link = stage.root.join("bin").join(stage.name("cli"));
-        std::os::unix::fs::symlink(&script, &link).expect("a link");
+        // The command as a package manager makes it, and a user's own link
+        // to that command.
+        let link = |target: &Path, role: &str| {
+            let link = stage.root.join("bin").join(stage.name(role));
+            std::os::unix::fs::symlink(target, &link).expect("a link");
+            link
+        };
+        let relative = Path::new("../lib/node_modules")
+            .join(format!("{}-pkg", stage.label))
+            .join("cli.sh");
+        let command = link(&relative, "cli");
+        let own_link = link(&command, "mine");
+        let unrelated_link = link(&unrelated, "job");
 
         let directory = stage.root.clone();
         let mut start = |script: &Path| {
             let script = script.to_string_lossy().into_owned();
             let pid = stage.start_through(&runtime, &runtime, &[&script], &directory);
-            (pid, stage.child_of(pid, &tool))
+            [pid, stage.child_of(pid, &tool)]
         };
-        let (agent_pid, agent_tool) = start(&script);
-        let (unrelated_pid, unrelated_tool) = start(&unrelated);
-        let (linked_pid, linked_tool) = start(&link);
+        let agents = [start(&script), start(&command), start(&own_link)];
+        let others = [start(&unrelated), start(&unrelated_link)];
 
-        let mut entry = stage.entry(&["rt"]);
+        let mut entry = entry(&["node"]);
         entry.script_needles = vec![format!("node_modules/{}-pkg/", stage.label)];
         let rules = stage.rules(plan(vec![entry], Vec::new()));
         assert!(rules.with_unsound_entry.is_empty());
-        let host = Watched::new();
-        let report = run(&stop(3_000), &rules, &host);
+        let report = run(&stop(3_000), &rules, &Watched::new());
+        let mut found: Vec<(u32, &str)> = report
+            .processes
+            .iter()
+            .map(|row| (row.pid, row.role.as_str()))
+            .collect();
+        found.sort_unstable();
+        let mut expected: Vec<(u32, &str)> = agents
+            .iter()
+            .flat_map(|[agent, tool]| [(*agent, ROLE_SEPARABLE), (*tool, ROLE_DESCENDANT)])
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{report:?}");
+        assert!(agents.iter().flatten().all(|pid| !alive(*pid)));
+        assert!(others.iter().flatten().all(|pid| alive(*pid)));
+    }
+
+    /// The link is read for a user's runtime only: the system account's
+    /// commands can be in a folder a user may write to, and what a link says
+    /// there is no evidence against a process of that account.
+    #[test]
+    fn the_link_of_a_script_is_read_for_a_users_runtime_only() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let link = directory.path().join("command");
+        std::os::unix::fs::symlink("../lib/pkg/cli.js", &link).expect("a link");
+        let link = link.to_string_lossy().into_owned();
+        let read = |image: &str, script: &str, owner| {
+            script_file_of(
+                Some(image),
+                &list(&["node", "--no-warnings", script, "--go"]),
+                owner,
+                &std::cell::OnceCell::new(),
+            )
+        };
+        let leads_to = directory
+            .path()
+            .join("../lib/pkg/cli.js")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
-            rows_once_it_ended(&report, &host, agent_pid),
-            vec![
-                (agent_pid, ROLE_SEPARABLE, OUTCOME_STOPPED),
-                (agent_tool, ROLE_DESCENDANT, OUTCOME_STOPPED),
-            ],
-            "{report:?}"
+            read("/usr/bin/node", &link, Owner::User).as_deref(),
+            Some(leads_to.as_str())
         );
-        assert!(!alive(agent_pid) && !alive(agent_tool));
-        for pid in [unrelated_pid, unrelated_tool, linked_pid, linked_tool] {
-            assert!(alive(pid), "{pid}");
-        }
+        assert_eq!(read("/usr/bin/node", &link, Owner::Privileged), None);
+        assert_eq!(read("/usr/bin/node", &link, Owner::Unknown), None);
+        assert_eq!(read("/usr/bin/vim", &link, Owner::User), None);
+        assert_eq!(read("/usr/bin/node", "command", Owner::User), None);
+        // On another machine, which may not answer, no link is read.
+        let share = directory.path().canonicalize().expect("a directory");
+        let away = crate::agent_folders::disks::Disks::for_tests(&[
+            (std::path::Path::new("/"), true),
+            (&share, false),
+        ]);
+        assert_eq!(
+            script_file_of(
+                Some("/usr/bin/node"),
+                &list(&["node", &link]),
+                Owner::User,
+                &std::cell::OnceCell::from(away),
+            ),
+            None
+        );
+        // Links that lead to each other end.
+        let (one, two) = (directory.path().join("one"), directory.path().join("two"));
+        std::os::unix::fs::symlink(&two, &one).expect("a link");
+        std::os::unix::fs::symlink(&one, &two).expect("a link");
+        assert!(read("/usr/bin/node", &one.to_string_lossy(), Owner::User).is_some());
     }
 
     /// What the agent detached from itself (its starter gone, the process

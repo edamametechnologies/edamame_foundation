@@ -24,6 +24,7 @@ pub const UTILITY_ORDER_NAMES: &[&str] = &[
     "broadcast_ping",
     "clear_capture_sessions",
     "clear_file_events",
+    "collect_agent_folders",
     "collect_agent_transcripts",
     "collect_agent_visibility",
     "collect_sensor_coverage",
@@ -33,11 +34,13 @@ pub const UTILITY_ORDER_NAMES: &[&str] = &[
     "create_custom_whitelists",
     "detect_agent_clis",
     "get_blacklists",
+    "get_capture_run",
     "get_file_events",
     "get_file_monitor_status",
     "get_filter",
     "get_logs",
     "get_managed_secrets",
+    "get_name_lookup",
     "get_neighbors",
     "get_packet_stats",
     "get_peer_ids",
@@ -56,9 +59,11 @@ pub const UTILITY_ORDER_NAMES: &[&str] = &[
     "mdns_resolve",
     "merge_custom_whitelists",
     "model_authenticity",
+    "note_user_quit",
     "process_credential_signals",
     "process_events_since",
     "process_open_files",
+    "project_instruction_hosts",
     "read_instruction_content",
     "record_own_check_processes",
     "resolve_rpc_peer",
@@ -71,6 +76,7 @@ pub const UTILITY_ORDER_NAMES: &[&str] = &[
     "set_custom_whitelists",
     "set_error_reporting",
     "set_filter",
+    "set_name_lookup",
     "set_whitelist",
     "start_capture",
     "start_file_monitor",
@@ -81,6 +87,18 @@ pub const UTILITY_ORDER_NAMES: &[&str] = &[
 
 /// Utility orders whose response carries secrets: never logged, even at trace.
 pub const SECRET_BEARING_UTILITY_ORDERS: &[&str] = &["get_managed_secrets"];
+
+/// Utility orders that do something a second time when they are sent a second
+/// time: a file manager window, a terminal with the agent at work, a run of
+/// the agent's CLI on the user's plan. Once the call was made they are not
+/// sent again ([`helper_run`]). Every other order reads, or sets a state it
+/// leaves as it is the second time (a stop or a quarantine included, which
+/// must arrive).
+const UTILITY_ORDERS_SENT_ONCE: &[&str] = &[
+    "reveal_path_in_file_manager",
+    "run_agent_cli_fix_interactive",
+    "run_agent_cli_insight",
+];
 
 /// Utility orders whose response the client traces by its size only: it is
 /// large, and what an extractor kept of transcript lines is not trace
@@ -109,11 +127,13 @@ pub const BUDGETED_REPLY_ARG: &str = "budgeted";
 /// sessions' processes (at most 100 a process,
 /// `flodbadd::open_files::MAX_OPEN_FILES`, for up to the 1,024 processes the
 /// open-file order takes). At an average path of 200 bytes that is about
-/// 22 MB of JSON; 4 MiB holds about 20,000 paths, which a busy host reaches,
-/// and an order the helper refuses degrades every tick that sends it. The
+/// 22 MB of JSON; 4 MiB holds about 20,000 paths, which a busy host reaches.
+/// Since 2.4.3 the core sends the head of that list, as much as the scan's
+/// time could read, and says that the rest was not scanned. The
 /// other lists are capped (512 dev-tree paths, 512 binaries, 1,024 pids);
 /// the capture policy carries whatever whitelists and blacklists the
-/// operator set. 64 MiB keeps three times that worst path list. The orders
+/// operator set, and is what this bound is for. A request above it is not
+/// sent ([`request_was_too_large`]). The orders
 /// of one connection have limits of their own
 /// ([`HELPER_ORDERS_PER_CONNECTION`], [`HELPER_STREAMS_PER_CONNECTION`]).
 pub const HELPER_REQUEST_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -324,6 +344,23 @@ async fn helper_run(
 ) -> Result<String> {
     trace!("helper_run {} / {}", ordertype, subordertype);
 
+    // Each field with the most its tag and length take.
+    let fields = [
+        ordertype,
+        subordertype,
+        arg1,
+        arg2,
+        signature,
+        CARGO_PKG_VERSION,
+    ];
+    let bytes = fields.iter().map(|field| field.len() + 11).sum::<usize>();
+    if bytes > HELPER_REQUEST_MAX_BYTES {
+        return Err(anyhow::Error::new(RequestTooLarge {
+            order: subordertype.to_string(),
+            bytes,
+        }));
+    }
+
     let result = helper_run_with_channel(
         ordertype,
         subordertype,
@@ -344,6 +381,10 @@ async fn helper_run(
         // asking again gets the same answer, and a fresh connection is one
         // more accept the helper may have no place for.
         Err(failure) if !failure.channel_in_doubt => Err(failure.error),
+        Err(failure) if !failure.may_be_sent_again(subordertype) => {
+            invalidate_channel_cache();
+            Err(failure.error)
+        }
         Err(failure) => {
             warn!(
                 "gRPC call {} / {} failed on cached channel, retrying with fresh connection: {}",
@@ -377,6 +418,16 @@ struct CallFailure {
     /// the helper (or the codec at either end) returned, and the call's own
     /// timeout, leave the channel as it is.
     channel_in_doubt: bool,
+    /// The call was made: the helper may have run the order, whatever became
+    /// of the answer.
+    call_made: bool,
+}
+
+impl CallFailure {
+    fn may_be_sent_again(&self, subordertype: &str) -> bool {
+        self.channel_in_doubt
+            && !(self.call_made && UTILITY_ORDERS_SENT_ONCE.contains(&subordertype))
+    }
 }
 
 /// Whether a status put the channel in doubt: one tonic derived from a
@@ -423,6 +474,43 @@ pub fn helper_answered_with_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A request above [`HELPER_REQUEST_MAX_BYTES`], which was not sent.
+#[derive(Debug)]
+struct RequestTooLarge {
+    order: String,
+    bytes: usize,
+}
+
+impl std::fmt::Display for RequestTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Request {} not sent to helper: {} bytes, the most is {}",
+            self.order, self.bytes, HELPER_REQUEST_MAX_BYTES
+        )
+    }
+}
+
+impl std::error::Error for RequestTooLarge {}
+
+/// Whether an order failed for the size of its request or of its reply: this
+/// side did not send it, or the codec at either end refused it
+/// (`OutOfRange`, `ResourceExhausted`, which the helper returns for nothing
+/// else). The helper is there and nothing was measured: asking again gets the
+/// same answer, but it is none of [`helper_answered_with_error`]'s, which some
+/// callers read as an order the helper does not have.
+pub fn request_was_too_large(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<RequestTooLarge>()
+            || cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
+                matches!(
+                    status.code(),
+                    tonic::Code::OutOfRange | tonic::Code::ResourceExhausted
+                ) && std::error::Error::source(status).is_none()
+            })
+    })
+}
+
 async fn helper_run_with_channel(
     ordertype: &str,
     subordertype: &str,
@@ -439,6 +527,7 @@ async fn helper_run_with_channel(
         .map_err(|error| CallFailure {
             error,
             channel_in_doubt: true,
+            call_made: false,
         })?;
 
     let mut client = EdamameHelperClient::new(channel)
@@ -460,6 +549,7 @@ async fn helper_run_with_channel(
             return Err(CallFailure {
                 channel_in_doubt: status_puts_channel_in_doubt(&status),
                 error: helper_status_error(ordertype, subordertype, status),
+                call_made: true,
             })
         }
         Err(_) => {
@@ -472,6 +562,7 @@ async fn helper_run_with_channel(
                     subordertype,
                 ),
                 channel_in_doubt: false,
+                call_made: true,
             });
         }
     };
@@ -658,6 +749,38 @@ mod tests {
         }
     }
 
+    /// A request too large to send is refused here, before any connection, and
+    /// it, like a size the codec refused, is neither an error of the order nor
+    /// an unanswered one.
+    #[tokio::test]
+    async fn a_request_above_the_bound_is_not_sent_and_is_its_own_answer() {
+        let args = "x".repeat(HELPER_REQUEST_MAX_BYTES);
+        let refused = helper_run_utility("scan_secret_content", &args, "", "", "", "", "")
+            .await
+            .expect_err("above the bound");
+        assert!(refused.to_string().contains("not sent"), "{refused:#}");
+        let of_the_codec = helper_status_error(
+            "utilityorder",
+            "scan_secret_content",
+            tonic::Status::out_of_range("Error, decoded message length too large"),
+        );
+        for error in [&refused, &of_the_codec] {
+            assert!(request_was_too_large(error), "{error:#}");
+            assert!(!helper_answered_with_error(error), "{error:#}");
+        }
+        // One that fits goes on to the connection, which nobody takes.
+        let nobody = "https://127.0.0.1:1";
+        let sent = helper_run_utility("scan_secret_content", "[]", "", "", "", "", nobody)
+            .await
+            .expect_err("no credentials");
+        let mut from_http2 = tonic::Status::resource_exhausted("too_many_pings");
+        from_http2.set_source(std::sync::Arc::new(std::io::Error::other("go away")));
+        let from_http2 = helper_status_error("utilityorder", "scan_secret_content", from_http2);
+        for error in [sent, from_http2] {
+            assert!(!request_was_too_large(&error), "{error:#}");
+        }
+    }
+
     /// A status the helper or the codec returned keeps the channel; a
     /// status derived from a transport error, or one that says the call did
     /// not reach the service, puts it in doubt (the call is made again on a
@@ -682,6 +805,27 @@ mod tests {
             tonic::Status::cancelled("operation was canceled"),
         ] {
             assert!(status_puts_channel_in_doubt(&transport), "{transport:?}");
+        }
+    }
+
+    /// An order that opens something or runs the agent is not sent a second
+    /// time once the call was made; the others are, and all are when no
+    /// connection was.
+    #[test]
+    fn an_order_that_acts_each_time_is_sent_once() {
+        let failure = |channel_in_doubt, call_made| CallFailure {
+            error: anyhow!("x"),
+            channel_in_doubt,
+            call_made,
+        };
+        for order in UTILITY_ORDERS_SENT_ONCE {
+            assert!(UTILITY_ORDER_NAMES.contains(order), "{order}");
+            assert!(!failure(true, true).may_be_sent_again(order), "{order}");
+            assert!(failure(true, false).may_be_sent_again(order), "{order}");
+        }
+        for order in ["agent_stop", "get_sessions", "remediate"] {
+            assert!(failure(true, true).may_be_sent_again(order), "{order}");
+            assert!(!failure(false, true).may_be_sent_again(order), "{order}");
         }
     }
 

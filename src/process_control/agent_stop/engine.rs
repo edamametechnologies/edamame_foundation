@@ -1,7 +1,9 @@
 //! Which processes a stop request acts on, and the stop itself, over a
 //! [`Host`]: the running system, or a table a test wrote.
 
+use super::browsers::Browsers;
 use super::editors::Editors;
+use super::identity::{installs_the_system, is_known_beyond_its_name};
 #[cfg(any(test, target_os = "windows"))]
 use super::services::{Found, Round, ServiceManager, Services};
 use super::{
@@ -27,6 +29,9 @@ pub(super) const MAX_AGENTS: usize = 64;
 const MAX_TARGETS: usize = 1024;
 /// How often a process that was signalled is looked for.
 const POLL: Duration = Duration::from_millis(50);
+/// How long the asking of windows to close may take, out of the grace.
+#[cfg(any(test, target_os = "windows"))]
+const ASKING: Duration = Duration::from_secs(2);
 /// The detail of a process the system did not let this one signal.
 const NOT_PERMITTED: &str = "not permitted to signal this process";
 /// The longest walk from a process up to the instance it belongs to.
@@ -160,6 +165,9 @@ pub(super) struct Detail {
     pub started_as: Option<String>,
     /// `None` when the command line could not be read.
     pub argv: Option<Vec<String>>,
+    /// Where the script of the command line leads, when it is a link: a
+    /// package's command is one, in a folder of commands.
+    pub script_file: Option<String>,
     pub owner: Owner,
 }
 
@@ -182,6 +190,15 @@ pub(super) enum Sent {
     Failed(String),
 }
 
+/// The top process of a program that is to be stopped, bound by its start.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Program {
+    pub pid: u32,
+    pub start_ms: u64,
+    pub image: String,
+}
+
 /// The system the engine reads and signals.
 pub(super) trait Host {
     fn self_pid(&self) -> u32;
@@ -201,8 +218,14 @@ pub(super) trait Host {
     /// `folders` (`~/...`) is under the home of the account it runs as,
     /// `None` when that is not known. Waits for no home.
     fn homes_hold(&self, pids: &[u32], folders: &[String]) -> HashMap<u32, (u64, Option<bool>)>;
-    /// Why this platform has no request to quit; `None` when it has one.
+    /// Why this platform has no request to quit that reaches any process;
+    /// `None` when it has one.
     fn no_quit_request(&self) -> Option<&'static str>;
+    /// On a platform without one: asks the programs that have a window to
+    /// close it, as their user would, and gives those that were asked. Back
+    /// by `until`, whatever became of the asking.
+    #[cfg(any(test, target_os = "windows"))]
+    fn ask_to_close(&self, programs: &[Program], until: Instant) -> HashSet<u32>;
     /// The service manager; `None` on a platform where no agent brings a
     /// service (outside the tests only Windows has any).
     #[cfg(any(test, target_os = "windows"))]
@@ -220,11 +243,20 @@ pub(super) struct Rules {
     /// The agents asked for whose plan holds an entry that cannot be used
     /// ([`entry_is_sound`]): the entry was left out.
     pub with_unsound_entry: Vec<String>,
+    /// The agents this build knows from the published files only: no process
+    /// of the system account is stopped for one, whatever knows it.
+    pub published_only: HashSet<String>,
+    /// Per agent, the evidence of its launch programs on this platform (the
+    /// `needles` of its quarantine plan): what knows a program of the system
+    /// account beside the evidence of the stop plan itself.
+    pub places: HashMap<String, Vec<String>>,
     /// The editors the agents asked for can run inside of.
     pub editors: Editors,
     /// The services the agents asked for bring.
     #[cfg(any(test, target_os = "windows"))]
     pub services: Services,
+    /// The browsers an agent can open for its user.
+    pub browsers: Browsers,
     pub title_runtimes: Vec<String>,
     /// How far the start a caller gives for a root may lie from the start
     /// read now.
@@ -235,7 +267,7 @@ impl Rules {
     /// Resolves `agents` with `plan_of`, keeping the entries of `platform`.
     /// The plan of an agent `published_only` answers for (this build has no
     /// code for it) counts with evidence only, and never for a process of
-    /// the system account.
+    /// the system account. The places are the caller's to add.
     pub(super) fn resolve(
         agents: &[String],
         plan_of: impl Fn(&str) -> Option<AgentStopPlanJSON>,
@@ -247,6 +279,7 @@ impl Rules {
         let mut plans: Vec<(String, AgentStopPlanJSON)> = Vec::new();
         let mut without_plan = Vec::new();
         let mut with_unsound_entry = Vec::new();
+        let mut of_published_files = HashSet::new();
         let mut seen = HashSet::new();
         for agent in agents.iter().take(MAX_AGENTS) {
             let agent = agent.trim().to_ascii_lowercase();
@@ -264,6 +297,9 @@ impl Rules {
                 Some(plan) => {
                     let of_platform = (here(&plan.separable), here(&plan.host));
                     let guarded = published_only(&agent);
+                    if guarded {
+                        of_published_files.insert(agent.clone());
+                    }
                     let sound = |entries: Vec<AgentStopEntryJSON>| -> Vec<AgentStopEntryJSON> {
                         entries
                             .into_iter()
@@ -294,21 +330,53 @@ impl Rules {
             plans,
             without_plan,
             with_unsound_entry,
+            published_only: of_published_files,
+            places: HashMap::new(),
             editors: Editors::default(),
             #[cfg(any(test, target_os = "windows"))]
             services: Services::default(),
+            browsers: Browsers::default(),
             title_runtimes,
             start_tolerance_ms,
+        }
+    }
+
+    /// What a stop does with the process of `row` and `detail`, which the
+    /// entries of the plan at `index` recognise, when it runs as the system
+    /// account.
+    fn of_system(&self, index: usize, role: Role, row: &Row, detail: &Detail) -> OfSystem {
+        let (agent, plan) = &self.plans[index];
+        if plan.include_privileged {
+            return OfSystem::Stopped;
+        }
+        if self.published_only.contains(agent) {
+            return OfSystem::Kept(OF_THE_SYSTEM_ACCOUNT);
+        }
+        let entries = match role {
+            Role::Host => &plan.host,
+            _ => &plan.separable,
+        };
+        let places = self.places.get(agent).map(Vec::as_slice);
+        if is_known_beyond_its_name(entries, places.unwrap_or_default(), row, detail) {
+            OfSystem::Stopped
+        } else {
+            OfSystem::Kept(KNOWN_BY_NAME_ONLY)
         }
     }
 
     /// The published plans of `agents`, on this platform.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(super) fn published(agents: &[String]) -> Self {
-        use crate::agent_visibility_params as params;
-        let platform = params::DesktopPlatform::current()
-            .map(params::DesktopPlatform::as_str)
+        let platform = crate::agent_visibility_params::DesktopPlatform::current()
+            .map(crate::agent_visibility_params::DesktopPlatform::as_str)
             .unwrap_or_default();
+        Self::published_on(agents, platform)
+    }
+
+    /// The published plans of `agents`, on `platform`.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn published_on(agents: &[String], platform: &str) -> Self {
+        use crate::agent_visibility_params as params;
         let rules = Self::resolve(
             agents,
             params::agent_stop_plan,
@@ -317,8 +385,25 @@ impl Rules {
             params::agent_title_runtimes(),
             vuln_detector_params::session_binding_process_start_tolerance_ms(),
         );
+        let places = rules
+            .plans
+            .iter()
+            .filter_map(|(agent, _)| Some((agent, params::agent_quarantine_plan(agent)?)))
+            .map(|(agent, plan)| {
+                let needles = plan
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.platforms.iter().any(|name| name == platform))
+                    .flat_map(|entry| entry.needles)
+                    .filter(|needle| is_a_place(needle, SHORTEST_PATH_NEEDLE))
+                    .collect();
+                (agent.clone(), needles)
+            })
+            .collect();
         Self {
+            places,
             editors: Editors::published(agents, platform),
+            browsers: Browsers::of(params::agent_opened_browsers().as_ref(), platform),
             #[cfg(any(test, target_os = "windows"))]
             services: Services::published(
                 rules.plans.iter().map(|(agent, _)| agent.as_str()),
@@ -345,7 +430,8 @@ fn looks_like_version_token(token: &str) -> bool {
             .is_some_and(|minor| minor.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// The tool an image path names, lower case and without `.exe`: its file
+/// The tool an image path names, lower case and without `.exe` (see
+/// [`vuln_detector_params::without_exe`] for a program an update renamed): its file
 /// name, or, for a release installed under its version number
 /// (`<tool>/versions/2.1.251`), the nearest directory above it that is
 /// neither a version nor a directory that only holds releases. The same
@@ -354,7 +440,7 @@ pub(super) fn image_tool_name(path: &str) -> Option<String> {
     let path = normalize_path(path);
     let mut segments = path.rsplit('/').filter(|segment| !segment.is_empty());
     let base = segments.next()?;
-    let base = base.strip_suffix(".exe").unwrap_or(base);
+    let base = vuln_detector_params::without_exe(base);
     if base.is_empty() {
         return None;
     }
@@ -369,16 +455,29 @@ pub(super) fn image_tool_name(path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `tool-1.0.122`: the tool a file named after its release is.
+fn tool_of_release(tool: &str) -> Option<&str> {
+    tool.match_indices('-')
+        .find(|(at, _)| looks_like_version_token(&tool[at + 1..]))
+        .map(|(at, _)| &tool[..at])
+}
+
 /// Whether `entry` names `tool`, as itself or as the runtime it is a
-/// release of (`python3.12` is `python`).
+/// release of (`python3.12` is `python`, `node-22` is `node`). An entry that
+/// says where its program is also names the releases of it (`tool-1.0.122`).
 fn names_tool(entry: &AgentStopEntryJSON, tool: &str) -> bool {
-    let stem = vuln_detector_params::script_runtime_stem(tool);
-    entry.names.iter().any(|name| name == tool || name == stem)
+    let runtime = vuln_detector_params::versioned_runtime(tool);
+    let release = tool_of_release(tool).filter(|_| !entry.path_needles.is_empty());
+    entry
+        .names
+        .iter()
+        .map(String::as_str)
+        .any(|name| name == tool || Some(name) == runtime || Some(name) == release)
 }
 
 /// Whether `row` may be `entry`'s by its name: the processes whose details
 /// are worth reading.
-fn name_hit(entry: &AgentStopEntryJSON, row: &Row) -> bool {
+pub(super) fn name_hit(entry: &AgentStopEntryJSON, row: &Row) -> bool {
     match row.image.as_deref().and_then(image_tool_name) {
         Some(tool) => names_tool(entry, &tool),
         // No image to read the tool from: the process name is all there is.
@@ -399,6 +498,20 @@ pub(super) enum Verdict {
 pub(super) const IMAGE_UNREADABLE: &str = "its image path could not be read";
 pub(super) const ARGV_UNREADABLE: &str = "its command line could not be read";
 pub(super) const PROCESS_UNREADABLE: &str = "the process could not be read";
+
+/// The script a runtime started as `argv` runs: its first argument that is
+/// not an option.
+pub(super) fn script_argument(argv: &[String]) -> Option<&str> {
+    argv.iter()
+        .skip(1)
+        .find(|argument| !argument.starts_with('-'))
+        .map(String::as_str)
+}
+
+/// [`script_argument`], as a path is compared.
+pub(super) fn script_of(argv: &[String]) -> Option<String> {
+    script_argument(argv).map(normalize_path)
+}
 
 /// Whether the process of `row` and `detail` is `entry`'s.
 pub(super) fn entry_verdict(
@@ -457,17 +570,17 @@ pub(super) fn entry_verdict(
             Verdict::CannotTell(ARGV_UNREADABLE)
         };
     };
-    let script = argv
-        .iter()
-        .skip(1)
-        .find(|argument| !argument.starts_with('-'))
-        .map(|script| normalize_path(script));
-    if script.is_some_and(|script| {
-        entry
-            .script_needles
-            .iter()
-            .any(|needle| script.contains(needle.as_str()))
-    }) {
+    let script_file = detail.script_file.as_deref().map(normalize_path);
+    if script_of(argv)
+        .into_iter()
+        .chain(script_file)
+        .any(|script| {
+            entry
+                .script_needles
+                .iter()
+                .any(|needle| script.contains(needle.as_str()))
+        })
+    {
         return Verdict::Yes;
     }
     if titled {
@@ -538,6 +651,11 @@ struct Target {
     /// A host process with no other process of the same program above it:
     /// where the program is asked to quit.
     host_top: bool,
+    /// Whether what it started as the system account is stopped with it.
+    with_system: bool,
+    /// The top process of its program: the highest one above it that is
+    /// stopped too, or itself.
+    root: u32,
     /// How many processes lie above it in the table.
     depth: usize,
     asked: bool,
@@ -642,6 +760,26 @@ impl Table {
     }
 }
 
+/// What a stop does with a process that runs as the system account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OfSystem {
+    /// Stopped as a user's: the plans know it by more than its name, a
+    /// process they know so started it, or the plan asks for it.
+    Stopped,
+    /// Never stopped: why.
+    Kept(&'static str),
+}
+
+/// Why a process of the system account is kept: nothing says it is the
+/// agent.
+const OF_THE_SYSTEM_ACCOUNT: &str = "runs as the system account";
+/// Why one that is named like the agent is.
+pub(super) const KNOWN_BY_NAME_ONLY: &str =
+    "runs as the system account, and only its name says it is this agent";
+/// Why one that installs the system's software is.
+pub(super) const INSTALLS_THE_SYSTEM: &str =
+    "installs software of the system: it is left to finish";
+
 /// What this process must never stop, whatever a plan says.
 pub(super) struct Guard {
     self_pid: u32,
@@ -678,7 +816,7 @@ impl Guard {
         pid: u32,
         image: Option<&str>,
         owner: Owner,
-        include_privileged: bool,
+        of_system: OfSystem,
     ) -> Option<String> {
         if let Some(reason) = super::super::refusal_reason(pid, image) {
             return Some(reason);
@@ -697,11 +835,10 @@ impl Guard {
         if let Some(reason) = self.refusal_of_program(image) {
             return Some(reason);
         }
-        match owner {
-            Owner::User => None,
-            _ if include_privileged => None,
-            Owner::Privileged => Some("runs as the system account".to_string()),
-            Owner::Unknown => Some("its owner could not be read".to_string()),
+        match (owner, of_system) {
+            (Owner::User, _) | (Owner::Privileged, OfSystem::Stopped) => None,
+            (Owner::Privileged, OfSystem::Kept(reason)) => Some(reason.to_string()),
+            (Owner::Unknown, _) => Some("its owner could not be read".to_string()),
         }
     }
 }
@@ -777,6 +914,8 @@ fn refused_row(
         role,
         of_host: role == Role::Host,
         host_top: false,
+        with_system: false,
+        root: pid,
         depth: 0,
         asked: false,
         progress: Progress::Refused(reason.to_string()),
@@ -888,13 +1027,15 @@ fn instance_of(
 }
 
 /// A process whose descendants are looked for: the agent it is stopped for,
-/// whether it belongs to a host program, and whether the agent's plan stops
-/// what runs as the system account.
+/// whether it belongs to a host program, and whether what it started as the
+/// system account is stopped with it.
 struct Top {
     agent: String,
     of_host: bool,
-    include_privileged: bool,
+    with_system: bool,
     pid: u32,
+    /// See [`Target::root`].
+    root: u32,
 }
 
 /// One request being carried out.
@@ -909,6 +1050,9 @@ struct Run<'a> {
     /// Why the forced stop of a process (by pid) did not go through, kept
     /// until it is known whether the process ended all the same.
     unforced: HashMap<u32, String>,
+    /// The programs whose window was asked to close, by their top process
+    /// ([`Host::ask_to_close`]).
+    closing: HashSet<u32>,
 }
 
 impl Run<'_> {
@@ -960,6 +1104,8 @@ impl Run<'_> {
                         role: Role::Descendant,
                         of_host: top.of_host,
                         host_top: false,
+                        with_system: top.with_system,
+                        root: top.root,
                         depth: table.depth(*child),
                         asked: false,
                         progress,
@@ -980,9 +1126,22 @@ impl Run<'_> {
                         .image
                         .as_deref()
                         .or(table.rows[child].image.as_deref());
-                    let refusal =
-                        self.guard
-                            .refusal(*child, image, detail.owner, top.include_privileged);
+                    if self
+                        .rules
+                        .browsers
+                        .is_the_users(image.unwrap_or_default(), detail.argv.as_deref())
+                    {
+                        // Nor is what it started looked at.
+                        continue;
+                    }
+                    let of_system = if !top.with_system {
+                        OfSystem::Kept(OF_THE_SYSTEM_ACCOUNT)
+                    } else if installs_the_system(&table.rows[child], image.unwrap_or_default()) {
+                        OfSystem::Kept(INSTALLS_THE_SYSTEM)
+                    } else {
+                        OfSystem::Stopped
+                    };
+                    let refusal = self.guard.refusal(*child, image, detail.owner, of_system);
                     if refusal.is_none() {
                         queue.push(*child);
                     }
@@ -1100,9 +1259,12 @@ impl Run<'_> {
                 continue;
             }
             let image = detail.image.as_deref().or(table.rows[pid].image.as_deref());
-            let refusal = self
-                .guard
-                .refusal(*pid, image, detail.owner, plan.include_privileged);
+            let of_system = rules.of_system(*index, *role, &table.rows[pid], detail);
+            let refusal = self.guard.refusal(*pid, image, detail.owner, of_system);
+            // What an agent of the system account started runs as that
+            // account too, and is the agent's work. What a user's agent
+            // started as another account is not the agent.
+            let with_system = plan.include_privileged || detail.owner == Owner::Privileged;
             // The top of a host program: no process of it that is stopped
             // lies above.
             let host_top = *role == Role::Host
@@ -1110,12 +1272,18 @@ impl Run<'_> {
                 && !above
                     .iter()
                     .any(|parent| hosts.contains(&(*index, *parent)));
+            // Those above were decided before it.
+            let root = tops
+                .iter()
+                .find(|top| above.contains(&top.pid))
+                .map_or(*pid, |top| top.root);
             if refusal.is_none() {
                 tops.push(Top {
                     agent: agent.clone(),
                     of_host: *role == Role::Host,
-                    include_privileged: plan.include_privileged,
+                    with_system,
                     pid: *pid,
+                    root,
                 });
                 if *role == Role::Host {
                     hosts.insert((*index, *pid));
@@ -1131,6 +1299,8 @@ impl Run<'_> {
                 role: *role,
                 of_host: *role == Role::Host,
                 host_top,
+                with_system,
+                root,
                 depth: table.depth(*pid),
                 asked: false,
                 progress: refusal.map_or(Progress::Running, Progress::Refused),
@@ -1152,7 +1322,9 @@ impl Run<'_> {
             // stop it is gone; after the request to quit went out, to it or
             // to what started it, it has stopped.
             Sent::Gone => {
-                let after_quit = signal == Signal::Force && self.host.no_quit_request().is_none();
+                let after_quit = signal == Signal::Force
+                    && (self.host.no_quit_request().is_none()
+                        || self.closing.contains(&target.root));
                 target.progress = if after_quit {
                     Progress::Stopped
                 } else {
@@ -1209,19 +1381,15 @@ impl Run<'_> {
             return Vec::new();
         };
         let table = Table::new(rows);
-        let rules = self.rules;
         let tops: Vec<Top> = targets
             .iter()
             .filter(|target| target.progress == Progress::Running)
             .map(|target| Top {
                 agent: target.agent.clone(),
                 of_host: target.of_host,
-                include_privileged: rules
-                    .plans
-                    .iter()
-                    .find(|(agent, _)| *agent == target.agent)
-                    .is_some_and(|(_, plan)| plan.include_privileged),
+                with_system: target.with_system,
                 pid: target.pid,
+                root: target.root,
             })
             .collect();
         let mut taken: HashSet<u32> = targets.iter().map(|target| target.pid).collect();
@@ -1229,32 +1397,85 @@ impl Run<'_> {
         self.descend(&tops, &table, &mut HashMap::new(), &mut taken, room)
     }
 
+    /// Asks every process to quit: the agents' own processes, deepest first;
+    /// then each host program, at its top process only: an application asked
+    /// to quit closes what it started itself, and is not closed gracefully
+    /// by ending its other processes under it.
+    fn ask_to_quit(&mut self, targets: &mut [Target]) {
+        let mut order = deepest_first(targets, |target| {
+            target.progress == Progress::Running && !target.of_host
+        });
+        let mut hosts: Vec<usize> = (0..targets.len())
+            .filter(|index| {
+                let target = &targets[*index];
+                target.progress == Progress::Running && target.host_top
+            })
+            .collect();
+        hosts.sort_by_key(|index| (targets[*index].depth, targets[*index].pid));
+        order.extend(hosts);
+        for index in order {
+            self.send(&mut targets[index], Signal::Quit);
+        }
+    }
+
+    /// On a platform without a request to quit: asks the programs that have
+    /// a window to close it, and ends at once every process of a program
+    /// that was not asked, as if there had been nothing to ask. Whether one
+    /// was asked.
+    #[cfg(any(test, target_os = "windows"))]
+    fn close_windows(&mut self, targets: &mut [Target], until: Instant) -> bool {
+        let programs: Vec<Program> = top_first(targets, |target| {
+            target.progress == Progress::Running && target.root == target.pid
+        })
+        .into_iter()
+        .map(|index| Program {
+            pid: targets[index].pid,
+            start_ms: targets[index].start_ms,
+            image: targets[index].image.clone(),
+        })
+        .collect();
+        if self.grace.is_zero() || programs.is_empty() {
+            return false;
+        }
+        self.closing = self
+            .host
+            .ask_to_close(&programs, until.min(Instant::now() + ASKING));
+        for target in targets.iter_mut() {
+            target.asked = self.closing.contains(&target.pid);
+        }
+        let closing = self.closing.clone();
+        for index in top_first(targets, |target| {
+            target.progress == Progress::Running && !closing.contains(&target.root)
+        }) {
+            self.send(&mut targets[index], Signal::Force);
+        }
+        !closing.is_empty()
+    }
+
+    /// Until when what is asked now is waited for: the forced stop and its
+    /// confirmation still fit in the call.
+    fn quit_by(&self) -> Instant {
+        let latest = self.started
+            + self
+                .budget
+                .saturating_sub(FORCE_CONFIRM + Duration::from_secs(1));
+        (Instant::now() + self.grace).min(latest)
+    }
+
     fn stop(&mut self, targets: &mut Vec<Target>) {
-        if self.host.no_quit_request().is_none() {
-            // The agents' own processes, deepest first; then each host
-            // program, at its top process only: an application asked to quit
-            // closes what it started itself, and is not closed gracefully by
-            // ending its other processes under it.
-            let mut order = deepest_first(targets, |target| {
-                target.progress == Progress::Running && !target.of_host
-            });
-            let mut hosts: Vec<usize> = (0..targets.len())
-                .filter(|index| {
-                    let target = &targets[*index];
-                    target.progress == Progress::Running && target.host_top
-                })
-                .collect();
-            hosts.sort_by_key(|index| (targets[*index].depth, targets[*index].pid));
-            order.extend(hosts);
-            for index in order {
-                self.send(&mut targets[index], Signal::Quit);
+        let asked_until = if self.host.no_quit_request().is_none() {
+            self.ask_to_quit(targets);
+            Some(self.quit_by())
+        } else {
+            #[cfg(any(test, target_os = "windows"))]
+            {
+                let until = self.quit_by();
+                self.close_windows(targets, until).then_some(until)
             }
-            // The forced stop and its confirmation still fit in the call.
-            let latest = self.started
-                + self
-                    .budget
-                    .saturating_sub(FORCE_CONFIRM + Duration::from_secs(1));
-            let until = (Instant::now() + self.grace).min(latest);
+            #[cfg(not(any(test, target_os = "windows")))]
+            None
+        };
+        if let Some(until) = asked_until {
             self.wait_for(targets, until, Progress::Running, Progress::Stopped);
             if targets
                 .iter()
@@ -1297,9 +1518,9 @@ impl Run<'_> {
             Progress::Forced | Progress::Forcing => (
                 OUTCOME_FORCED,
                 match self.host.no_quit_request() {
-                    Some(reason) => reason.to_string(),
-                    None if target.asked => format!("did not quit within {grace_ms} ms"),
-                    None => format!("still running {grace_ms} ms after the request to quit"),
+                    _ if target.asked => format!("did not quit within {grace_ms} ms"),
+                    Some(reason) if !self.closing.contains(&target.root) => reason.to_string(),
+                    _ => format!("still running {grace_ms} ms after the request to quit"),
                 },
             ),
             Progress::Failed(error) => (OUTCOME_FAILED, error.clone()),
@@ -1371,7 +1592,7 @@ fn services_of(
     };
     let rows = |found: Vec<Found>| found.iter().map(Found::row).collect();
     if starts {
-        return rows(round.start(services));
+        return rows(round.start(services, request.services == Some(true)));
     }
     let acted_on = targets
         .iter()
@@ -1411,6 +1632,7 @@ pub(super) fn run(request: &AgentStopRequest, rules: &Rules, host: &dyn Host) ->
         budget: agent_stop_call_budget(request.grace_ms),
         notes: Vec::new(),
         unforced: HashMap::new(),
+        closing: HashSet::new(),
     };
     if !rules.without_plan.is_empty() {
         run.notes.push(format!(

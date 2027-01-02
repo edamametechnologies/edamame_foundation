@@ -10,7 +10,7 @@ use super::engine::{
     prepare_upkeep, release_unconfirmed, run, Context, BUSY, FOR_WHOM_IS_NOT_KNOWN,
     RELEASED_MEANWHILE,
 };
-use super::ledger::{Entry, Fault, LedgerPlace, Told, NOT_KEPT};
+use super::ledger::{text_of, Entry, Fault, Ledger, LedgerPlace, Told, NOT_KEPT};
 use super::program::{self, Change, State};
 use super::*;
 use crate::agent_visibility_params::{
@@ -18,7 +18,9 @@ use crate::agent_visibility_params::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Barrier};
 use std::time::Instant;
 
@@ -98,15 +100,27 @@ impl Place {
         for number in 0..count {
             let program = self.program(number);
             std::fs::create_dir_all(program.parent().expect("a folder")).expect("the folder");
-            std::fs::write(&program, "a program of this test").expect("the program");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::Permissions::from_mode(0o754);
-                std::fs::set_permissions(&program, mode).expect("its mode");
-            }
+            self.write(&program);
         }
         self.state(0)
+    }
+
+    fn write(&self, program: &Path) {
+        std::fs::write(program, "a program of this test").expect("the program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o754);
+            std::fs::set_permissions(program, mode).expect("its mode");
+        }
+    }
+
+    /// Puts a new file in the place of the program number `number`.
+    fn updated(&self, number: usize) {
+        let program = self.program(number);
+        let new = program.with_file_name("new");
+        self.write(&new);
+        std::fs::rename(&new, &program).expect("in its place");
     }
 
     fn state(&self, number: usize) -> State {
@@ -697,7 +711,9 @@ fn another_process() {
                 for number in 0..count {
                     let (place, there, went_on) = (&place, &there, &went_on);
                     scope.spawn(move || {
+                        let got_there = AtomicBool::new(false);
                         let stop = |_: &Path| {
+                            got_there.store(true, Ordering::SeqCst);
                             if there.fetch_add(1, Ordering::SeqCst) + 1 == count {
                                 // SAFETY: stops this very process.
                                 unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
@@ -722,7 +738,17 @@ fn another_process() {
                         let mut request =
                             place.request("ann", AgentQuarantineAction::Apply, &["qtool"]);
                         request.images = vec![place.program(number).to_string_lossy().into_owned()];
-                        place.with(&hooks, |context| run(&request, context));
+                        // On a busy machine a wait for the ledger can end
+                        // before the step: without this one the others
+                        // would wait for ever.
+                        for _ in 0..50 {
+                            place.with(&hooks, |context| run(&request, context));
+                            if got_there.load(Ordering::SeqCst) {
+                                return;
+                            }
+                        }
+                        // The test that waits for the stop fails then.
+                        std::process::exit(9);
                     });
                 }
             });
@@ -969,6 +995,85 @@ impl Drop for Going {
         // SAFETY: a child of this test that was not waited for yet.
         unsafe { libc::kill(self.0, libc::SIGCONT) };
     }
+}
+
+// ---------------------------------------------------------------------------
+// A program that is updated
+// ---------------------------------------------------------------------------
+
+/// A program two agents hold is updated: a new file is in its place, which is
+/// locked again for the one agent, while its process is there, and then for
+/// both by what the ledger says, or not. The release of one of them leaves it
+/// locked for the other, and says of no lock that somebody else made it or
+/// took it off.
+#[test]
+fn an_updated_program_stays_locked_for_the_agent_that_was_not_released() {
+    let two = ["qtool", "qother"];
+    for case in 0..32 {
+        let is = |bit: usize| case & bit != 0;
+        let (by_image, both_before, both_after) = (is(1), is(2), is(4));
+        let again = two[usize::from(is(8))];
+        let (released, stays) = match is(16) {
+            true => (two[0], two[1]),
+            false => (two[1], two[0]),
+        };
+        let about = format!(
+            "by image {by_image}, both before {both_before}, locked again for {again}, \
+             both after {both_after}, {released} released"
+        );
+        let mut bench = Bench::new();
+        bench.place.by_image = by_image;
+        let place = &bench.place;
+        place.apply("ann", if both_before { &two } else { &two[..1] });
+        place.updated(0);
+        place.apply("ann", &[again]);
+        if both_after {
+            let mut request = place.request("ann", AgentQuarantineAction::Apply, &two);
+            request.images.clear();
+            place.plainly(|context| run(&request, context));
+        }
+        let program = program::open(&place.program(0)).expect("the program");
+        let holders = || {
+            let entries = place.entries().into_iter();
+            let of_the_file = entries.filter(|entry| entry.is_the_file(&program));
+            let agents = of_the_file.flat_map(|entry| entry.agents());
+            agents.collect::<std::collections::BTreeSet<String>>()
+        };
+        let is_held = holders().contains(stays);
+        let report = place.revert("ann", &[released]);
+        assert_eq!(place.state(0).is_locked, is_held, "{about}: {report:?}");
+        let blames = |file: &AgentQuarantineFile| file.detail.contains("EDAMAME");
+        assert!(!report.files.iter().any(blames), "{about}: {report:?}");
+        if is_held {
+            assert!(holders().iter().eq([stays]), "{about}: {report:?}");
+            let report = place.ask("ann", AgentQuarantineAction::Verify, &[stays]);
+            assert_eq!(states(&report), [(stays, QUARANTINE_LOCKED)], "{about}");
+        }
+        place.revert("ann", &[stays]);
+        assert_eq!(place.state(0), bench.was, "{about}");
+        assert_eq!(place.entries(), [], "{about}");
+    }
+}
+
+/// A check says of a program that was updated that another file is there, and
+/// the lock after it that it was made again: no lock was removed by anybody.
+#[test]
+fn a_check_tells_an_update_from_a_lock_that_was_removed() {
+    let bench = Bench::of(2);
+    let place = &bench.place;
+    place.apply("ann", &["qtool"]);
+    place.updated(0);
+    let report = place.ask("ann", AgentQuarantineAction::Verify, &["qtool"]);
+    let is_open = |file: &&AgentQuarantineFile| file.state == QUARANTINE_OPEN;
+    let open: Vec<_> = report.files.iter().filter(is_open).collect();
+    assert_eq!(open.len(), 1, "{report:?}");
+    assert!(open[0].says(QUARANTINE_REPLACED), "{report:?}");
+    assert_eq!(report.count(QUARANTINE_LOCKED), 1, "{report:?}");
+    let report = place.apply("ann", &["qtool"]);
+    let again = |file: &&AgentQuarantineFile| file.says(QUARANTINE_LOCKED_AGAIN);
+    assert_eq!(report.files.iter().filter(again).count(), 1, "{report:?}");
+    place.revert_all();
+    assert_eq!(place.state(0), bench.was);
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,31 +1358,38 @@ impl Loss {
         self != Loss::NotAllowed || !may_open_any
     }
 
+    /// Both files of the ledger.
     fn strike(self, place: &Place) {
-        let ledger = place.ledger().file();
-        std::fs::copy(&ledger, place.root.join("aside")).expect("a copy");
+        let files = place.ledger().files();
+        std::fs::copy(&files[0], place.root.join("aside")).expect("a copy");
+        files.iter().for_each(|file| self.strike_one(file));
+    }
+
+    fn strike_one(self, file: &Path) {
         match self {
-            Loss::Damaged => std::fs::write(&ledger, "{ \"version\": 1, \"lost").expect("damaged"),
+            Loss::Damaged => std::fs::write(file, "{ \"version\": 1, \"lost").expect("damaged"),
             #[cfg(unix)]
             Loss::NotAllowed => {
                 use std::os::unix::fs::PermissionsExt;
                 let nobody = std::fs::Permissions::from_mode(0o000);
-                std::fs::set_permissions(&ledger, nobody).expect("closed");
+                std::fs::set_permissions(file, nobody).expect("closed");
             }
-            _ => std::fs::remove_file(&ledger).expect("removed"),
+            _ => std::fs::remove_file(file).expect("removed"),
         }
         if self == Loss::AFolderInItsPlace {
-            std::fs::create_dir(&ledger).expect("a folder");
+            std::fs::create_dir(file).expect("a folder");
         }
     }
 
     /// The ledger is there again, as it was.
     fn mend(self, place: &Place) {
+        for file in place.ledger().files() {
+            let _ = match self {
+                Loss::AFolderInItsPlace => std::fs::remove_dir(&file),
+                _ => std::fs::remove_file(&file),
+            };
+        }
         let ledger = place.ledger().file();
-        let _ = match self {
-            Loss::AFolderInItsPlace => std::fs::remove_dir(&ledger),
-            _ => std::fs::remove_file(&ledger),
-        };
         let copy = ledger.with_file_name("ledger.json.unreadable");
         if copy.exists() {
             std::fs::remove_file(copy).expect("the copy");
@@ -1302,7 +1414,11 @@ fn that_loses_it(
         let is_marked = || {
             let entries = place.ledger().read().0.entries;
             let mut holders = entries.iter().flat_map(|entry| &entry.holders);
-            holders.any(|holder| holder.confirmed_at == 0)
+            // The second file is written last.
+            holders.any(|holder| holder.confirmed_at == 0) && {
+                let [first, second] = place.ledger().files().map(|file| std::fs::read(file).ok());
+                first == second
+            }
         };
         while !is_marked() {
             assert!(started.elapsed().as_secs() < 20, "it marks nothing");
@@ -1467,6 +1583,201 @@ fn a_lock_whose_ledger_cannot_be_read_again_stays() {
     }
 }
 
+/// One of the two files of the ledger is lost: nobody notices, no copy is kept
+/// of it, and the next order writes it again.
+#[test]
+fn a_ledger_with_one_file_left_is_whole() {
+    for loss in LOSSES.into_iter().filter(|loss| loss.is_here()) {
+        for number in 0..2 {
+            let about = format!("{loss:?}, file {number}");
+            let bench = Bench::new();
+            let place = &bench.place;
+            place.apply("ann", &["qtool", "qother"]);
+            let files = place.ledger().files();
+            let written = std::fs::read(&files[0]).expect("the ledger");
+            loss.strike_one(&files[number]);
+            let (ledger, error) = place.ledger().read();
+            assert_eq!((ledger.lost_one, error), (false, None), "{about}");
+            let report = place.ask("ann", AgentQuarantineAction::Verify, &["qtool"]);
+            assert_eq!(states(&report), [("qtool", QUARANTINE_LOCKED)], "{about}");
+            assert_eq!(report.detail, "", "{about}");
+            if loss != Loss::AFolderInItsPlace {
+                // Nothing is new, and both have it again.
+                let report = place.apply("ann", &["qtool", "qother"]);
+                assert_eq!(report.detail, "", "{about}");
+                for file in &files {
+                    assert_eq!(std::fs::read(file).ok().as_ref(), Some(&written), "{about}");
+                }
+                loss.strike_one(&files[number]);
+            }
+            let report = place.revert("ann", &["qtool"]);
+            let not_kept = loss == Loss::AFolderInItsPlace && number == 0;
+            assert_eq!(
+                report.detail.contains(NOT_KEPT),
+                not_kept,
+                "{about}: {report:?}"
+            );
+            assert!(place.state(0).is_locked, "{about}: {report:?}");
+            let report = place.revert_all();
+            assert_eq!(report.count(QUARANTINE_OPEN), 1, "{about}: {report:?}");
+            assert_eq!(place.state(0), bench.was, "{about}");
+            let folder = files[0].parent().expect("its folder");
+            let entries = std::fs::read_dir(folder).expect("its entries");
+            let names = entries.map(|entry| entry.expect("an entry").file_name());
+            let is_a_copy = |name: &std::ffi::OsString| {
+                let name = name.to_string_lossy();
+                name.contains("unreadable") && !files[1].ends_with(&*name)
+            };
+            assert_eq!(names.filter(is_a_copy).count(), 0, "{about}");
+        }
+    }
+}
+
+/// Whatever byte of its text is changed, it is not believed, or it says what
+/// it said. An earlier version reads the same text, and one that version wrote
+/// is read.
+#[test]
+fn a_ledger_with_a_changed_byte_is_not_believed() {
+    let bench = Bench::of(2);
+    let place = &bench.place;
+    place.apply("ann", &["qtool", "qother"]);
+    let (ledger, _) = place.ledger().read();
+    assert_eq!(ledger.entries.len(), 2);
+    let text = text_of(&ledger).expect("its text");
+    assert_eq!(std::fs::read(place.ledger().file()).expect("it"), text);
+    assert_eq!(Ledger::parsed(&text).as_ref(), Ok(&ledger));
+    let mut refused = 0;
+    for at in 0..text.len() {
+        for byte in [text[at] ^ 1, text[at] ^ 0x20, b'7', b' ', 0] {
+            let mut damaged = text.clone();
+            damaged[at] = byte;
+            match Ledger::parsed(&damaged) {
+                Ok(read) => assert_eq!(read, ledger, "{at}: {byte}"),
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(Ledger::parsed(&text[..at]).is_err(), "cut at {at}");
+    }
+    assert!(refused > 4 * text.len(), "{refused} of {}", text.len());
+    let of_an_earlier_version = serde_json::to_vec_pretty(&ledger).expect("a text");
+    assert_eq!(Ledger::parsed(&of_an_earlier_version), Ok(ledger.clone()));
+    let as_it_reads = serde_json::from_slice::<Ledger>(&text);
+    assert_eq!(as_it_reads.expect("it is read"), ledger);
+}
+
+/// The second file cannot be written, or the first, or neither can: the second
+/// says what the first does or is not there, and what is there is not lost
+/// for it.
+#[test]
+fn the_second_file_of_the_ledger_says_what_the_first_does() {
+    const NO_SECOND: Fault = |at| {
+        let is_it = at == "ledger.json.unreadable.second";
+        is_it.then(|| std::io::Error::from_raw_os_error(IS_FULL))
+    };
+    const NO_FIRST: Fault =
+        |at| (at == "ledger.json").then(|| std::io::Error::from_raw_os_error(IS_FULL));
+    const NEITHER: Fault = |at| (at == "write").then(|| std::io::Error::from_raw_os_error(IS_FULL));
+    for (what, fault) in [
+        ("second", NO_SECOND),
+        ("first", NO_FIRST),
+        ("either", NEITHER),
+    ] {
+        for is_lost_afterwards in [false, true] {
+            let about = format!("{what} not written, the first lost: {is_lost_afterwards}");
+            let bench = Bench::of(2);
+            let place = &bench.place;
+            let image = Place {
+                by_image: true,
+                ..place.clone()
+            };
+            image.apply("ann", &["qtool"]);
+            let faulty = Place {
+                fault,
+                ..place.clone()
+            };
+            let report = faulty.apply("ann", &["qtool"]);
+            let is_written = what == "second";
+            assert_eq!(place.state(1).is_locked, is_written, "{about}: {report:?}");
+            let files = place.ledger().files();
+            let texts = files.each_ref().map(|file| std::fs::read(file).ok());
+            let second = texts[0].clone().filter(|_| !is_written);
+            assert!(
+                texts[0].is_some() && texts[1] == second,
+                "{about}: {report:?}"
+            );
+            if is_lost_afterwards {
+                std::fs::remove_file(&files[0]).expect("lost");
+            }
+            assert_eq!(place.ledger().is_lost(), is_lost_afterwards && is_written);
+            for number in 0..2 {
+                assert!(place.state(number).is_locked || !is_written, "{about}");
+            }
+            let report = place.revert_all();
+            assert_eq!(report.count(QUARANTINE_FAILED), 0, "{about}: {report:?}");
+            for number in 0..2 {
+                assert_eq!(place.state(number), bench.was, "{about}: {report:?}");
+            }
+        }
+    }
+}
+
+/// The first file can be neither read nor replaced while orders are at work,
+/// and is there again afterwards: nothing was locked meanwhile, neither file
+/// says otherwise, and the ledger is not taken for lost, whether the second
+/// was whole or not.
+#[test]
+fn a_ledger_that_was_out_of_reach_for_a_while_is_what_it_was() {
+    for is_whole in [true, false] {
+        let about = format!("the second file whole: {is_whole}");
+        let bench = Bench::of(2);
+        let place = &bench.place;
+        let image = Place {
+            by_image: true,
+            ..place.clone()
+        };
+        image.apply("ann", &["qtool"]);
+        let [first, second] = place.ledger().files();
+        let written = std::fs::read(&first).expect("the ledger");
+        let aside = place.root.join("aside");
+        // The first order has read it by then.
+        let hidden = |_: &Path| {
+            if aside.exists() {
+                return;
+            }
+            std::fs::rename(&first, &aside).expect("out of reach");
+            std::fs::create_dir(&first).expect("a folder");
+            if !is_whole {
+                std::fs::write(&second, "{ not json").expect("damaged");
+            }
+        };
+        let hooks = Hooks {
+            before_open: &hidden,
+            before_change: &|_| {},
+            given_up: &AtomicBool::new(false),
+        };
+        let request = place.request("ann", AgentQuarantineAction::Apply, &["qtool", "qother"]);
+        for _ in 0..2 {
+            let report = place.with(&hooks, |context| run(&request, context));
+            assert_eq!(place.state(1), bench.was, "{about}: {report:?}");
+        }
+        assert!(aside.exists(), "{about}");
+        std::fs::remove_dir(&first).expect("no folder");
+        std::fs::rename(&aside, &first).expect("in reach again");
+        if is_whole {
+            assert_eq!(std::fs::read(&second).expect("it"), written, "{about}");
+        }
+        let copy = first.with_file_name("ledger.json.unreadable");
+        assert!(!copy.exists(), "{about}: no copy is kept");
+        let report = place.ask("ann", AgentQuarantineAction::Verify, &["qtool"]);
+        assert_eq!(report.count(QUARANTINE_LOCKED), 1, "{about}: {report:?}");
+        let report = place.revert_all();
+        assert_eq!(report.count(QUARANTINE_FAILED), 0, "{about}: {report:?}");
+        for number in 0..2 {
+            assert_eq!(place.state(number), bench.was, "{about}: {report:?}");
+        }
+    }
+}
+
 /// The lines of the log of this thread.
 #[derive(Clone, Default)]
 struct Lines(Arc<undeadlock::CustomDashMap<usize, String>>);
@@ -1488,6 +1799,9 @@ impl std::io::Write for Lines {
 #[test]
 fn the_log_has_an_error_of_the_ledger_once() {
     let bench = Bench::of(2);
+    // A second one alive: tracing then asks each subscriber about a line
+    // that another thread reaches first, not that thread alone.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let lines = Lines::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()

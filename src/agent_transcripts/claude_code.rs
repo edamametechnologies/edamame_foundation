@@ -104,7 +104,10 @@ pub(crate) fn build_payload(
     let home_str = home.to_string_lossy().to_string();
     let mut sessions: Vec<CollectedRawSession> = Vec::new();
 
-    for candidate in candidates.into_iter().take(options.limit.max(1)) {
+    for (looked_at, candidate) in candidates.into_iter().enumerate() {
+        if super::canonical::is_enough(options.limit, sessions.len(), looked_at) {
+            break;
+        }
         // Cached by (path, mtime, size): the whole parse+extract build is a
         // pure function of the transcript bytes plus the per-host-constant
         // `workspace_root`/`home_str` and the agent's compile-time path
@@ -384,7 +387,9 @@ fn live_harness_processes(
         .into_iter()
         .map(Pid::from_u32)
         .collect();
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return Default::default();
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
@@ -444,7 +449,7 @@ mod harness_process_tests {
     fn own_start_ms() -> Option<u64> {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
         let pid = Pid::from_u32(std::process::id());
-        let mut system = System::new();
+        let mut system = System::new().ok()?;
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,

@@ -1,6 +1,7 @@
 //! A locked file that is no longer where it was: released where it is, told
 //! as not released, or forgotten once it is no more.
 
+use super::random::copied;
 use super::*;
 use crate::process_control::agent_quarantine::engine::{
     prepare, prepare_upkeep, Order, RELEASED_MEANWHILE,
@@ -11,7 +12,7 @@ use program::{Change, Numbers, NUMBERS};
 
 /// Whether this account finds a file by its number here: root does, on a file
 /// system that has handles (macOS: any account, on a volume that has them).
-fn finds_by_number(path: &Path) -> bool {
+pub(super) fn finds_by_number(path: &Path) -> bool {
     let known = program::open(path).unwrap().known();
     let found = matches!(
         program::by_number(path, &known),
@@ -134,6 +135,87 @@ fn a_release_that_did_not_reach_the_file_is_made_once_it_is_back() {
                 }
                 NUMBERS.set(Numbers::AsTheSystemCan);
             }
+        }
+    }
+}
+
+/// A home is moved to another disk: the files are no more, and later there are
+/// copies at their paths, with their locks. A program no place of a plan leads
+/// to is released like the others, when nobody asks for it any more or when
+/// everything is, also when its release came first.
+#[test]
+fn a_home_that_is_put_back_as_a_copy_is_released() {
+    for release in ["before", "after", "of everything"] {
+        for is_checked_meanwhile in [false, true] {
+            let case = format!("released {release}, checked meanwhile: {is_checked_meanwhile}");
+            let machine = Machine::new();
+            let programs = [machine.version("1.0.0"), by_its_image(&machine)];
+            machine.ask_with(AgentQuarantineAction::Apply, &[&programs[1]]);
+            let share = machine.home().join(".local/share");
+            let copies = programs.each_ref().map(|program| {
+                let copy = machine.root.join("another-disk");
+                let copy = copy.join(program.strip_prefix(&share).unwrap());
+                std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                copied(program, &copy);
+                std::fs::remove_file(program).unwrap();
+                copy
+            });
+            if is_checked_meanwhile {
+                for minutes in 1..4 {
+                    machine.now.set(START + minutes * 60);
+                    assert_eq!(machine.apply().count(QUARANTINE_FAILED), 0, "{case}");
+                }
+            }
+            if release == "before" {
+                let report = machine.revert();
+                assert_eq!(report.count(QUARANTINE_FAILED), 0, "{case}: {report:?}");
+                assert_eq!(report.count(QUARANTINE_LOCKED), 0, "{case}: {report:?}");
+                machine.now.set(START + 24 * HOUR);
+                machine.upkeep();
+            }
+            for (program, copy) in programs.iter().zip(&copies) {
+                std::fs::rename(copy, program).unwrap();
+                assert_eq!(start(program), DENIED, "{case}");
+            }
+            let report = match release {
+                "before" => machine.upkeep(),
+                "after" => machine.revert(),
+                _ => machine.revert_all(),
+            };
+            for program in &programs {
+                assert_eq!(start(program), Ok(Some(7)), "{case}: {report:?}");
+                assert_eq!(mark(program), None, "{case}");
+            }
+            assert_eq!(machine.ledger().read().0.entries, [], "{case}");
+        }
+    }
+}
+
+/// The entry of a file that is no more is kept for a copy of it for thirty
+/// days, and writes nothing at each check meanwhile.
+#[test]
+fn a_file_that_does_not_come_back_is_forgotten() {
+    for is_released in [false, true] {
+        let machine = Machine::new();
+        let image = by_its_image(&machine);
+        machine.ask_with(AgentQuarantineAction::Apply, &[&image]);
+        std::fs::remove_file(&image).unwrap();
+        machine.apply();
+        let written = machine.ledger_text();
+        machine.apply();
+        assert_eq!(machine.ledger_text(), written);
+        if is_released {
+            machine.revert();
+        }
+        for (days, is_known) in [(1, true), (29, true), (30, false)] {
+            machine.now.set(START + days * 24 * HOUR);
+            if !is_released {
+                machine.apply();
+            }
+            let report = machine.upkeep();
+            assert_eq!(report.count(QUARANTINE_FAILED), 0, "{report:?}");
+            let entry = entry_of(&machine, &image);
+            assert_eq!(entry.is_some(), is_known, "{is_released}, {days}");
         }
     }
 }

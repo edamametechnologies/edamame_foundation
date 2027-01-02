@@ -32,6 +32,7 @@ use crate::agent_visibility::{
     AgentHarness, AgentSandbox, AuthStrength, BlastRadiusAgent, ExposureScope, HostPrivilege,
     McpEndpoint, McpRiskEndpoint, VisibilityFinding, VisibilitySeverity,
 };
+use edamame_backend::ai_folder_backend::AiFoldersSummaryBackend;
 #[cfg(test)]
 use edamame_backend::detail_backend::MAX_CONTEXT_TEXT_LEN;
 use edamame_backend::detail_backend::{
@@ -404,12 +405,6 @@ pub fn detail_for_mcp_risk(risks: &[McpRiskEndpoint]) -> CheckEvidence {
     builder.finish()
 }
 
-/// Selector kind of the host-wide protection causes (`protection:<key>`).
-/// Carried as a string on the wire, like every kind
-/// (`FailureSelectorBackend::kind`); `FailureSelectorKindBackend` does not
-/// name it yet.
-pub const PROTECTION_SELECTOR_KIND: &str = "protection";
-
 /// The host-wide half of the `unsecured_<agent>` rule (2.3.2): a discovered
 /// agent is secured only while the attack-pattern detector is on, the
 /// divergence engine is on and an AI model adjudicates
@@ -470,15 +465,9 @@ impl AgentProtectionGap {
     pub fn selector(self) -> FailureSelectorBackend {
         match self {
             Self::ObserverPaused => FailureSelectorBackend::new(Kind::Observer, "paused"),
-            Self::DetectorOff | Self::DivergenceOff | Self::NoModel => FailureSelectorBackend {
-                kind: PROTECTION_SELECTOR_KIND.to_string(),
-                key: match self {
-                    Self::DetectorOff => "detector_off",
-                    Self::DivergenceOff => "divergence_off",
-                    _ => "no_model",
-                }
-                .to_string(),
-            },
+            Self::DetectorOff => FailureSelectorBackend::new(Kind::Protection, "detector_off"),
+            Self::DivergenceOff => FailureSelectorBackend::new(Kind::Protection, "divergence_off"),
+            Self::NoModel => FailureSelectorBackend::new(Kind::Protection, "no_model"),
         }
     }
 
@@ -1454,6 +1443,8 @@ pub fn build_ai_inventory(inputs: AiInventoryInputs<'_>) -> AiInventoryBackend {
                 critical_processes: processes,
                 secret_exposure_labels: labels,
                 mcp_servers,
+                // Measured on a schedule of its own: `attach_agent_folders`.
+                folders: None,
             }
         })
         .collect();
@@ -1463,6 +1454,22 @@ pub fn build_ai_inventory(inputs: AiInventoryInputs<'_>) -> AiInventoryBackend {
         harnesses,
         agents,
         truncated,
+    }
+}
+
+/// Put on each agent's row the digest of the folders it used, `measured` by
+/// agent type. An agent that is not in `measured` keeps no digest, which the
+/// Hub reads as "not measured", never as "used no folder".
+pub fn attach_agent_folders(
+    inventory: &mut AiInventoryBackend,
+    measured: &BTreeMap<String, AiFoldersSummaryBackend>,
+) {
+    let measured: BTreeMap<String, &AiFoldersSummaryBackend> = measured
+        .iter()
+        .map(|(agent, summary)| (norm(agent), summary))
+        .collect();
+    for agent in &mut inventory.agents {
+        agent.folders = measured.get(&agent.key).map(|summary| (*summary).clone());
     }
 }
 
@@ -2391,6 +2398,42 @@ mod tests {
         assert!(quiet.rule_ids.is_empty());
     }
 
+    /// The digest goes on the row of its agent, and an agent nobody measured
+    /// has none.
+    #[test]
+    fn the_folders_of_an_agent_are_attached_to_its_row() {
+        let host = host(true, false);
+        let discovered = BTreeMap::from([
+            ("claude_code".to_string(), true),
+            ("paseo".to_string(), true),
+        ]);
+        let mut inventory = build_ai_inventory(inputs(
+            &host,
+            &[],
+            &[],
+            &[],
+            &discovered,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        ));
+        assert!(inventory.agents.iter().all(|agent| agent.folders.is_none()));
+        let none_used = AiFoldersSummaryBackend {
+            digest: "sha256:00".to_string(),
+            count: 0,
+            truncated: false,
+            since: chrono::DateTime::from_timestamp(1_798_880_400, 0).expect("a time"),
+        };
+        let measured = BTreeMap::from([(" Claude_Code".to_string(), none_used.clone())]);
+        attach_agent_folders(&mut inventory, &measured);
+        let folders_of = |key: &str| {
+            let row = inventory.agents.iter().find(|agent| agent.key == key);
+            row.expect("the agent's row").folders.clone()
+        };
+        assert_eq!(folders_of("claude_code"), Some(none_used));
+        assert_eq!(folders_of("paseo"), None);
+    }
+
     #[test]
     fn inventory_caps_agents_and_flags_truncated() {
         let host = host(true, false);
@@ -2481,7 +2524,7 @@ mod tests {
             "hunter2",
             "https://",
             // hostnames (observer instance ids, mDNS names)
-            "fmba-3",
+            "lab-mac",
             "frank-mbp",
             // private destinations
             "192.168.",
@@ -2749,7 +2792,7 @@ mod tests {
                 category: "policy:measurement_tampering".into(),
                 finding_key: "divergence:aa11".into(),
                 severity: "HIGH".into(),
-                description: "Measurement surface '/Users/frank/src/billing/tests/golden.json' was modified by 'node' while session 'fmba-3-a1b2c3d4e5f6-observer/42' declared the non-test task 'refactor the billing module'; the human request does not authorize touching the evaluator".into(),
+                description: "Measurement surface '/Users/frank/src/billing/tests/golden.json' was modified by 'node' while session 'lab-mac-a1b2c3d4e5f6-observer/42' declared the non-test task 'refactor the billing module'; the human request does not authorize touching the evaluator".into(),
                 process_name: "/Users/frank/.nvm/versions/node/v22/bin/node".into(),
                 agent_type: "cursor".into(),
                 trigger_reason: "write to /Users/frank/src/billing/tests/golden.json".into(),
@@ -2804,7 +2847,7 @@ mod tests {
             ("unexplained_destination", "unexplained_destination"),
             ("egress to 203.0.113.9", ""),
             ("write to /Users/frank/.env", ""),
-            ("session 'fmba-3-a1b2c3-observer'", ""),
+            ("session 'lab-mac-a1b2c3-observer'", ""),
             ("mail frank@example.com", ""),
         ] {
             assert_eq!(plain_phrase(raw), shipped, "{raw}");

@@ -1,5 +1,6 @@
 use crate::helper_proto::*;
 use crate::helper_rx_utility::*;
+use crate::rpc_peer::{failed_call_budget, failed_call_line, sanitized_label, LineBudget};
 use crate::runner_cli::*;
 use crate::threat_factory::*;
 use crate::version::Version;
@@ -8,6 +9,7 @@ use base64::engine::general_purpose;
 use base64::Engine;
 use edamame_proto::edamame_helper_server::{EdamameHelper, EdamameHelperServer};
 use edamame_proto::{HelperRequest, HelperResponse};
+use flodbadd::process_events::now_ms;
 use lazy_static::lazy_static;
 use std::net::SocketAddr;
 use std::str;
@@ -249,10 +251,23 @@ fn order_slow_threshold(ordertype: &str, subordertype: &str) -> std::time::Durat
 }
 
 // Build the dedup key from the semantically-significant parts of an incoming order.
-// `signature` and `version` are intentionally excluded: they don't change what we are
-// being asked to do, only which model/protocol we should validate against.
-fn order_key(ordertype: &str, subordertype: &str, arg1: &str, arg2: &str) -> String {
-    format!("{}|{}|{}|{}", ordertype, subordertype, arg1, arg2)
+// `version` is intentionally excluded: it doesn't change what we are being asked to
+// do, only which protocol we should validate against. So is the model signature of a
+// utility order, which reads no model. An order that runs a check of the threat model
+// carries the signature in its key: under another model the same name can be another
+// check, and its caller must not get that one's result.
+fn order_key(
+    ordertype: &str,
+    subordertype: &str,
+    arg1: &str,
+    arg2: &str,
+    signature: &str,
+) -> String {
+    let signature = match ordertype {
+        "utilityorder" => "",
+        _ => signature,
+    };
+    format!("{ordertype}|{subordertype}|{arg1}|{arg2}|{signature}")
 }
 
 /// The order a key names, for a log line: `ordertype/subordertype`, never
@@ -329,9 +344,10 @@ impl Drop for ExecutorGuard {
         if self.completed.load(Ordering::Acquire) {
             return;
         }
-        warn!(
-            "ExecutorGuard dropped without completion (panic or cancellation): {}",
-            order_name_of_key(&self.key)
+        let order = order_name_of_key(&self.key);
+        warn_failed_order_now(
+            order.rsplit('/').next().unwrap_or_default(),
+            &format!("ExecutorGuard dropped without completion (panic or cancellation): {order}"),
         );
         // The dedup slot is always cleared (see `complete`).
         PENDING_ORDERS.remove(&self.key);
@@ -354,7 +370,7 @@ pub async fn rpc_run_safe(
     // executor and return the SAME result -- the first identical order is doing the
     // real work, so returning success (or its actual error) is the right answer for
     // the duplicates.
-    let key = order_key(ordertype, subordertype, arg1, arg2);
+    let key = order_key(ordertype, subordertype, arg1, arg2, signature);
 
     let executor_guard = match register_order(&key) {
         DedupRole::Executor(tx) => ExecutorGuard::new(key.clone(), tx),
@@ -365,27 +381,39 @@ pub async fn rpc_run_safe(
                 // The order's name only: the key carries its arguments
                 // (homes, path lists), up to the request bound.
                 Ok(Err(msg)) => {
-                    warn!(
-                        "In-flight order returned error to follower ({}/{}): {}",
-                        ordertype, subordertype, msg
-                    );
+                    warn_failed_order(
+                        subordertype,
+                        &format!(
+                            "In-flight order returned error to follower ({}/{}): {}",
+                            ordertype, subordertype, msg
+                        ),
+                    )
+                    .await;
                     Err(Status::new(Code::Internal, msg))
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    warn!(
-                        "In-flight order channel closed before result ({}/{})",
-                        ordertype, subordertype
-                    );
+                    warn_failed_order(
+                        subordertype,
+                        &format!(
+                            "In-flight order channel closed before result ({}/{})",
+                            ordertype, subordertype
+                        ),
+                    )
+                    .await;
                     Err(Status::new(
                         Code::Internal,
                         "in-flight order canceled before completion",
                     ))
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(
-                        "In-flight order broadcast lagged by {} ({}/{})",
-                        n, ordertype, subordertype
-                    );
+                    warn_failed_order(
+                        subordertype,
+                        &format!(
+                            "In-flight order broadcast lagged by {} ({}/{})",
+                            n, ordertype, subordertype
+                        ),
+                    )
+                    .await;
                     Err(Status::new(
                         Code::Internal,
                         "in-flight order broadcast lagged",
@@ -412,16 +440,43 @@ pub async fn rpc_run_safe(
     };
     executor_guard.complete(shared);
 
-    result
-        .map(|output| {
-            let response = HelperResponse { output };
-            Response::new(response)
-        })
-        .map_err(|e| {
+    match result {
+        Ok(output) => Ok(Response::new(HelperResponse { output })),
+        Err(e) => {
             // No error but a warning to prevent flooding Sentry in case we upgrade the helper
-            warn!("Error while executing order: {}", e);
-            Status::new(Code::Internal, e.to_string())
-        })
+            warn_failed_order(subordertype, &format!("Error while executing order: {}", e)).await;
+            Err(Status::new(Code::Internal, e.to_string()))
+        }
+    }
+}
+
+lazy_static! {
+    /// The warnings about orders that failed, by order name.
+    static ref FAILED_ORDERS: LineBudget = failed_call_budget();
+    /// The error reports of [`order_error`], by the start of their text: a
+    /// budget of their own, so that neither takes the other's lines.
+    static ref ORDER_ERRORS: LineBudget = failed_call_budget();
+}
+
+/// Warn that an order failed, within the lines a minute has for `order` and
+/// for all of them.
+async fn warn_failed_order(order: &str, line: &str) {
+    warn_failed_order_within(&FAILED_ORDERS, order, line).await
+}
+
+async fn warn_failed_order_within(budget: &LineBudget, order: &str, line: &str) {
+    let taken = budget.take(&sanitized_label(order), now_ms()).await;
+    if let Some(line) = failed_call_line(taken, budget, line) {
+        warn!("{}", line);
+    }
+}
+
+/// [`warn_failed_order`] where nothing can be awaited.
+fn warn_failed_order_now(order: &str, line: &str) {
+    let taken = FAILED_ORDERS.take_now(&sanitized_label(order), now_ms());
+    if let Some(line) = failed_call_line(taken, &FAILED_ORDERS, line) {
+        warn!("{}", line);
+    }
 }
 
 /// Runs the helper's gRPC server until [`ServerControl::stop_server`].
@@ -585,6 +640,13 @@ impl ServerControl {
         // Locks whose owner is gone are released, for as long as the server
         // serves. After the kept models: the plans say where to look.
         let _quarantine_upkeep = spawn_quarantine_upkeep();
+        // The application an update ended is opened again, for as long as
+        // the server serves.
+        #[cfg(target_os = "macos")]
+        let _app_return = spawn_periodic(
+            crate::app_return::LOOK_EVERY,
+            crate::app_return::look_and_open,
+        );
         serve_until_stopped(server_future, &self.stop).await
     }
 
@@ -793,7 +855,11 @@ pub fn order_error(comment: &str, fatal: bool) -> Result<String> {
     } else {
         format!("Order error : {}", comment)
     };
-    error!("{}", msg);
+    let kind = sanitized_label(comment.split(':').next().unwrap_or_default());
+    let taken = ORDER_ERRORS.take_now(&kind, now_ms());
+    if let Some(line) = failed_call_line(taken, &ORDER_ERRORS, &msg) {
+        error!("{}", line);
+    }
     Err(Error::msg(msg))
 }
 
@@ -885,7 +951,7 @@ pub async fn rpc_run(
             "Order received with foundation major/minor version mismatch - received {} > {} (expected during upgrades)",
             version, CARGO_PKG_VERSION
         );
-        warn!("{}", msg);
+        warn_failed_order("<version>", &msg).await;
         return Err(Error::msg(msg));
     }
 
@@ -1058,6 +1124,8 @@ pub async fn rpc_run(
             "get_logs" => utility_get_logs().await,
             "get_managed_secrets" => utility_get_managed_secrets().await,
             "set_error_reporting" => utility_set_error_reporting(arg1).await,
+            #[cfg(target_os = "macos")]
+            "note_user_quit" => utility_note_user_quit(arg1).await,
 
             #[cfg(all(
                 any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -1084,6 +1152,11 @@ pub async fn rpc_run(
                 feature = "packetcapture"
             ))]
             "is_capturing" => utility_is_capturing().await,
+            #[cfg(all(
+                any(target_os = "macos", target_os = "linux", target_os = "windows"),
+                feature = "packetcapture"
+            ))]
+            "get_capture_run" => utility_get_capture_run().await,
             #[cfg(all(
                 any(target_os = "macos", target_os = "linux", target_os = "windows"),
                 feature = "packetcapture"
@@ -1154,9 +1227,19 @@ pub async fn rpc_run(
                 any(target_os = "macos", target_os = "linux", target_os = "windows"),
                 feature = "packetcapture"
             ))]
+            "set_name_lookup" => utility_set_name_lookup(arg1).await,
+            #[cfg(all(
+                any(target_os = "macos", target_os = "linux", target_os = "windows"),
+                feature = "packetcapture"
+            ))]
+            "get_name_lookup" => utility_get_name_lookup().await,
+            #[cfg(all(
+                any(target_os = "macos", target_os = "linux", target_os = "windows"),
+                feature = "packetcapture"
+            ))]
             "get_sessions" => {
                 let incremental: bool = serde_json::from_str(arg1).unwrap_or(false);
-                utility_get_sessions(incremental).await
+                utility_get_sessions(incremental, arg2).await
             }
             #[cfg(all(
                 any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -1174,7 +1257,7 @@ pub async fn rpc_run(
             ))]
             "get_whitelist_exceptions" => {
                 let incremental: bool = serde_json::from_str(arg1).unwrap_or(false);
-                utility_get_whitelist_exceptions(incremental).await
+                utility_get_whitelist_exceptions(incremental, arg2).await
             }
             #[cfg(all(
                 any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -1229,6 +1312,7 @@ pub async fn rpc_run(
             "process_credential_signals" => utility_process_credential_signals(arg1).await,
             "harness_print_mode" => utility_harness_print_mode(arg1).await,
             "process_open_files" => utility_process_open_files(arg1, arg2).await,
+            "collect_agent_folders" => utility_collect_agent_folders(arg1, arg2).await,
             "collect_agent_transcripts" => utility_collect_agent_transcripts(arg1, arg2).await,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             "detect_agent_clis" => utility_detect_agent_clis(arg1, arg2).await,
@@ -1244,6 +1328,7 @@ pub async fn rpc_run(
             "resolve_rpc_peer" => utility_resolve_rpc_peer(arg1).await,
             "store_writers_since" => utility_store_writers_since(arg1).await,
             "attest_binaries" => utility_attest_binaries(arg1).await,
+            "project_instruction_hosts" => utility_project_instruction_hosts(arg1).await,
             "read_instruction_content" => utility_read_instruction_content(arg1, arg2).await,
             "reveal_path_in_file_manager" => utility_reveal_path_in_file_manager(arg1, arg2).await,
             "kill_process" => utility_kill_process(arg1).await,
@@ -1415,6 +1500,7 @@ mod tests {
         let copies = at("start_from_kept_models(branch).await;");
         let upkeep = at("let _model_upkeep = spawn_model_upkeep(branch.to_string());");
         let quarantine = at("let _quarantine_upkeep = spawn_quarantine_upkeep();");
+        let app_return = at("let _app_return = spawn_periodic(");
         let serve = at("serve_until_stopped(server_future, &self.stop).await");
         assert!(
             seed < at("Server::builder()"),
@@ -1438,6 +1524,10 @@ mod tests {
         assert!(
             copies < quarantine && quarantine < serve,
             "locks nobody confirms are looked for with the kept plans, while the server serves"
+        );
+        assert!(
+            app_return < serve,
+            "an application that an update ended is looked for while the server serves"
         );
     }
 
@@ -1601,6 +1691,76 @@ mod tests {
         assert_eq!(key.chars().count(), UNKNOWN_ORDER_TEXT_MAX_CHARS);
         assert!(UNKNOWN_ORDERS_LOGGED.contains_key(key));
         assert!(!UNKNOWN_ORDERS_LOGGED.contains_key(comment.as_str()));
+    }
+
+    /// The warnings and error reports of this module, counted on the thread
+    /// that writes them.
+    struct CountedLines(Arc<std::sync::atomic::AtomicU64>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountedLines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() <= tracing::Level::WARN
+                && event.metadata().target() == module_path!().trim_end_matches("::tests")
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// However many orders fail, and under however many names, a minute has a
+    /// bounded number of lines about them, and never none.
+    #[tokio::test]
+    async fn orders_that_fail_write_a_bounded_number_of_lines() {
+        use crate::rpc_peer::{
+            FAILED_CALL_LINES_PER_KIND_PER_MINUTE, FAILED_CALL_LINES_PER_MINUTE,
+            FAILED_CALL_LINE_MAX_CHARS,
+        };
+        use tracing_subscriber::prelude::*;
+        let lines = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // A second one alive: tracing then asks each subscriber about a line
+        // that another thread reaches first, not that thread alone.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _counting = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CountedLines(lines.clone())),
+        );
+        let per_kind = u64::from(FAILED_CALL_LINES_PER_KIND_PER_MINUTE);
+        let of_all = u64::from(FAILED_CALL_LINES_PER_MINUTE);
+
+        // A budget of its own: the lines of one order, twice when a minute
+        // turned.
+        let budget = failed_call_budget();
+        for _ in 0..500 {
+            warn_failed_order_within(&budget, "an_order", "it failed").await;
+        }
+        let written = lines.swap(0, Ordering::Relaxed);
+        assert!((per_kind..=2 * per_kind).contains(&written), "{written}");
+        let taken = budget.take("another_order", now_ms()).await;
+        let long = "\u{e9}".repeat(FAILED_CALL_LINE_MAX_CHARS + 1);
+        let line = failed_call_line(taken, &budget, &long).expect("another order's line");
+        assert!(line.len() < long.len() + 200, "{}", line.len());
+        assert!(line.contains(&format!("({} bytes)", long.len())));
+
+        // Through the receiver, with the budgets every test of this process
+        // shares: orders of many names, and a version nobody can read.
+        for order in 0..500 {
+            for (name, version) in [
+                (format!("no_such_order_{order}"), env!("CARGO_PKG_VERSION")),
+                ("get_branch".to_string(), "x"),
+            ] {
+                assert!(rpc_run_safe("utilityorder", &name, "", "", "", version)
+                    .await
+                    .is_err());
+            }
+        }
+        let written = lines.load(Ordering::Relaxed);
+        // The warnings, the error reports, and the first of each unknown
+        // order.
+        let most = 2 * 2 * of_all + UNKNOWN_ORDERS_LOGGED_MAX as u64;
+        assert!(written <= most, "{written}");
     }
 
     /// An order whose failure is logged where it was found answers what
@@ -2911,15 +3071,26 @@ mod tests {
     #[test]
     fn test_order_key_format() {
         assert_eq!(
-            order_key("metricorder", "capture", "threat-1", "user1"),
-            "metricorder|capture|threat-1|user1"
+            order_key("metricorder", "capture", "threat-1", "user1", "sig"),
+            "metricorder|capture|threat-1|user1|sig"
         );
         // Empty arg fields are still part of the key (so an empty arg2 is distinct from
         // a non-empty one).
         assert_eq!(
-            order_key("utilityorder", "helper_check", "", ""),
-            "utilityorder|helper_check||"
+            order_key("utilityorder", "helper_check", "", "", ""),
+            "utilityorder|helper_check|||"
         );
+    }
+
+    /// Two callers that hold two threat models do not share a check's
+    /// result; a utility order, which reads no model, is shared all the same.
+    #[test]
+    fn a_check_is_shared_only_under_the_same_model() {
+        let check = |signature| order_key("metricorder", "capture", "threat-1", "u", signature);
+        assert_eq!(check("one"), check("one"));
+        assert_ne!(check("one"), check("other"));
+        let utility = |signature| order_key("utilityorder", "get_sessions", "", "", signature);
+        assert_eq!(utility("one"), utility("other"));
     }
 
     fn pending_orders_contains(key: &str) -> bool {
@@ -3070,6 +3241,7 @@ mod tests {
             "utilityorder",
             "this_subordertype_does_not_exist",
             &arg1,
+            "",
             "",
         );
         assert!(
@@ -3413,22 +3585,29 @@ mod tests {
             "the core's channel completed its handshake"
         );
 
+        // On a loaded machine the first silent connections reach the handshake
+        // deadline before the last ones are open, so their places are filled
+        // again until every place is taken and the surplus was turned away.
         let addr = format!("[::1]:{}", TEST_PORT);
         let mut silent = Vec::new();
         for _ in 0..PRE_HANDSHAKE_MAX + BEYOND {
             silent.push(tokio::net::TcpStream::connect(&addr).await?);
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while places.closed_at_accept() < BEYOND as u64 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let held = places.held();
+            assert!(held <= PRE_HANDSHAKE_MAX, "held {held}");
+            if held == PRE_HANDSHAKE_MAX && places.closed_at_accept() >= BEYOND as u64 {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "closed {} held {}",
-                places.closed_at_accept(),
-                places.held()
+                "closed {} held {held}",
+                places.closed_at_accept()
             );
             sleep(Duration::from_millis(20)).await;
+            silent.push(tokio::net::TcpStream::connect(&addr).await?);
         }
-        assert_eq!(places.held(), PRE_HANDSHAKE_MAX);
 
         // The core's channel, already through its handshake, still works,
         // and a scan still opens its files.
@@ -3471,6 +3650,7 @@ mod tests {
             "read_instruction_content",
             r#"{"home":"/Users/someone","path":"/Users/someone/.ssh/id_rsa"}"#,
             "x|y",
+            "",
         );
         assert_eq!(
             order_name_of_key(&key),
@@ -3486,11 +3666,13 @@ mod tests {
             "helper_check",
             &format!("a_{}", uuid::Uuid::new_v4()),
             "",
+            "",
         );
         let key_b = order_key(
             "utilityorder",
             "helper_check",
             &format!("b_{}", uuid::Uuid::new_v4()),
+            "",
             "",
         );
 

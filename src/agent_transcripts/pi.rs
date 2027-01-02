@@ -89,7 +89,7 @@ pub(crate) fn agent_dir(home: &Path) -> PathBuf {
 
 /// Where the sessions are: the default directory, and the one the
 /// environment or the settings name.
-fn session_roots(home: &Path, agent_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn session_roots(home: &Path, agent_dir: &Path) -> Vec<PathBuf> {
     let mut roots = vec![agent_dir.join("sessions")];
     let custom = agent_home_env("PI_CODING_AGENT_SESSION_DIR")
         .map(|dir| expand_home(&dir, home))

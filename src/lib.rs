@@ -17,6 +17,9 @@ pub mod agent_cli_insight;
 pub mod agent_dataflow;
 #[cfg(feature = "monitoring")]
 pub mod agent_drift;
+/// The folders each AI agent used, and what a list of folders allows.
+#[cfg(feature = "monitoring")]
+pub mod agent_folders;
 #[cfg(feature = "monitoring")]
 pub mod agent_framework_tags;
 #[cfg(feature = "monitoring")]
@@ -47,9 +50,24 @@ pub mod agent_visibility_params_db;
 pub mod agent_workspaces;
 #[cfg(feature = "monitoring")]
 pub mod ai_governance_detail;
+/// The application comes back after an update that ended it: the helper on
+/// macOS opens it.
+#[cfg(any(target_os = "macos", test))]
+#[cfg(feature = "monitoring")]
+pub mod app_return;
 pub mod backend;
+#[cfg(all(
+    feature = "monitoring",
+    any(target_os = "macos", target_os = "linux", test)
+))]
+mod bounded_command;
+/// The account behind a local RPC connection, and whether it may command the
+/// service.
+#[cfg(feature = "monitoring")]
+pub mod caller_account;
 /// The caller check's mode, as the params publish it and a policy pins it.
 pub mod caller_check_mode;
+pub mod ci_environment;
 pub mod cloud_model_fallback;
 #[cfg(feature = "monitoring")]
 pub mod consent_documents;
@@ -61,6 +79,8 @@ pub mod console_user;
 pub mod cve_detection_params_db;
 #[cfg(feature = "monitoring")]
 pub mod dev_tree_attestation;
+/// A process started without a connection to EDAMAME's services.
+pub mod disconnected;
 #[cfg(feature = "monitoring")]
 pub mod divergence_alert_text;
 #[cfg(feature = "monitoring")]
@@ -110,6 +130,11 @@ pub mod logger;
 pub mod machine_scope;
 /// Managed (MDM) configuration: policy readers and the secrets file (2.0.2).
 pub mod managed_config;
+/// The managed preferences files of macOS beside CFPreferences: a policy
+/// that arrives or goes while the program runs (the decisions are tested on
+/// every platform).
+#[cfg(any(target_os = "macos", test))]
+mod managed_preferences;
 #[cfg(feature = "monitoring")]
 pub mod mcp_tool_integrity;
 /// Authenticity of the downloaded models (`model-signatures`, 2.0.3).
@@ -118,6 +143,9 @@ pub mod model_authenticity;
 /// the start that reads it.
 #[cfg(feature = "monitoring")]
 pub mod model_copies;
+/// Crashes in native code on Windows, reported at the next start.
+#[cfg(all(feature = "monitoring", any(target_os = "windows", test)))]
+pub mod native_crash;
 /// Raise the soft open-files limit of a long-running process (2.0.8).
 pub mod open_files_limit;
 pub mod order;
@@ -139,6 +167,8 @@ pub mod process_event_relay;
 /// (standalone + helper order).
 #[cfg(feature = "monitoring")]
 pub mod process_open_files;
+#[cfg(feature = "monitoring")]
+pub mod project_instructions;
 /// Test-only regression corpus for the literal prompt-injection scanner
 /// (INC-20's semantic detector is parked, 2026-09-08).
 #[cfg(all(test, feature = "monitoring"))]
@@ -151,6 +181,8 @@ pub mod publisher_attestation;
 pub mod pwned;
 pub mod redaction;
 pub mod regular_file;
+#[cfg(feature = "crash-reports")]
+mod report_transport;
 /// Who is on the other end of a local RPC connection (the
 /// `resolve_rpc_peer` order and its shared function).
 #[cfg(feature = "monitoring")]
@@ -166,6 +198,14 @@ pub mod secret_store;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(feature = "monitoring")]
 pub mod sensor_coverage;
+/// The end of a Windows session, the last moment a program can save.
+#[cfg(target_os = "windows")]
+pub mod session_end;
+/// The capture sessions the helper sends the application, with the version
+/// tag of their layout.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(feature = "monitoring")]
+pub mod session_payload;
 /// The store-writer record and the transcript reader, for a consumer in
 /// another process (standalone + helper order).
 #[cfg(feature = "monitoring")]
@@ -189,3 +229,5 @@ pub mod user_home_fs;
 pub mod version;
 #[cfg(feature = "monitoring")]
 pub mod vuln_detector_params;
+/// A file replaced as a whole, whatever stops its writer.
+pub mod whole_file;

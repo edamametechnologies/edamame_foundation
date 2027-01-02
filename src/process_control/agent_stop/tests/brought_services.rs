@@ -4,7 +4,7 @@
 use super::super::engine::Guard;
 use super::super::services::{
     program_of, Asked, Found, Round, Service, ServiceManager, ServiceReading, ServiceState,
-    Services,
+    Services, Starts,
 };
 use super::*;
 use crate::agent_visibility_params::AgentStopServiceJSON;
@@ -222,7 +222,7 @@ fn running_service(program: &str) -> Written {
             state: ServiceState::Running,
             pid: Some(SERVICE_PID),
             alone: true,
-            automatic: true,
+            starts: Starts::WithTheMachine,
             program: Some(program.to_string()),
         },
         on_stop: Follows::Yes,
@@ -690,9 +690,14 @@ fn a_service_is_started_only_when_it_is_the_agents_and_starts_by_itself() {
     };
     let cases = [
         (
-            changed(&|service| service.automatic = false),
+            changed(&|service| service.starts = Starts::OnDemand),
             OUTCOME_REFUSED,
             "not set to start with the machine",
+        ),
+        (
+            changed(&|service| service.starts = Starts::Never),
+            OUTCOME_REFUSED,
+            "turned off",
         ),
         (
             changed(&|service| service.alone = false),
@@ -731,6 +736,29 @@ fn a_service_is_started_only_when_it_is_the_agents_and_starts_by_itself() {
     }
 }
 
+/// A service that starts on demand and that the caller ended while it ran is
+/// started again: the machine would not. One that an administrator turned
+/// off meanwhile stays off.
+#[test]
+fn a_service_that_starts_on_demand_is_started_for_the_caller_that_ended_it() {
+    for (starts, outcome) in [
+        (Starts::OnDemand, OUTCOME_STARTED),
+        (Starts::WithTheMachine, OUTCOME_STARTED),
+        (Starts::Never, OUTCOME_REFUSED),
+    ] {
+        let mut written = stopped_service(PROGRAM);
+        written.service.starts = starts;
+        let machine = machine_with(false, written);
+        let start = AgentStopRequest {
+            services: Some(true),
+            ..request(&["ag"], AgentStopAction::StartServices)
+        };
+        let report = run(&start, &the_rules(), &machine);
+        assert_eq!(report.processes[0].outcome, outcome, "{starts:?}");
+        assert_eq!(machine.service_runs(NAME), outcome == OUTCOME_STARTED);
+    }
+}
+
 #[test]
 fn a_start_for_one_instance_of_an_agent_does_nothing() {
     let machine = machine_with(true, stopped_service(PROGRAM));
@@ -762,7 +790,7 @@ fn a_service_that_does_not_come_back_is_failed() {
             guard: &guard,
             deadline: Instant::now() + wait,
         };
-        let found = round.start(&the_rules().services);
+        let found = round.start(&the_rules().services, false);
         found.iter().map(Found::row).collect::<Vec<_>>().remove(0)
     };
     let long = Duration::from_secs(60);
@@ -801,7 +829,7 @@ fn found(services: &Services) -> usize {
         guard: &guard,
         deadline: Instant::now() + Duration::from_secs(5),
     }
-    .start(services)
+    .start(services, false)
     .len()
 }
 
@@ -895,7 +923,7 @@ fn the_published_service_of_claude_desktop_is_found_where_it_is_installed() {
             guard: &guard,
             deadline: Instant::now() + Duration::from_secs(5),
         }
-        .start(&services);
+        .start(&services, false);
         rows[0].row().outcome
     };
     for program in [

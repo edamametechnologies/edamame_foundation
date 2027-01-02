@@ -280,11 +280,13 @@ jobs:
                   continue
                 fi
                 
-                if $PREFIX apt-get "$@"; then
+                # `$?` after an `if` is the status of the `if`, 0: keep the command's own.
+                RC=0
+                $PREFIX apt-get "$@" || RC=$?
+                if [ "$RC" -eq 0 ]; then
                   return 0
                 fi
                 
-                RC=$?
                 echo "apt-get $* failed (rc=$RC)"
                 if [ $RC -eq 100 ]; then
                   sudo dpkg --configure -a || true
@@ -372,6 +374,7 @@ jobs:
         id: tests
         shell: bash
         env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
           # CI-3 / SG-002: envcrypt compile inputs, scoped to the compile step.
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
@@ -382,7 +385,18 @@ jobs:
           EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
           LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
         run: |
+          # The helper names its callers in a build without packet capture.
+          cargo test --locked --features caller-lookup --lib rpc_peer
           cargo test --locked --features packetcapture,fim -- --nocapture
+          # A managed policy that arrives, changes and goes while a program
+          # runs. As root, on this hosted Mac only: it writes a domain of its
+          # own under /Library/Managed Preferences and takes it away again.
+          if [ "${MATRIX_PLATFORM}" = "macos" ]; then
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER=sudo \
+              cargo test --locked --features packetcapture,fim --lib \
+              managed_preferences::native -- --ignored --nocapture | tee "$RUNNER_TEMP/managed_preferences.log"
+            grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/managed_preferences.log"
+          fi
         # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
@@ -431,6 +445,9 @@ jobs:
         if: always()
         shell: bash
         run: |
+          # The daemon answers root and the administrators of the machine; the
+          # account of GitHub's Linux machines is neither.
+          as_root() { if [ "$(uname -s)" = Linux ] && [ "$(id -u)" -ne 0 ]; then sudo "$@"; else "$@"; fi; }
           # foundation's agent_plugin.rs unit tests create and delete temp
           # MCP-injection fixtures ($TMPDIR/edamame-test-mcp-*/.cursor/
           # mcp.json[.bak]). The detector correctly classifies a delete of an
@@ -463,10 +480,10 @@ jobs:
           # ---- Path A: edamame_cli RPC ----
           if [ "$EDAMAME_CLI_OK" = "true" ]; then
             echo "-- using edamame_cli RPC for cleanup"
-            edamame_cli rpc clear_file_events || true
-            edamame_cli rpc clear_vulnerability_history || true
-            edamame_cli rpc reset_vulnerability_suppressions || true
-            edamame_cli rpc debug_run_vulnerability_detector_tick || true
+            as_root edamame_cli rpc clear_file_events || true
+            as_root edamame_cli rpc clear_vulnerability_history || true
+            as_root edamame_cli rpc reset_vulnerability_suppressions || true
+            as_root edamame_cli rpc debug_run_vulnerability_detector_tick || true
           fi
 
           # ---- Path B: edamame_posture background-* subcommands ----
@@ -808,6 +825,9 @@ jobs:
         if: always()
         shell: bash
         run: |
+          # The daemon answers root and the administrators of the machine; the
+          # account of GitHub's Linux machines is neither.
+          as_root() { if [ "$(uname -s)" = Linux ] && [ "$(id -u)" -ne 0 ]; then sudo "$@"; else "$@"; fi; }
           # See native job: clear deterministic test-induced FIM findings
           # ($TMPDIR/edamame-test-mcp-*/.cursor/mcp.json[.bak] deletes from
           # agent_plugin.rs unit tests) before the gate. Best-effort, three
@@ -835,10 +855,10 @@ jobs:
           # ---- Path A: edamame_cli RPC ----
           if [ "$EDAMAME_CLI_OK" = "true" ]; then
             echo "-- using edamame_cli RPC for cleanup"
-            edamame_cli rpc clear_file_events || true
-            edamame_cli rpc clear_vulnerability_history || true
-            edamame_cli rpc reset_vulnerability_suppressions || true
-            edamame_cli rpc debug_run_vulnerability_detector_tick || true
+            as_root edamame_cli rpc clear_file_events || true
+            as_root edamame_cli rpc clear_vulnerability_history || true
+            as_root edamame_cli rpc reset_vulnerability_suppressions || true
+            as_root edamame_cli rpc debug_run_vulnerability_detector_tick || true
           fi
 
           # ---- Path B: edamame_posture background-* subcommands ----

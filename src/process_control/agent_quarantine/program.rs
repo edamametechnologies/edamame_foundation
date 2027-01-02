@@ -13,6 +13,8 @@ mod platform;
 
 #[cfg(unix)]
 pub(super) use platform::list;
+#[cfg(target_os = "windows")]
+pub(in crate::process_control) use platform::stays_here;
 pub(super) use platform::{
     folder_is_the_same, in_a_mark, names, open, resolve, Program, A_NUMBER_IS_ONE_FILES,
 };
@@ -116,12 +118,13 @@ pub(super) enum ByNumber {
     /// Its file system says that there is no such file.
     Gone,
     /// The system lets an ordinary account find no file that way.
+    #[cfg(unix)]
     NotAllowed,
     /// Its file system is not there, or cannot tell.
     Unknown,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Numbers {
     AsTheSystemCan,
@@ -129,7 +132,7 @@ pub(super) enum Numbers {
     Unknown,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Set by a test: no file is found by its number, and why.
     pub(super) static NUMBERS: std::cell::Cell<Numbers> =
@@ -139,7 +142,7 @@ thread_local! {
 /// Looks for the file `known`, which was at `path`, by its number on its file
 /// system, wherever it is there now.
 pub(super) fn by_number(path: &Path, known: &Known) -> ByNumber {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     match NUMBERS.get() {
         Numbers::AsTheSystemCan => {}
         Numbers::NotAllowed => return ByNumber::NotAllowed,

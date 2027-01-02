@@ -20,12 +20,23 @@
 //!
 //! What is never stopped, each with its reason in the report: this process
 //! and its ancestors, the programs of this product (by name and by installed
-//! path), system and session processes, a process that runs as the system
-//! account unless the plan says so. What a process that is never stopped has
-//! started is not touched, and a host program whose top process is never
+//! path), system and session processes. What a process that is never stopped
+//! has started is not touched, a browser the agent opened on a page is its
+//! user's and is neither stopped nor named (`browsers`), and a host program whose top process is never
 //! stopped is left whole. An ancestor of the agent (the shell or terminal it
 //! was started from, a login or remote session) is never a target: only what
 //! a plan recognises and what that started is.
+//!
+//! An agent that runs as the system account (root, or `SYSTEM` and the
+//! service accounts on Windows) is stopped too, with what it started, but
+//! only when the published plans know it by more than the name of its
+//! program: the place its file is in, or the script a runtime runs. One that
+//! only has the name, or only gave itself the title, is refused and named; so
+//! is one in a folder of the system's own programs, unless the evidence is
+//! its whole path. What a user's agent started as the system account (through
+//! `sudo`) is not the agent and is refused, and so is a program that installs
+//! the system's software, which is left to finish. No process of that account
+//! is stopped for an agent this build knows from the published files only.
 //!
 //! An agent that runs inside an editor has no process of its own there. A
 //! probe names that editor in a row of its own ([`ROLE_EMBEDDED`],
@@ -51,25 +62,36 @@
 //! first, and waits up to the grace period; a host application is asked at
 //! its top process only, so that it closes what it started itself. What still
 //! runs is then forced (`SIGKILL`) from the top down, so that a process is
-//! ended before it can start again what was ended under it. On Windows a
-//! service has no request to quit that reaches
-//! a program of a user session (a window message does not cross sessions,
-//! and a console event would reach the programs that share the console), so
-//! the process is terminated at once and the outcome says so.
+//! ended before it can start again what was ended under it.
+//!
+//! Windows has no request to quit that a program without a window hears (a
+//! console event would reach every program that shares the console): it is
+//! terminated at once, and the outcome says so. A program that has a window
+//! is asked to close it, as its user would, from that user's own session,
+//! and has the same grace period; one that cannot be asked, or does not
+//! quit, is terminated.
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod browsers;
 #[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod editors;
 #[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod homes;
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod identity;
 #[cfg(any(test, target_os = "windows"))]
 mod services;
 #[cfg(target_os = "windows")]
 mod services_windows;
+#[cfg(any(test, target_os = "windows"))]
+mod windows_asked;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(super) use engine::{is_own_program, may_name};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -104,8 +126,8 @@ pub const ROLE_SERVICE: &str = "service";
 pub const OUTCOME_RUNNING: &str = "running";
 /// The process exited after it was asked to quit.
 pub const OUTCOME_STOPPED: &str = "stopped";
-/// The process was terminated: it did not quit in time, or the platform has
-/// no request to quit (the detail says which).
+/// The process was terminated: it did not quit in time, or could not be
+/// asked to (the detail says which).
 pub const OUTCOME_FORCED: &str = "forced";
 /// The process is never stopped, or could not be told apart: the detail
 /// gives the reason. Nothing was sent to it.
@@ -142,9 +164,10 @@ pub enum AgentStopAction {
     /// Ask to quit, wait, then force.
     Stop,
     /// Start the services of the agents ([`ROLE_SERVICE`]) again: those that
-    /// are stopped and that the system starts with the machine. It stops
-    /// nothing, and does nothing for a service that runs. A helper from
-    /// before it refuses the request.
+    /// are stopped and that the system starts with the machine and, for a
+    /// caller that ended them ([`AgentStopRequest::services`]), those that
+    /// start on demand. It stops nothing, and does nothing for a service
+    /// that runs. A helper from before it refuses the request.
     StartServices,
 }
 
@@ -177,6 +200,8 @@ pub struct AgentStopRequest {
     /// caller that does not know of them says nothing, and they are left
     /// alone: it could not start them again, and would take a service that
     /// always runs for the agent. A helper from before this ignores it.
+    /// With [`AgentStopAction::StartServices`], whether the caller ended
+    /// them while they ran.
     pub services: Option<bool>,
 }
 
@@ -220,10 +245,55 @@ impl AgentStopReport {
     }
 }
 
+/// Start every service again that an AI agent brings, that the system starts
+/// with the machine and that is stopped: for the removal of the product,
+/// which leaves nobody to start one that a stop ended while its agent was
+/// blocked. It is what the next start of the machine does. Nothing on a
+/// platform where no agent brings one.
+pub fn start_every_agent_service() -> AgentStopReport {
+    stop_agent_processes(&AgentStopRequest {
+        agents: crate::agent_visibility_params::agent_stop_services()
+            .into_keys()
+            .collect(),
+        action: AgentStopAction::StartServices,
+        root: None,
+        // What a service is waited for on top of the reads.
+        grace_ms: 5_000,
+        services: None,
+    })
+}
+
 /// The longest a call with this `grace_ms` runs: what a caller that bounds
 /// the call (the helper order's timeout) waits for.
 pub fn agent_stop_call_budget(grace_ms: u64) -> Duration {
     Duration::from_millis(grace_ms.min(AGENT_STOP_MAX_GRACE_MS)) + FORCE_CONFIRM + CALL_OVERHEAD
+}
+
+/// The most calls of [`stop_agent_processes`] that run at once: a probe every
+/// two seconds and a few stops beside it.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const MOST_AT_ONCE: usize = 16;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the calls that run, counted until it ends.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+struct Call<'a>(&'a AtomicUsize);
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl<'a> Call<'a> {
+    fn start(calls: &'a AtomicUsize) -> Option<Self> {
+        let call = Self(calls);
+        // Dropped, and counted out, when it is one too many.
+        (calls.fetch_add(1, Ordering::Relaxed) < MOST_AT_ONCE).then_some(call)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Stop (or probe) the running processes of the agents a request names, or
@@ -231,9 +301,15 @@ pub fn agent_stop_call_budget(grace_ms: u64) -> Duration {
 /// Blocking: process table reads and the waits; a caller on an async
 /// runtime runs it on the blocking pool. It returns within
 /// [`agent_stop_call_budget`] of the request's grace period.
+///
+/// A call that the system holds does not return, whatever its caller waits:
+/// past [`MOST_AT_ONCE`] of them, the next is answered unmeasured at once.
 pub fn stop_agent_processes(request: &AgentStopRequest) -> AgentStopReport {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
+        let Some(_call) = Call::start(&CALLS) else {
+            return AgentStopReport::unmeasured("earlier calls have not ended");
+        };
         let rules = engine::Rules::published(&request.agents);
         engine::run(request, &rules, &system::System)
     }

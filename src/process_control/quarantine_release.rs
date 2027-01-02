@@ -70,6 +70,13 @@ fn together(first: AgentQuarantineReport, second: AgentQuarantineReport) -> Agen
     AgentQuarantineReport { files, ..first }
 }
 
+/// The name of the service that the release run by `process` starts. Each has
+/// its own: two removals at once must not end each other's service.
+#[cfg(any(target_os = "macos", test))]
+fn label_for(process: u32) -> String {
+    format!("com.edamametechnologies.edamame-quarantine-release.{process}")
+}
+
 /// The job of one run of `arguments` (the program first), told in its
 /// environment where its answer goes. It runs once, and is never started
 /// again.
@@ -110,7 +117,6 @@ mod as_a_service {
     use std::time::{Duration, Instant};
     use tracing::warn;
 
-    const LABEL: &str = "com.edamametechnologies.edamame-quarantine-release";
     /// Where the run as a service writes its answer.
     const ANSWER_IN: &str = "EDAMAME_QUARANTINE_ANSWER_IN";
     /// Only root may look into it.
@@ -180,24 +186,32 @@ mod as_a_service {
             .map(|argument| argument.into_os_string().into_string())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Error::other("the command line is not text"))?;
-        let folder = Path::new(HOME_OF_ROOT)
-            .join(format!("edamame-quarantine-release.{}", std::process::id()));
+        let process = std::process::id();
+        let label = label_for(process);
+        let folder = Path::new(HOME_OF_ROOT).join(format!("edamame-quarantine-release.{process}"));
+        // One that an interrupted run of the same number left: only the
+        // system account writes here.
+        fs::remove_dir_all(&folder).ok();
         fs::DirBuilder::new().mode(0o700).create(&folder)?;
-        let result = run_in(&folder, &arguments);
+        let result = run_in(&folder, &label, &arguments);
         // Also ends a run that gave no answer in time.
-        launchctl(&["bootout", &format!("system/{LABEL}")]).ok();
+        launchctl(&["bootout", &format!("system/{label}")]).ok();
         fs::remove_dir_all(&folder).ok();
         result
     }
 
-    fn run_in(folder: &Path, arguments: &[String]) -> Result<AgentQuarantineReport, Error> {
+    fn run_in(
+        folder: &Path,
+        label: &str,
+        arguments: &[String],
+    ) -> Result<AgentQuarantineReport, Error> {
         let told = folder
             .to_str()
             .ok_or_else(|| Error::other("the folder is not text"))?;
-        let plist = folder.join(format!("{LABEL}.plist"));
-        write_new(&plist, job(LABEL, arguments, (ANSWER_IN, told)).as_bytes())?;
-        // One that an interrupted run left.
-        launchctl(&["bootout", &format!("system/{LABEL}")]).ok();
+        let plist = folder.join(format!("{label}.plist"));
+        write_new(&plist, job(label, arguments, (ANSWER_IN, told)).as_bytes())?;
+        // One that an interrupted run of the same number left.
+        launchctl(&["bootout", &format!("system/{label}")]).ok();
         launchctl(&["bootstrap", "system", &plist.to_string_lossy()])?;
         let begin = Instant::now();
         while begin.elapsed() < LIMIT {
@@ -294,6 +308,11 @@ mod tests {
             assert_eq!(files.len(), 3, "{files:?}");
             assert!(files.contains(&refused), "{files:?}");
         }
+    }
+
+    #[test]
+    fn two_removals_at_once_have_a_service_each() {
+        assert_ne!(label_for(501), label_for(502));
     }
 
     #[test]
