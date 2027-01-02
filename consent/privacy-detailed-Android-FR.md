@@ -25,7 +25,7 @@ En rapportant un score détaillé, vous acceptez de partager les informations su
   * Adresse e-mail potentiellement compromise
   * Environement réseau non vérifié ou non sécurisé
   * Application pas à jour
-  * Votre OS n'est pas à jour
+  * Les correctifs de sécurité Android ne sont pas à jour
   * Force du mot de passe insuffisante
   * Authentification biométrique désactivée
   * Play Protect désactivé

@@ -25,7 +25,7 @@ By reporting a detailed score, you agree to share the following information with
   * Potentially compromised email address
   * Unverified or unsafe network environment
   * App is not up to date
-  * Your OS is not up to date
+  * Your Android security patches are out of date
   * Weak password
   * Biometric authentication disabled
   * Play Protect disabled
