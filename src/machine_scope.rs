@@ -264,9 +264,13 @@ fn windows_only(path: &Path) -> io::Error {
     )
 }
 
+// For `whole_file`, which every build has.
+#[cfg(target_os = "windows")]
+pub(crate) use win::wide;
+
 // For `model_copies`.
 #[cfg(all(target_os = "windows", feature = "monitoring"))]
-pub(crate) use win::{hand_to_the_administrators, inspect, wide, Sid};
+pub(crate) use win::{hand_to_the_administrators, inspect, Sid};
 
 #[cfg(target_os = "windows")]
 mod win {
